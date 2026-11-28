@@ -3,10 +3,17 @@
 // `identity/read` and `account/read` are called after the final model is selected
 // and before the first prompt. An organisation, a workspace, a status Vibe reports
 // as not ready for the *selected* model, a plan that is not the subscription chat
-// plan, an API key as the active credential, or a failure of either call refuses
-// the turn: the default is never "managed policy probably does not apply", never
-// "the account answer for the previous model is close enough" and never "the API
-// allowance is close enough".
+// plan, a credential that is not a Vibe-scoped key or a user token, pay-as-you-go
+// on the account's budget, or a failure of either call refuses the turn: the
+// default is never "managed policy probably does not apply", never "the account
+// answer for the previous model is close enough", never "the API allowance is
+// close enough" and never "paid overage probably stays unused".
+//
+// The credential fixtures follow the pinned runtime. A subscription login is a
+// Vibe-scoped API key in the OS keyring (`vibe/setup/auth/api_key_persistence.py`
+// → `set_api_key_in_keyring`), and `_account.py` maps `AccountPlanKind.CHAT` to
+// the `vibe` scope, so `apiKey: { scope: "vibe" }` is the documented positive
+// case, not a refusal. `apiKey: null` is a user token.
 //
 // Vibe builds `AccountView` from the session's active model, so these fixtures give
 // the fake a per-model answer: a read ordered before the selection would see the
@@ -19,8 +26,19 @@ import { harness, userPrompt, type LogEntry } from "./lib/harness.ts"
 
 const PROMPT = userPrompt("do the thing")
 
-/** The account a subscription account reports: chat plan, no API key. */
+/** The account a subscription account reports: chat plan, no API key (user token). */
 const CHAT = { status: "ready", plan: { kind: "chat", name: "PRO", title: "Pro" }, apiKey: null }
+
+/**
+ * What the official `vibe --setup` sign-in leaves behind: a Vibe-scoped API key.
+ * `_KEY_SCOPES` maps the chat plan to "vibe"; `_api_key` fills the view only for a
+ * `Bearer` api-key snapshot, so the preview and the scope are the whole view.
+ */
+const VIBE_KEY = {
+  status: "ready",
+  plan: { kind: "chat", name: "PRO", title: "Pro" },
+  apiKey: { preview: "****abcd", scope: "vibe", accessScope: "personal_and_shared" },
+}
 
 /** What Vibe reports when the selected model is not on its Mistral backend. */
 const NOT_MISTRAL = { status: "unavailable", plan: CHAT.plan, apiKey: null }
@@ -108,12 +126,81 @@ describe("the allowance gate (B3)", () => {
     expect(message).toContain("plan kind `mistral_code`")
   })
 
-  test("a chat plan with an API key as the active credential is refused", async () => {
+  test("a ready account on the chat plan with a Vibe-scoped key is admitted", async () => {
+    // The subscription login: `vibe --setup` stores a Vibe-scoped key, so a gate
+    // that refused any API key would refuse the documented sign-in by construction.
+    const h = harness({ turns: [[{ text: "done" }]], account: VIBE_KEY })
+    const parts = await h.drive({ prompt: PROMPT })
+    expect(parts.length).toBeGreaterThan(0)
+    expect(h.entries("recv").filter((entry) => entry.method === "session/prompt").length).toBe(1)
+    expect(h.storage.values.has(STORAGE_ADMISSION + "session-1")).toBe(false)
+    await h.dispose()
+  })
+
+  test("a chat plan with a workspace-scoped key is refused", async () => {
+    // `_KEY_SCOPES` maps the API plan to "workspace": such a key draws on the API
+    // allowance, whatever plan kind a future runtime pairs it with.
     const message = await refusal({
-      account: { status: "ready", plan: CHAT.plan, apiKey: { preview: "****abcd", scope: "vibe" } },
+      account: { status: "ready", plan: CHAT.plan, apiKey: { preview: "****wxyz", scope: "workspace" } },
     })
-    expect(message).toContain("API key")
-    expect(message).toContain("official sign-in")
+    expect(message).toContain("scope `workspace`")
+    expect(message).toContain("another allowance")
+  })
+
+  test("a chat plan with a Mistral Code key is refused", async () => {
+    const message = await refusal({
+      account: { status: "ready", plan: CHAT.plan, apiKey: { preview: "****code", scope: "codestral" } },
+    })
+    expect(message).toContain("scope `codestral`")
+  })
+
+  test("a key view without a scope is refused, never admitted by default", async () => {
+    const message = await refusal({
+      account: { status: "ready", plan: CHAT.plan, apiKey: { preview: "****nope" } },
+    })
+    expect(message).toContain("scope missing")
+  })
+
+  test("pay-as-you-go on the account's budget is refused", async () => {
+    // Usage past the allowance would be billed instead of paused; the worker never
+    // falls back to paid usage (owner constraint).
+    const message = await refusal({
+      account: {
+        status: "ready",
+        plan: CHAT.plan,
+        apiKey: null,
+        budget: { usagePercentage: 42.5, resetAt: "2026-12-01T00:00:00Z", paygEnabled: true },
+      },
+    })
+    expect(message).toContain("pay-as-you-go is enabled on this Mistral account")
+    expect(message).toContain("can never spill into paid billing")
+  })
+
+  test("an absent budget is admitted, because Vibe still enforces the allowance", async () => {
+    // `_budget_view` returns None when the billing read timed out (`_settled`), and
+    // a missing budget is not evidence of PAYG.
+    const h = harness({
+      turns: [[{ text: "done" }]],
+      account: { status: "ready", plan: CHAT.plan, apiKey: null, budget: null },
+    })
+    const parts = await h.drive({ prompt: PROMPT })
+    expect(parts.length).toBeGreaterThan(0)
+    await h.dispose()
+  })
+
+  test("a budget with pay-as-you-go off is admitted", async () => {
+    const h = harness({
+      turns: [[{ text: "done" }]],
+      account: {
+        status: "ready",
+        plan: CHAT.plan,
+        apiKey: null,
+        budget: { usagePercentage: 10, resetAt: null, paygEnabled: false },
+      },
+    })
+    const parts = await h.drive({ prompt: PROMPT })
+    expect(parts.length).toBeGreaterThan(0)
+    await h.dispose()
   })
 
   test("a missing plan is refused, never assumed", async () => {

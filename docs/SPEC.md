@@ -301,9 +301,13 @@ The final role list is confirmed against the pinned OMO Slim preset in W4.
    the gate: Vibe builds `AccountView` from the session's *active* model (`_account.py:402` answers `unavailable` when
    `is_active_model_mistral()` is false, and a `ready` view is only built for the Mistral backend), so a read before
    the selection describes the previous model — the stale-lookup case. Refuse on an organisation, a workspace, a
-   status Vibe does not report as ready for the selected model, a plan kind other than `chat`, an `apiKey` in the
-   view, and on a failure of either call. The order, the provider check and the fixtures that pin both directions
-   are recorded in `docs/STATUS.md` (fix round 2). The documented limit stays.
+   status Vibe does not report as ready for the selected model, a plan kind other than `chat`, an `apiKey` view whose
+   scope is not `vibe`, a `budget` view with `paygEnabled`, and on a failure of either call. A subscription login is
+   itself a Vibe-scoped key (`vibe/setup/auth/api_key_persistence.py` → `set_api_key_in_keyring`; `_KEY_SCOPES` maps
+   `AccountPlanKind.CHAT` to `"vibe"`), so the gate admits a `vibe`-scoped key and an absent `apiKey` (user token),
+   and refuses every other scope. Pay-as-you-go is refused because usage past the allowance would be billed instead
+   of paused. The order, the provider check and the fixtures that pin every direction are recorded in
+   `docs/STATUS.md` (fix round 3). What the gate does not check — the remaining allowance — stays documented.
 10. **Lazy AGENTS.md reads and the scratchpad:** W6 establishes the open roots with no trust and what the lazy hook
     returns. If content is returned without a host read decision, restrict it (for example `include_project_context`
     or the hook surface) before enabling reads. The scratchpad tool is `never`. The file-route scratchpad exception

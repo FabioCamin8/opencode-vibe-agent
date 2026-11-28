@@ -12,9 +12,9 @@ The plugin never reads or copies a credential and never touches `~/.vibe`.
 Authorization is OpenCode's own: each of those asks is an assertion against your effective policy, so an `ask` rule
 publishes **OpenCode's own approval prompt** — the plugin adds no prompt, suppresses none and evaluates nothing
 itself. That interactive path is supported only once the packaged-host proof (SPEC §9.5, part of W6) has passed; it
-has **not** run yet, and `docs/STATUS.md` says so. `allow` and `deny` rules work today. Only the subscription chat
-plan on Vibe's own sign-in may reach inference: an API key, the API plan or Mistral Code is refused, never billed by
-this plugin.
+has **not** run yet, and `docs/STATUS.md` says so. `allow` and `deny` rules work today. Only a Vibe subscription
+credential may reach inference — plan kind `chat`, a Vibe-scoped key or Vibe's own user token, and no pay-as-you-go —
+never a workspace key, the API plan, Mistral Code or paid overage.
 
 Contract: [`docs/SPEC.md`](docs/SPEC.md) (v0.4, revision 3; §9 is binding). Cleanup record of the previous
 MCP-bridge provider: tag `mcp-bridge-final`. Tests: `test/` (a scripted fake Vibe over a real contained child; no
@@ -68,13 +68,43 @@ is used as any other CLI would be. When nothing is found the provider stays regi
    vibe --setup
    ```
 
-   This is the official keyring path: the credential is stored in the OS keyring (service `ai.mistral.vibe`) and
-   read by the runtime at start-up. The plugin never sees it, never stores it, never copies it.
+   Sign in with the account that holds the Vibe subscription (the browser sign-in). That flow stores the Vibe key
+   in the OS keyring — service `ai.mistral.vibe`, account `MISTRAL_API_KEY`
+   (`vibe/utils/keyring.py:374-380` via `vibe/setup/auth/api_key_persistence.py:217-247`) — and removes any
+   plaintext copy from `~/.vibe/.env`. The plugin reads nothing itself, never stores a key and never copies one.
 3. Add the plugin entry above and restart OpenCode. The provider appears as `vibe-agent`.
 
+How that key reaches the child, exactly: the plugin sets `VIBE_HOME` to its own generated home and drops
+`MISTRAL_API_KEY` from the child environment, so `vibe-acp` resolves the key exactly as it does for a plain `vibe`
+run with no key in the environment — through `resolve_api_key_with_origin` → `get_api_key_from_keyring` →
+`keyring.get_password("ai.mistral.vibe", "MISTRAL_API_KEY")` (`vibe/utils/api_keys.py:101-127`,
+`vibe/utils/keyring.py:242`). Two consequences:
+
+- The OS keyring is keyed per user, not per `VIBE_HOME`, so the entry the setup flow wrote is the one the child
+  reads. That is why the official setup above is all the authentication the worker needs.
+- Vibe's one file fallback — `$VIBE_HOME/.env`, loaded by `load_dotenv_values` when the keyring is unavailable
+  (`vibe/setup/auth/api_key_persistence.py:234-244`) — cannot be used here: `VIBE_HOME` is the plugin's home, that
+  home refuses a `.env`, and `~/.vibe/.env` is never read. A host whose OS keyring does not work has no usable
+  credential: fix the keyring (or log in on a desktop session that has one) rather than exporting a key.
+
 The plugin generates its own `VIBE_HOME` and exports it to each child, so Vibe's settings, sessions and caches are
-not shared with your `~/.vibe`. The keyring entry lives outside `VIBE_HOME`, which is why the official setup above
-is all the authentication the worker needs. Configuration isolation is described below.
+not shared with your `~/.vibe`. Configuration isolation is described below.
+
+### What the credential gate verifies
+
+Before the first prompt of every turn, `account/read` must answer, for the model that will actually run:
+
+- **status `ready`**, and **plan kind `chat`** — every Vibe subscription tier, the free tier included. Plan kind
+  `api` (a workspace key) and `mistral_code` are other product lines on other allowances, and are refused;
+- **the credential is Vibe's**: either an `apiKey` view whose scope is `vibe` (what the official sign-in stores) or
+  no `apiKey` at all, which is Vibe's own user token. A key with any other scope, or one Vibe reports with no scope,
+  is refused;
+- **pay-as-you-go is off**: if the account's budget view says `paygEnabled`, the turn is refused, because usage past
+  the allowance would be billed instead of paused and this plugin never falls back to paid usage. A budget Vibe did
+  not send (its billing read is time-bounded) is not evidence of PAYG, so the turn proceeds.
+
+What it does **not** verify is the remaining allowance. Vibe enforces that itself, and a quota error surfaces as
+Vibe reports it.
 
 ### What the plugin refuses to inherit
 
@@ -269,17 +299,22 @@ provider.
   `is_active_model_mistral()` is false, and only that backend builds a `ready` view), so a read taken before the
   selection would describe the model the session started on. A final model whose provider is not Vibe's Mistral
   inference backend is therefore refused, and two fixtures pin both directions of that ordering.
-- The allowance is decided for that final selection and before any prompt: only plan kind `chat` may run. The API
-  plan, Mistral Code, an unknown or missing plan, an `apiKey` in Vibe's answer and an unreadable answer are all
-  refused, so an API key that Vibe itself picked up can never reach inference through this plugin.
+- The allowance is decided for that final selection and before any prompt: only plan kind `chat` may run, and only
+  with Vibe's own credential — an `apiKey` view scoped `vibe` (what the official `vibe --setup` sign-in stores) or no
+  `apiKey` at all (Vibe's user token). The API plan, Mistral Code, an unknown or missing plan, a key with another
+  scope or with no scope, and an unreadable answer are all refused, so a workspace or Mistral Code key can never
+  reach inference through this plugin.
   - What this checks is the **plan family, not the remaining allowance**: plan kind `chat` covers every Vibe
     subscription tier, the free tier included, and Vibe enforces the allowance itself. A refusal here means "not a
     Vibe subscription", not "out of quota".
-  - The credential signal has a known limit, stated plainly: `apiKey` present is positive evidence of an API-key
-    credential (`_api_key` fills it only when the resolved credential snapshot's kind is `api_key`, one of the three
-    kinds in `_credentials_port.py:10`), but `apiKey` **absent** is not positive proof of the official sign-in — a
-    `Bearer`-less API-key snapshot is absent from the view too, and no other ACP-visible field names the credential
-    kind. The gate refuses every explicit API key and cannot certify a user token positively.
+  - Pay-as-you-go is refused as well: when `account/read` carries a budget view with `paygEnabled`, usage past the
+    allowance would be billed instead of paused (`_budget_view`, `_account.py:456-467`), so the turn is refused with
+    the reason and the plugin never runs on paid overage. A budget Vibe did not send — its billing read is bounded by
+    `_BILLING_GRACE_SECONDS` — is not evidence of PAYG, and the turn proceeds with Vibe enforcing the allowance.
+  - The credential claim is exact. `_KEY_SCOPES` (`_account.py:82-86`) derives the view's scope from the plan kind —
+    `chat` → `vibe` — so the scope restates the plan family rather than re-reading the key; the gate compares both,
+    and the evidence the view adds is that an API key was the active credential (`_api_key`, `_account.py:470-478`,
+    fills the view only for a `Bearer` api-key snapshot). An absent view is a user token.
 
 ### Rollback
 
@@ -367,7 +402,9 @@ are satisfied by this repository. Nothing is published before the owner accepts 
 | An approval prompt appears for a Vibe file action | An `ask` rule covers `read`, `edit` or `external_directory`, and OpenCode's own prompt is asking. It is the host's prompt, not the plugin's; the interactive path is conditional on the W6 packaged-host proof. Use `allow`/`deny` rules until that gate is recorded as passed. |
 | `Vibe reports the account status ... for the selected model` | The selected model's provider is not Vibe's Mistral backend, no Mistral provider is configured, the account read failed, or the credential was rejected (`unauthorized`/`missing_key`). Pick a Vibe model and run `vibe --setup`. |
 | `the workspace identity is ambiguous` | Only one of the session and this plugin's host reports a workspace id. Open the session from a project workspace (both report one) or from a plain directory (neither does). |
-| `only the subscription chat plan ... may run here` | Vibe's account reports the API plan or Mistral Code, or an API key is the active credential. Sign in with `vibe --setup` on a Vibe subscription account. |
+| `only the subscription chat plan ... may run here` | Vibe's account reports the API plan or Mistral Code. Sign in with `vibe --setup` on the Vibe subscription account. |
+| `Vibe reports an API key with the scope ...` | The key in Vibe's keyring is a workspace or Mistral Code key. Run `vibe --setup` and sign in with the Vibe subscription account; the key it stores then carries scope `vibe`. |
+| `pay-as-you-go is enabled on this Mistral account` | The account's Vibe budget has PAYG on, so usage past the allowance would be billed. Turn it off in the Mistral console and retry; the plugin never runs on paid overage. |
 
 ## Licence and attribution
 

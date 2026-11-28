@@ -199,6 +199,13 @@ export class TurnRefused extends Error {
 const SUBSCRIPTION_PLAN = "chat"
 
 /**
+ * The key scope a subscription login carries: `_KEY_SCOPES` maps
+ * `AccountPlanKind.CHAT` to "vibe", and Vibe's own sign-in persists exactly that
+ * key (see `allowance`).
+ */
+const VIBE_KEY_SCOPE = "vibe"
+
+/**
  * The only ACP stop reason that ends a turn on its own terms. `max_tokens` is a
  * truncated answer, `refusal` is a refusal, `cancelled` was cancelled and
  * `max_turn_requests` hit a limit: each can leave work unaccounted, so none of
@@ -586,29 +593,35 @@ export class Turns {
   }
 
   /**
-   * The allowance gate (§9.9): only Vibe's own sign-in with the subscription chat
-   * plan may reach inference. Vibe reports the plan kind and, for an API-key
-   * credential, an `apiKey` view in `account/read`; anything else — an API plan,
-   * Mistral Code, an unknown or missing plan, an API key in the view — is refused
-   * here, after the final model is selected and before any prompt. There is no
-   * fallback: this plugin never bills the API allowance.
+   * The allowance gate (§9.9): only a Vibe subscription credential may reach
+   * inference, and only while no paid overage is armed. The gate needs three
+   * answers from `account/read`, after the final model is selected and before any
+   * prompt, and refuses on anything else:
    *
-   * The positive signal is limited, and this is the exact limit:
-   * - `apiKey` is positive evidence of an API key. `_api_key`
-   *   (`_account.py:470-478`) returns the key only when the resolved credential
-   *   snapshot's kind is `api_key` and its header starts with `Bearer `, and
-   *   `_credentials_port.py:10` lists exactly three kinds: `api_key`,
-   *   `oauth_access_token` and `oidc_id_token`. So `apiKey` present means the
-   *   active credential is an API key.
-   * - `apiKey` *absent* is not positive evidence of a user token: a `Bearer`-less
-   *   api_key snapshot is absent from the view too. No ACP-visible field names the
-   *   credential kind, so the plugin cannot certify the official sign-in
-   *   positively; the README states that limit.
-   * - The plan family is not evidence either: plan kind `chat` covers every Vibe
-   *   subscription tier including the free tier, and the credential scope
-   *   `_KEY_SCOPES` maps a chat-scoped API key to the same `vibe` scope. What this
-   *   gate checks is the plan family, not the remaining allowance, which Vibe
-   *   enforces itself.
+   * - `plan.kind` must be `chat`, which covers every Vibe subscription tier, the
+   *   free tier included (`_CHAT_PLAN_TITLES`). `api` and `mistral_code` are key
+   *   scopes for other product lines (`_KEY_SCOPES`), so they are other
+   *   allowances.
+   * - A credential the view names must be a Vibe key. Vibe 3.1.4's subscription
+   *   login *is* such a key: `vibe/setup/auth/api_key_persistence.py` persists the
+   *   key minted by the browser sign-in through `set_api_key_in_keyring`
+   *   (`vibe/utils/keyring.py:374-380`, service `ai.mistral.vibe`), and
+   *   `_account.py` maps `AccountPlanKind.CHAT` to the `vibe` scope. So an
+   *   `apiKey` with scope `vibe` is the documented subscription credential, and
+   *   any other scope — a workspace key, a Mistral Code key, or one Vibe reports
+   *   without a scope — is refused.
+   * - An *absent* `apiKey` is a user token: `_api_key` returns `None` unless the
+   *   resolved snapshot's kind is `api_key` with a `Bearer` header, and
+   *   `_credentials_port.py:10` lists the three kinds. A user token reads the same
+   *   chat plan, so it is admitted.
+   * - `budget.paygEnabled` must not be `true`. With pay-as-you-go armed, usage
+   *   past the allowance is billed instead of paused (`_budget_view`,
+   *   `models.py:121-127`), and this worker never bills. A budget Vibe did not
+   *   send — its billing read is bounded by `_BILLING_GRACE_SECONDS` and the view
+   *   is then built without one — is no evidence of PAYG, so the turn proceeds.
+   *
+   * What is *not* checked is the remaining allowance: Vibe enforces it, and the
+   * README says so next to the rest of this gate's exact scope.
    */
   private allowance(account: Record<string, unknown>): void {
     const plan = account.plan
@@ -621,11 +634,24 @@ export class Turns {
           "Sign in with `vibe --setup` on a Vibe subscription account and retry.",
       )
     }
-    // The one positive credential signal Vibe's ACP answer carries: an API key.
-    if (account.apiKey !== undefined && account.apiKey !== null) {
+    const apiKey = account.apiKey
+    if (apiKey !== undefined && apiKey !== null) {
+      const scope = typeof apiKey === "object" ? (apiKey as Record<string, unknown>).scope : undefined
+      if (scope !== VIBE_KEY_SCOPE) {
+        throw new TurnRefused(
+          `vibe-agent: Vibe reports an API key with the scope ` +
+            `${typeof scope === "string" ? `\`${scope}\`` : "missing"}, so the turn is refused. ` +
+            "Only a Vibe-scoped key (scope `vibe`) — what the official `vibe --setup` sign-in stores — or Vibe's " +
+            "own user token may run here; a workspace key or a Mistral Code key draws on another allowance.",
+        )
+      }
+    }
+    const budget = account.budget
+    const payg = budget && typeof budget === "object" ? (budget as Record<string, unknown>).paygEnabled : undefined
+    if (payg === true) {
       throw new TurnRefused(
-        "vibe-agent: Vibe reports an API key as the active credential, so the turn is refused. " +
-          "The worker runs only Vibe's official sign-in; remove the API key with `vibe --setup` and retry.",
+        "vibe-agent: pay-as-you-go is enabled on this Mistral account; v0.1.0 refuses to run so usage can never " +
+          "spill into paid billing. Turn pay-as-you-go off for Vibe in the Mistral console and retry.",
       )
     }
   }
