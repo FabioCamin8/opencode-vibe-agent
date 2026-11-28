@@ -1,10 +1,15 @@
 // The permission mapping and answer choice (SPEC §4, §9.4, §9.5).
 //
 // Every case here is about what OpenCode is asked, not about what Vibe is told:
-// the resource forms, the refusals, and the option that is selected.
+// the wire input each tool announces, the resource forms, the refusals, and the
+// option that is selected.
+//
+// The fixtures are copied from a real Vibe 3.1.4 session (`poc/logs/n2-acp.log`):
+// a `tool_call` announcement carrying the camelCase `rawInput`, its
+// `tool_call_update`, and the id-only `session/request_permission` that follows.
 
 import { describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
 import { Effect, Fiber } from "effect"
@@ -15,11 +20,146 @@ import {
   decide,
   map,
   type AnnouncedCall,
+  type Assert,
   type AssertRequest,
 } from "../src/acp/permission.ts"
 import type { PermissionRequest } from "../src/acp/client.ts"
 
 const slash = (value: string) => value.replaceAll("\\", "/")
+
+/** The ACP session and call ids of the recorded session. */
+const SESSION = "53f0610f-2184-9261-7448-3dbc0654931b"
+const CALL = "effect-db32118a-caa7-5f3d-9144-28b9dfa47ffe"
+
+/** The options Vibe offers for a file outside the workdir (`n2-acp.log:23`). */
+const OUTSIDE_OPTIONS = [
+  { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+  { optionId: "allow_session_exact", name: "Allow this file only for this session", kind: "allow_always" },
+  { optionId: "allow_permanent_exact", name: "Always allow this file", kind: "allow_always" },
+  { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+]
+
+/** The options Vibe offers for a file inside the workdir (`n2-acp.log:29`). */
+const INSIDE_OPTIONS = [
+  { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+  { optionId: "allow_always", name: "Allow for remainder of this session", kind: "allow_always" },
+  { optionId: "allow_always_permanent", name: "Always allow", kind: "allow_always" },
+  { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+]
+
+interface Wire {
+  /** The `session/update` announcement, with the input OpenCode must judge. */
+  readonly call: Record<string, unknown> & { rawInput?: unknown }
+  /** Its terminal `tool_call_update`. */
+  readonly update: Record<string, unknown>
+  /** The id-only `session/request_permission`. */
+  readonly request: PermissionRequest
+}
+
+/** A `read_file` on one path, as Vibe announced it (`n2-acp.log:22`, `:40`). */
+function wireRead(file: string): Wire {
+  return {
+    call: {
+      sessionUpdate: "tool_call",
+      toolCallId: CALL,
+      title: `Reading ${file}`,
+      kind: "read",
+      status: "in_progress",
+      locations: [{ path: file, _meta: { type: "file" } }],
+      rawInput: { filePath: slash(file), offset: null, limit: 2000 },
+      _meta: { tool_name: "read_file", effect_kind: "file_read" },
+    },
+    update: {
+      sessionUpdate: "tool_call_update",
+      toolCallId: CALL,
+      kind: "read",
+      status: "completed",
+      content: [{ content: { text: `Read 1 line from ${file}`, type: "text" }, type: "content" }],
+      rawOutput: {
+        filePath: file,
+        content: "outside-content\n",
+        numLines: 1,
+        startLine: 1,
+        requestedOffset: null,
+        requestedLimit: 2000,
+        totalLines: null,
+        wasTruncated: false,
+      },
+      _meta: { tool_name: "read_file", effect_kind: "file_read" },
+    },
+    request: { sessionId: SESSION, toolCall: { toolCallId: CALL }, options: OUTSIDE_OPTIONS },
+  }
+}
+
+/** A `write_file` (`n2-acp.log:28`). */
+function wireWrite(file: string, content = "alpha\n"): Wire {
+  return {
+    call: {
+      sessionUpdate: "tool_call",
+      toolCallId: CALL,
+      title: `Writing ${file}`,
+      kind: "edit",
+      status: "in_progress",
+      content: [{ path: file, newText: content, type: "diff" }],
+      locations: [{ path: file }],
+      rawInput: { filePath: slash(file), content },
+      _meta: { tool_name: "write_file", effect_kind: "file_write" },
+    },
+    update: {
+      sessionUpdate: "tool_call_update",
+      toolCallId: CALL,
+      kind: "edit",
+      status: "completed",
+      content: [{ path: file, newText: content, type: "diff" }],
+      rawOutput: { filePath: file, content, fileExisted: false, previousContent: null },
+      _meta: { tool_name: "write_file", effect_kind: "file_write" },
+    },
+    request: { sessionId: SESSION, toolCall: { toolCallId: CALL }, options: INSIDE_OPTIONS },
+  }
+}
+
+/** An `edit` (`n2-acp.log:34`). */
+function wireEdit(file: string, before = "alpha\n", after = "beta\n"): Wire {
+  return {
+    call: {
+      sessionUpdate: "tool_call",
+      toolCallId: CALL,
+      title: `Editing ${file}`,
+      kind: "edit",
+      status: "in_progress",
+      content: [{ path: file, oldText: before, newText: after, type: "diff" }],
+      locations: [{ path: file }],
+      rawInput: { filePath: slash(file), oldString: before, newString: after, replaceAll: false },
+      _meta: { tool_name: "edit", effect_kind: "file_edit" },
+    },
+    update: {
+      sessionUpdate: "tool_call_update",
+      toolCallId: CALL,
+      kind: "edit",
+      status: "completed",
+      content: [{ path: file, oldText: before, newText: after, type: "diff" }],
+      rawOutput: { filePath: file, oldString: before, newString: after, occurrences: 1 },
+      _meta: { tool_name: "edit", effect_kind: "file_edit" },
+    },
+    request: { sessionId: SESSION, toolCall: { toolCallId: CALL }, options: INSIDE_OPTIONS },
+  }
+}
+
+/**
+ * The announcement map a turn builds from the stream: the call id, the tool name
+ * from `_meta.tool_name`, and the announced `rawInput`.
+ */
+function announced(...wires: Wire[]): Map<string, AnnouncedCall> {
+  const calls = new Map<string, AnnouncedCall>()
+  for (const { call } of wires) {
+    const id = String(call.toolCallId)
+    const meta = call._meta as { tool_name?: string } | undefined
+    const tool = typeof call.name === "string" ? call.name : meta?.tool_name
+    if (calls.has(id) || tool === undefined || call.rawInput === undefined) continue
+    calls.set(id, { id, tool, rawInput: call.rawInput })
+  }
+  return calls
+}
 
 /** Symlinks need a privilege on Windows; skip the case where it is refused. */
 function canSymlink(): boolean {
@@ -27,7 +167,7 @@ function canSymlink(): boolean {
   writeFileSync(join(root, "target"), "x")
   try {
     symlinkSync(join(root, "target"), join(root, "link"))
-    return existsSync(join(root, "link"))
+    return true
   } catch {
     return false
   }
@@ -42,102 +182,67 @@ function workspace(): { location: string; outside: string } {
   return { location, outside }
 }
 
-function request(id: string, overrides: Partial<PermissionRequest["toolCall"]> = {}, sessionId = "acp-1"): PermissionRequest {
-  return {
-    sessionId,
-    toolCall: { toolCallId: id, ...overrides },
-    options: [
-      { optionId: "allow_once", kind: "allow_once" },
-      { optionId: "allow_always", kind: "allow_always" },
-      { optionId: "allow_always_permanent", kind: "allow_always" },
-      { optionId: "reject_once", kind: "reject_once" },
-    ],
-  }
-}
-
-function announced(id: string, tool: string, input: unknown): Map<string, AnnouncedCall> {
-  return new Map([[id, { id, tool, rawInput: input }]])
-}
-
-describe("the file resource forms", () => {
-  test("an inside file is a workspace-relative, slash-normalised resource", () => {
+describe("the wire input", () => {
+  test("a read_file maps to a read of the canonical file", () => {
     const { location } = workspace()
     mkdirSync(join(location, "src"))
     writeFileSync(join(location, "src", "a.ts"), "x")
-    const file = join(location, "src", "a.ts")
+    const wire = wireRead(join(location, "src", "a.ts"))
     const mapping = map({
-      request: request("c1"),
-      acpSessionId: "acp-1",
-      calls: announced("c1", "read_file", { file_path: file }),
+      request: wire.request,
+      acpSessionId: SESSION,
+      calls: announced(wire),
       location,
     })
-    expect(mapping.kind).toBe("assert")
-    if (mapping.kind !== "assert") return
+    if (mapping.kind !== "assert") throw new Error(`expected assert, got ${mapping.kind}`)
+    expect(mapping.tool).toBe("read_file")
     expect(mapping.checks).toEqual([{ action: "read", resources: ["src/a.ts"] }])
     // A relative deny such as `src/**` settles this resource; an absolute path
     // would not (Oracle B3).
     expect(mapping.checks[0]!.resources[0]!.startsWith(location)).toBe(false)
   })
 
-  test("a new file is canonicalised through its parent", () => {
+  test("a write_file maps to an edit, canonicalised through its parent", () => {
     const { location } = workspace()
     mkdirSync(join(location, "docs"))
-    const mapping = map({
-      request: request("c1"),
-      acpSessionId: "acp-1",
-      calls: announced("c1", "write_file", { file_path: join(location, "docs", "new.md") }),
-      location,
-    })
+    const wire = wireWrite(join(location, "docs", "new.md"))
+    const mapping = map({ request: wire.request, acpSessionId: SESSION, calls: announced(wire), location })
     if (mapping.kind !== "assert") throw new Error(`expected assert, got ${mapping.kind}`)
+    expect(mapping.tool).toBe("write_file")
     expect(mapping.checks).toEqual([{ action: "edit", resources: ["docs/new.md"] }])
   })
 
-  test("an outside file needs its directory glob and its own action", () => {
+  test("an edit outside the workspace needs its directory glob and its own action", () => {
     const { location, outside } = workspace()
     writeFileSync(join(outside, "b.txt"), "x")
-    const file = join(outside, "b.txt")
-    const mapping = map({
-      request: request("c1"),
-      acpSessionId: "acp-1",
-      calls: announced("c1", "edit", { file_path: file }),
-      location,
-    })
+    const wire = wireEdit(join(outside, "b.txt"))
+    const mapping = map({ request: wire.request, acpSessionId: SESSION, calls: announced(wire), location })
     if (mapping.kind !== "assert") throw new Error(`expected assert, got ${mapping.kind}`)
+    expect(mapping.tool).toBe("edit")
     expect(mapping.checks).toEqual([
       { action: "external_directory", resources: [slash(join(outside, "*"))] },
-      { action: "edit", resources: [slash(file)] },
+      { action: "edit", resources: [slash(join(outside, "b.txt"))] },
     ])
   })
 
-  test.skipIf(!canSymlink())("a symlink to the outside is judged as its target", () => {
-    const { location, outside } = workspace()
-    const secret = join(outside, "secret.txt")
-    writeFileSync(secret, "x")
-    const link = join(location, "innocent.txt")
-    symlinkSync(secret, link)
-    if (!existsSync(link)) return
-    const target = canonicalTarget(location, link)
-    expect(target?.inside).toBe(false)
-    expect(target?.absolute).toBe(secret)
-    const mapping = map({
-      request: request("c1"),
-      acpSessionId: "acp-1",
-      calls: announced("c1", "read_file", { file_path: link }),
-      location,
-    })
+  test("the announcement and its update carry the same input, and the update is not a second target", () => {
+    const { location } = workspace()
+    writeFileSync(join(location, "a.txt"), "x")
+    const wire = wireRead(join(location, "a.txt"))
+    // A turn announces the `tool_call` and then the `tool_call_update`; only the
+    // first carries the input, and both name the same call.
+    const calls = announced(wire, { ...wire, call: wire.update as Record<string, unknown> & { rawInput?: unknown } })
+    expect(calls.size).toBe(1)
+    const mapping = map({ request: wire.request, acpSessionId: SESSION, calls, location })
     if (mapping.kind !== "assert") throw new Error(`expected assert, got ${mapping.kind}`)
-    expect(mapping.checks[0]).toEqual({ action: "external_directory", resources: [slash(join(outside, "*"))] })
+    expect(mapping.checks).toEqual([{ action: "read", resources: ["a.txt"] }])
   })
 
   test("the checks never carry a save or a second resource entry", () => {
     const { location } = workspace()
     writeFileSync(join(location, "a.txt"), "x")
-    const mapping = map({
-      request: request("c1"),
-      acpSessionId: "acp-1",
-      calls: announced("c1", "read_file", { file_path: join(location, "a.txt") }),
-      location,
-    })
+    const wire = wireRead(join(location, "a.txt"))
+    const mapping = map({ request: wire.request, acpSessionId: SESSION, calls: announced(wire), location })
     if (mapping.kind !== "assert") throw new Error("expected assert")
     for (const check of mapping.checks) {
       expect(Object.keys(check).sort()).toEqual(["action", "resources"])
@@ -146,15 +251,71 @@ describe("the file resource forms", () => {
   })
 })
 
+describe("an unknown wire shape", () => {
+  const { location } = workspace()
+  writeFileSync(join(location, "a.txt"), "x")
+  const file = join(location, "a.txt")
+
+  /** Maps one announced `rawInput` for one tool, and returns the refusal. */
+  const refused = (tool: string, rawInput: unknown) => {
+    const call = { id: CALL, tool, rawInput }
+    const mapping = map({
+      request: { sessionId: SESSION, toolCall: { toolCallId: CALL }, options: INSIDE_OPTIONS },
+      acpSessionId: SESSION,
+      calls: new Map([[CALL, call]]),
+      location,
+    })
+    return mapping.kind === "refuse" ? mapping.reason : undefined
+  }
+
+  test("the snake_case name Vibe never sends is refused", () => {
+    expect(refused("read_file", { file_path: file })).toContain("unknown field file_path")
+    expect(refused("write_file", { file_path: file, content: "x" })).toContain("unknown field file_path")
+  })
+
+  test("a batch edit is refused rather than guessed at", () => {
+    expect(refused("edit", { filePath: file, changes: [{ oldString: "a", newString: "b" }] })).toContain(
+      "unknown field changes",
+    )
+  })
+
+  test("a field of the wrong type is refused", () => {
+    expect(refused("read_file", { filePath: file, offset: "0", limit: 2000 })).toContain("not an integer")
+    expect(refused("read_file", { filePath: file, limit: 1.5 })).toContain("not an integer")
+    expect(refused("write_file", { filePath: file })).toContain("no text content")
+    expect(refused("write_file", { filePath: file, content: 3 })).toContain("no text content")
+    expect(refused("edit", { filePath: file, oldString: "a", newString: 2 })).toContain("no oldString/newString")
+    expect(refused("edit", { filePath: file, oldString: "a", newString: "b", replaceAll: "yes" })).toContain(
+      "no oldString/newString",
+    )
+  })
+
+  test("an input without a target, or that is not an object at all, is refused", () => {
+    expect(refused("read_file", { filePath: 42 })).toContain("no filePath")
+    expect(refused("read_file", { filePath: "" })).toContain("no filePath")
+    expect(refused("read_file", "a.txt")).toContain("no structured input")
+    expect(refused("read_file", [])).toContain("no structured input")
+    expect(refused("read_file", null)).toContain("no structured input")
+  })
+
+  test("the absent read options are accepted, and a present one must be integral", () => {
+    expect(refused("read_file", { filePath: file, offset: null, limit: 2000 })).toBeUndefined()
+    expect(refused("read_file", { filePath: file })).toBeUndefined()
+    expect(refused("write_file", { filePath: file, content: "" })).toBeUndefined()
+    expect(refused("edit", { filePath: file, oldString: "a", newString: "b" })).toBeUndefined()
+  })
+})
+
 describe("refusals", () => {
   const { location } = workspace()
   writeFileSync(join(location, "a.txt"), "x")
   const inside = join(location, "a.txt")
+  const wire = wireRead(inside)
 
   const refused = (input: { calls: Map<string, AnnouncedCall>; request?: PermissionRequest; location?: string }) => {
     const mapping = map({
-      request: input.request ?? request("c1"),
-      acpSessionId: "acp-1",
+      request: input.request ?? wire.request,
+      acpSessionId: SESSION,
       calls: input.calls,
       location: input.location ?? location,
     })
@@ -166,20 +327,31 @@ describe("refusals", () => {
   })
 
   test("another ACP session", () => {
-    expect(refused({ calls: announced("c1", "read_file", { file_path: inside }), request: request("c1", {}, "acp-2") })).toContain(
-      "another ACP session",
-    )
+    expect(
+      refused({
+        calls: announced(wire),
+        request: { ...wire.request, sessionId: "53f0610f-0000-0000-0000-000000000000" },
+      }),
+    ).toContain("another ACP session")
   })
 
   test("a tool outside the catalogue", () => {
-    expect(refused({ calls: announced("c1", "bash", { file_path: inside }) })).toContain("no OpenCode action")
+    // Shell is pinned to `never`, so its announcement is not even decoded.
+    const call = { id: CALL, tool: "bash", rawInput: { command: "echo hi" } }
+    const mapping = map({
+      request: wire.request,
+      acpSessionId: SESSION,
+      calls: new Map([[CALL, call]]),
+      location,
+    })
+    expect(mapping).toEqual({ kind: "refuse", reason: expect.stringContaining("no OpenCode action") })
   })
 
   test("a request that names another tool than the announcement", () => {
     expect(
       refused({
-        calls: announced("c1", "read_file", { file_path: inside }),
-        request: request("c1", { _meta: { tool_name: "write_file" } }),
+        calls: announced(wire),
+        request: { ...wire.request, toolCall: { toolCallId: CALL, _meta: { tool_name: "write_file" } } },
       }),
     ).toContain("names write_file")
   })
@@ -187,25 +359,60 @@ describe("refusals", () => {
   test("a request whose input differs from the announcement", () => {
     expect(
       refused({
-        calls: announced("c1", "read_file", { file_path: inside }),
-        request: request("c1", { rawInput: { file_path: join(location, "other.txt") } }),
+        calls: announced(wire),
+        request: {
+          ...wire.request,
+          toolCall: { toolCallId: CALL, rawInput: { filePath: slash(join(location, "other.txt")) } },
+        },
       }),
     ).toContain("differs from the announced input")
   })
 
-  test("an announcement without a file target", () => {
-    expect(refused({ calls: announced("c1", "read_file", { file_path: 42 }) })).toContain("no file_path")
+  test("a relative filePath resolves against the location", () => {
+    expect(refused({ calls: announced(wireRead("a.txt")) })).toBeUndefined()
+    expect(refused({ calls: announced(wireRead(relative(location, inside))) })).toBeUndefined()
   })
 
-  test("a target that is not canonical", () => {
-    expect(refused({ calls: announced("c1", "read_file", { file_path: join(location, "missing", "a.txt") }) })).toContain(
+  test("a target whose parent does not exist is refused", () => {
+    expect(refused({ calls: announced(wireRead(join(location, "missing", "a.txt"))) })).toContain(
       "not a canonical file",
     )
   })
+})
 
-  test("a relative file_path resolves against the location", () => {
-    expect(refused({ calls: announced("c1", "read_file", { file_path: "a.txt" }) })).toBeUndefined()
-    expect(refused({ calls: announced("c1", "read_file", { file_path: relative(location, inside) }) })).toBeUndefined()
+describe("links and reparse points", () => {
+  test.skipIf(!canSymlink())("a symlink at the target is refused, not followed", () => {
+    const { location, outside } = workspace()
+    const secret = join(outside, "secret.txt")
+    writeFileSync(secret, "x")
+    const link = join(location, "innocent.txt")
+    symlinkSync(secret, link)
+    // The entry exists, but the file OpenCode would be asked about is the link's
+    // target: the request is refused rather than matched against either name.
+    expect(canonicalTarget(location, link)).toBeUndefined()
+    const wire = wireRead(link)
+    const mapping = map({ request: wire.request, acpSessionId: SESSION, calls: announced(wire), location })
+    expect(mapping.kind).toBe("refuse")
+    if (mapping.kind === "refuse") expect(mapping.reason).toContain("not a canonical file")
+  })
+
+  test.skipIf(!canSymlink())("a dangling symlink is refused instead of falling back to the parent", () => {
+    const { location, outside } = workspace()
+    const dangling = join(location, "new.txt")
+    symlinkSync(join(outside, "does-not-exist.txt"), dangling)
+    expect(canonicalTarget(location, dangling)).toBeUndefined()
+    expect(canonicalTarget(location, join(outside, "does-not-exist.txt"))?.absolute).toBeDefined()
+  })
+
+  test.skipIf(process.platform !== "win32")("a junction is a reparse point and is refused", () => {
+    const { location, outside } = workspace()
+    const junction = join(location, "linked-dir")
+    // Junctions need no privilege on Windows, unlike symbolic links.
+    symlinkSync(outside, junction, "junction")
+    expect(canonicalTarget(location, junction)).toBeUndefined()
+    const wire = wireEdit(join(junction, "b.txt"))
+    const mapping = map({ request: wire.request, acpSessionId: SESSION, calls: announced(wire), location })
+    expect(mapping.kind).toBe("refuse")
   })
 })
 
@@ -230,35 +437,47 @@ describe("the assertion and the answer", () => {
   test("a typed failure is a denial and answers reject_once", async () => {
     const requests: AssertRequest[] = [{ sessionID: "s1", action: "read", resources: ["a.txt"] }]
     expect(await decide(deny, requests, () => {})).toBe("denied")
-    expect(answer(request("c1").options, "denied")).toEqual({ optionId: "reject_once" })
+    expect(answer(INSIDE_OPTIONS, "denied")).toEqual({ optionId: "reject_once" })
   })
 
   test("a defect is a plain rejection, which ends the step", async () => {
     const requests: AssertRequest[] = [{ sessionID: "s1", action: "read", resources: ["a.txt"] }]
     expect(await decide(reject, requests, () => {})).toBe("rejected")
-    expect(answer(request("c1").options, "rejected")).toEqual({ optionId: "reject_once" })
+    expect(answer(INSIDE_OPTIONS, "rejected")).toEqual({ optionId: "reject_once" })
   })
 
-  test("an interrupted assertion is a cancel, not an answer", async () => {
+  test("the whole chain is one fiber, and a fence interrupts it once", async () => {
     const fibers: Array<Fiber.Fiber<void, unknown>> = []
-    const pending = decide(() => Effect.never, [{ sessionID: "s1", action: "read", resources: ["a"] }], (fiber) =>
-      fibers.push(fiber),
+    let finalizers = 0
+    const hanging: Assert = () =>
+      Effect.never.pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            finalizers += 1
+          }),
+        ),
+      )
+    const pending = decide(
+      hanging,
+      [
+        { sessionID: "s1", action: "external_directory", resources: ["/elsewhere/*"] },
+        { sessionID: "s1", action: "edit", resources: ["/elsewhere/a.txt"] },
+      ],
+      (fiber) => fibers.push(fiber),
     )
     while (fibers.length === 0) await new Promise((resolve) => setTimeout(resolve, 5))
+    // One fiber for both checks: the external-directory assertion and the file
+    // assertion are interrupted together, not one after the other.
+    expect(fibers.length).toBe(1)
     await Effect.runPromise(Fiber.interrupt(fibers[0]!))
     expect(await pending).toBe("interrupted")
-    expect(answer(request("c1").options, "interrupted")).toBe("cancelled")
+    expect(finalizers).toBe(1)
+    expect(answer(OUTSIDE_OPTIONS, "interrupted")).toBe("cancelled")
   })
 
   test("no permanent, session or path-scope option is ever selected", () => {
-    const options = [
-      { optionId: "allow_session_exact", kind: "allow_always" },
-      { optionId: "allow_permanent_exact", kind: "allow_always" },
-      { optionId: "allow_once", kind: "allow_once" },
-      { optionId: "reject_once", kind: "reject_once" },
-    ]
-    expect(answer(options, "allowed")).toEqual({ optionId: "allow_once" })
-    expect(answer(options, "denied")).toEqual({ optionId: "reject_once" })
+    expect(answer(OUTSIDE_OPTIONS, "allowed")).toEqual({ optionId: "allow_once" })
+    expect(answer(OUTSIDE_OPTIONS, "denied")).toEqual({ optionId: "reject_once" })
     // A request that offers no once-option is cancelled rather than widened.
     expect(answer([{ optionId: "allow_always", kind: "allow_always" }], "allowed")).toBe("cancelled")
     expect(answer([{ optionId: "reject_permanent", kind: "reject_once" }], "denied")).toBe("cancelled")

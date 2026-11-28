@@ -4,8 +4,10 @@
 // those asks. This module decides what an ask *means*:
 //
 //   1. the request is correlated to the tool call announced just before it (the
-//      ACP session id plus the call id), and the announced input is the target;
-//   2. the target is canonicalised against the bound session location;
+//      ACP session id plus the call id), and the announced input is decoded from
+//      the pinned Vibe wire shape and is the target;
+//   2. the target is canonicalised against the bound session location, and a link
+//      or reparse point at it is refused rather than followed;
 //   3. the target becomes an OpenCode resource in the host's own form — a
 //      workspace-relative, slash-normalised path inside the workspace, and an
 //      absolute path plus an `external_directory` directory glob outside it;
@@ -16,7 +18,7 @@
 // the host's finalizer removes it from the UI. Nothing here supplies `save`,
 // selects a permanent or path-scope option, or answers `allow_always`.
 
-import { existsSync, realpathSync } from "node:fs"
+import { lstatSync, realpathSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { Cause, Effect, Exit, Fiber } from "effect"
 import type { PermissionRequest } from "./client.ts"
@@ -68,6 +70,65 @@ const ACTIONS: Readonly<Record<string, string>> = {
   edit: "edit",
 }
 
+/**
+ * The fields of each tool's input, exactly as Vibe 3.1.4 serialises them
+ * (`.upstream/mistral-vibe/vibe/app_server/_effect_models.py`: `FileReadEffectInput`,
+ * `FileWriteEffectInput`, `FileEditEffectInput`, through `ProtocolModel`'s
+ * `alias_generator=to_camel` and `serialize_by_alias=True`). The observed wire
+ * payloads are in `poc/logs/n2-acp.log`: `{"filePath":…,"offset":null,"limit":2000}`,
+ * `{"filePath":…,"content":…}` and
+ * `{"filePath":…,"oldString":…,"newString":…,"replaceAll":false}`.
+ */
+const WIRE: Readonly<Record<string, readonly string[]>> = {
+  read_file: ["filePath", "offset", "limit"],
+  write_file: ["filePath", "content"],
+  edit: ["filePath", "oldString", "newString", "replaceAll"],
+}
+
+type Decoded = { readonly file: string } | { readonly refused: string }
+
+const absent = (value: unknown): boolean => value === undefined || value === null
+
+/** `true` for an absent value or a boolean, which is the only shape Vibe sends. */
+const boolOrAbsent = (value: unknown): boolean => absent(value) || typeof value === "boolean"
+
+/** `true` for an absent, null or integer value (`offset` and `limit`). */
+const integerOrNull = (value: unknown): boolean => absent(value) || (typeof value === "number" && Number.isInteger(value))
+
+/**
+ * The file target of one announced call, decoded from the pinned wire shape. A
+ * tool outside the catalogue, a key the pinned models do not have (including the
+ * batch `changes` form, which the `edit` builtin never sends), or a field of the
+ * wrong type is refused rather than guessed at: an input this plugin cannot read
+ * exactly is an input whose target it cannot judge.
+ */
+function decode(tool: string, input: unknown): Decoded {
+  const fields = WIRE[tool]
+  if (fields === undefined) return { refused: `${tool} is not a file tool` }
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return { refused: `${tool} announced no structured input` }
+  }
+  const record = input as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (!fields.includes(key)) return { refused: `${tool} announced an unknown field ${key}` }
+  }
+  const value = record.filePath
+  if (typeof value !== "string" || value.length === 0) return { refused: `${tool} announced no filePath` }
+  if (tool === "read_file" && !(integerOrNull(record.offset) && integerOrNull(record.limit))) {
+    return { refused: `${tool} announced an offset or limit that is not an integer` }
+  }
+  if (tool === "write_file" && typeof record.content !== "string") {
+    return { refused: `${tool} announced no text content` }
+  }
+  if (
+    tool === "edit" &&
+    !(typeof record.oldString === "string" && typeof record.newString === "string" && boolOrAbsent(record.replaceAll))
+  ) {
+    return { refused: `${tool} announced no oldString/newString pair` }
+  }
+  return { file: value }
+}
+
 const slash = (value: string) => value.replaceAll("\\", "/")
 
 function refuse(reason: string): Mapping {
@@ -103,25 +164,55 @@ export interface Target {
   readonly inside: boolean
 }
 
+/** What `lstat` says about one path component, without following it. */
+type Leaf = "absent" | "link" | "present" | "unreadable"
+
+/**
+ * `lstat`, not `exists`: a dangling link, a Windows junction or a reparse point
+ * exists as a directory entry while its target does not. Treating that as "the
+ * file does not exist yet" would decide policy for the name and not for where a
+ * write would land, so the entry is classified first.
+ */
+function leaf(path: string): Leaf {
+  let stats
+  try {
+    stats = lstatSync(path)
+  } catch (error) {
+    return (error as { code?: string }).code === "ENOENT" ? "absent" : "unreadable"
+  }
+  if (stats.isSymbolicLink()) return "link"
+  // Windows junctions are reparse points; current Node reports them as symbolic
+  // links, older ones expose only `isJunction`.
+  const junction = (stats as { isJunction?: () => boolean }).isJunction
+  return typeof junction === "function" && junction.call(stats) ? "link" : "present"
+}
+
 /**
  * The real path of a file, or of its parent when the file does not exist yet (a
- * `write_file` target). A parent that is missing, a path that cannot be resolved,
- * or a location that is not canonical gives `undefined`, and the request is
- * refused. A symlinked file is its target: policy is decided for the file that
- * would be read or written, never for the name alone.
+ * `write_file` target). A link or reparse point at the target, a target that
+ * cannot be read, a parent that is missing or unresolvable, or a location that is
+ * not canonical gives `undefined`, and the request is refused: policy is decided
+ * for the file that would be read or written, and an unresolved link is not that
+ * file. A real directory component above the target is still resolved to its real
+ * path, so a redirected parent is judged where it points.
  */
 export function canonicalTarget(location: string, file: string): Target | undefined {
   if (!isAbsolute(location)) return undefined
   const root = canonical(location)
   if (!root) return undefined
   const absolute = resolve(location, file)
-  if (existsSync(absolute)) {
+  const kind = leaf(absolute)
+  if (kind === "link" || kind === "unreadable") return undefined
+  if (kind === "present") {
     const real = canonical(absolute)
     return real ? { absolute: real, inside: insideOf(root, real) } : undefined
   }
-  const parent = canonical(dirname(absolute))
-  if (!parent) return undefined
-  const real = join(parent, basename(absolute))
+  const parent = dirname(absolute)
+  const parentKind = leaf(parent)
+  if (parentKind === "link" || parentKind === "unreadable") return undefined
+  const resolved = canonical(parent)
+  if (!resolved) return undefined
+  const real = join(resolved, basename(absolute))
   return { absolute: real, inside: insideOf(root, real) }
 }
 
@@ -142,13 +233,6 @@ export function checks(target: Target, location: string, action: string): Check[
     { action: "external_directory", resources: [slash(join(directory, "*"))] },
     { action, resources: [slash(target.absolute)] },
   ]
-}
-
-/** The target a permitted tool announced; anything else is not a file target. */
-function fileOf(input: unknown): string | undefined {
-  if (!input || typeof input !== "object") return undefined
-  const value = (input as Record<string, unknown>).file_path
-  return typeof value === "string" && value.length > 0 ? value : undefined
 }
 
 function json(value: unknown): string {
@@ -182,10 +266,15 @@ export function map(input: MapInput): Mapping {
   }
   const action = ACTIONS[tool]
   if (action === undefined) return refuse(`${tool} has no OpenCode action`)
-  const file = fileOf(announced.rawInput)
-  if (file === undefined) return refuse(`${tool} announced no file_path`)
-  const target = canonicalTarget(input.location, file)
-  if (!target) return refuse(`${file} is not a canonical file under the bound session location`)
+  const decoded = decode(tool, announced.rawInput)
+  if ("refused" in decoded) return refuse(decoded.refused)
+  const target = canonicalTarget(input.location, decoded.file)
+  if (!target) {
+    return refuse(
+      `${decoded.file} is not a canonical file under the bound session location ` +
+        "(a link, a missing parent or a non-canonical location is refused)",
+    )
+  }
   return {
     kind: "assert",
     tool,
@@ -198,26 +287,28 @@ export function map(input: MapInput): Mapping {
 export type Outcome = "allowed" | "denied" | "rejected" | "interrupted"
 
 /**
- * Runs the checks in order, as fibers registered with the turn. A typed failure
- * is a denied request (a rule, or a rejection with feedback); a defect is
- * OpenCode's plain rejection, which ends the step; an interrupt means the turn
- * was fenced while the approval was pending.
+ * Runs the checks in order as *one* turn-owned fiber, so the whole chain — the
+ * `external_directory` assertion and the file assertion — is interrupted together
+ * by the fence and its finalizers run exactly once, whichever way the fiber ends.
+ * A typed failure is a denied request (a rule, or a rejection with feedback); a
+ * defect is OpenCode's plain rejection, which ends the step; an interrupt means
+ * the turn was fenced while the assertion was pending.
  */
 export async function decide(
   assert: Assert,
   requests: ReadonlyArray<AssertRequest>,
   register: (fiber: Fiber.Fiber<void, unknown>) => void,
 ): Promise<Outcome> {
-  for (const request of requests) {
-    const fiber = Effect.runFork(assert(request))
-    register(fiber)
-    const exit = await Effect.runPromise(Fiber.await(fiber))
-    if (Exit.isSuccess(exit)) continue
-    if (Cause.hasInterrupts(exit.cause)) return "interrupted"
-    if (Cause.hasDies(exit.cause)) return "rejected"
-    return "denied"
-  }
-  return "allowed"
+  const chain = Effect.gen(function* () {
+    for (const request of requests) yield* assert(request)
+  })
+  const fiber = Effect.runFork(chain)
+  register(fiber)
+  const exit = await Effect.runPromise(Fiber.await(fiber))
+  if (Exit.isSuccess(exit)) return "allowed"
+  if (Cause.hasInterrupts(exit.cause)) return "interrupted"
+  if (Cause.hasDies(exit.cause)) return "rejected"
+  return "denied"
 }
 
 /**
