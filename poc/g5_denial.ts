@@ -17,6 +17,7 @@ const acpLog = join(scratch, "g5-acp.log"), mcpLog = join(scratch, "g5-mcp.log")
 const vibeCfg = join(homedir(), ".vibe", "config.toml")
 const sha = (p: string) => (existsSync(p) ? createHash("sha256").update(readFileSync(p)).digest("hex") : "missing")
 const vibeBefore = sha(vibeCfg)
+if ([acpLog, mcpLog, cwd, root].some(existsSync)) { console.error("use a fresh scratch directory"); process.exit(2) }
 
 // Contaminated reuse: a planted trust entry for the hostile workspace and a widened config, both of which
 // the plugin's own prepare() must remove or overwrite.
@@ -57,7 +58,7 @@ const server = Bun.serve({
 const url = `http://127.0.0.1:${server.port}/mcp`
 
 const T0 = Date.now()
-const alog = (s: string) => appendFileSync(acpLog, `${((Date.now() - T0) / 1000).toFixed(2).padStart(8)} ${s}\n`)
+const alog = (s: string) => appendFileSync(acpLog, `${((Date.now() - T0) / 1000).toFixed(2).padStart(8)} ${s.replaceAll(token, "<bearer>")}\n`)
 const child = Bun.spawn([exe], { cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe", windowsHide: true })
 const pending = new Map<number, (m: any) => void>()
 const updates: any[] = []

@@ -127,7 +127,8 @@ Practical consequences:
 - On every launch the plugin rewrites its own `config.toml` and prompt, deletes `trusted_folders.toml`, and
   enables only the bridge tools plus the two documented core tools. The native `bash`, `read_file`,
   `write_file`, `edit` and `skill` tools stay visible to the model in Vibe 3.1.4. They are refused when
-  called, directly or from a `run_typescript` program (`permission = "never"`, verified in gate G5).
+  called, directly or from a `run_typescript` program (`permission = "never"`). Gate G5 observed this for the
+  attempted paths listed in `docs/gates/G5.md`.
 - A reused home is refused if it is a symlink/junction/reparse point, is not strictly inside the data root,
   is owned by another user or writable by other users (where the platform reports that), or contains anything
   the plugin did not write: `.env` (any filesystem type), `tools/`, `skills/`, `agents/`, `plugins/`,

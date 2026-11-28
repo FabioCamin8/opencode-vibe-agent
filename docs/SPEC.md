@@ -90,6 +90,8 @@ permission = "never"
 permission = "never"
 [tools.edit]
 permission = "never"
+[tools.skill]
+permission = "never"
 
 # one table per bridged tool, keyed by Vibe's display name for remote name <id> on server "opencode":
 [tools.opencode_t1]
