@@ -15,12 +15,16 @@ export const PROVIDER_PACKAGE = `aisdk:${PACKAGE_NAME}`
 export const CLIENT_INFO = { name: "opencode-vibe-agent", version: "0.1.0" } as const
 
 /**
- * Provider-scoped request headers. `kind` and `agent` are the public
- * `model.request` handoff (SPEC §9.6); the session id is set by core itself.
- * All three are validated on ingress and bound to the turn.
+ * Provider-scoped request headers. `kind`, `agent` and `request` are the public
+ * `model.request` handoff (SPEC §9.6); the session id is set by core itself. All
+ * four are validated on ingress and bound to the turn. `request` is a
+ * per-`model.request` correlation id: the handoff stores exactly one binding under
+ * it and the model deletes it on ingress, so two requests on one session can never
+ * read each other's binding.
  */
 export const KIND_HEADER = "x-opencode-vibe-agent-kind"
 export const AGENT_HEADER = "x-opencode-vibe-agent-agent"
+export const REQUEST_HEADER = "x-opencode-vibe-agent-request"
 export const SESSION_HEADER = "x-opencode-session-id"
 
 export type SessionKind = "primary" | "compaction" | "title" | "generate"

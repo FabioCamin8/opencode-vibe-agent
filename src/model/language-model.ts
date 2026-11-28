@@ -1,9 +1,11 @@
 // `LanguageModelV3` for vibe-agent (SPEC §3, §9.6).
 //
 // Streaming only, like claude-agent. Each `doStream` validates the request's
-// ingress binding — session, kind and agent, all three carried as provider-scoped
-// headers and all three bound by the plugin's `model.request` hook — and runs one
-// turn. A request without a valid binding fails closed: no child is started.
+// ingress binding — session, kind, agent and the per-request correlation id, all
+// carried as provider-scoped headers and all bound by the plugin's `model.request`
+// hook — and runs one turn. The id is consumed: exactly one request reads one
+// binding, so overlapping requests on a session cannot swap theirs. A request
+// without a valid binding fails closed: no child is started.
 
 import type {
   LanguageModelV3,
@@ -11,7 +13,7 @@ import type {
   LanguageModelV3StreamPart,
   LanguageModelV3StreamResult,
 } from "@ai-sdk/provider"
-import { AGENT_HEADER, KIND_HEADER, PROVIDER_ID, SESSION_HEADER, parseKind } from "../config.ts"
+import { AGENT_HEADER, KIND_HEADER, PROVIDER_ID, REQUEST_HEADER, SESSION_HEADER, parseKind } from "../config.ts"
 import type { RunInput, TurnBinding, Turns } from "../acp/turn.ts"
 import { make as converter } from "./convert.ts"
 
@@ -24,10 +26,23 @@ export type Binding =
   | { readonly kind: "bound"; readonly binding: TurnBinding }
   | { readonly kind: "refused"; readonly reason: string }
 
+/**
+ * One recorded handoff, under the correlation id the hook generated for it. The
+ * session is kept beside the binding so a deleted session can drop the handoffs
+ * the model never consumed.
+ */
+export interface Pending {
+  readonly sessionID: string
+  readonly binding: Binding
+}
+
 export interface Dependencies {
   readonly turns: Turns
-  /** The ingress binding recorded by the `model.request` hook. */
-  readonly binding: (sessionID: string) => Binding | undefined
+  /**
+   * The handoff recorded for exactly this request id, deleted as it is read.
+   * `undefined` means the id was never recorded or was already consumed.
+   */
+  readonly consume: (request: string) => Pending | undefined
 }
 
 export class VibeLanguageModel implements LanguageModelV3 {
@@ -104,10 +119,29 @@ export class VibeLanguageModel implements LanguageModelV3 {
     if (!agent) {
       return { kind: "refused", reason: "vibe-agent: the request carries no agent binding, so it is refused" }
     }
-    const binding = this.dependencies.binding(sessionID)
-    if (!binding) {
-      return { kind: "refused", reason: "vibe-agent: the request has no bound session location, so it is refused" }
+    const request = headers[REQUEST_HEADER]
+    if (!request) {
+      return {
+        kind: "refused",
+        reason: "vibe-agent: the request carries no correlation id, so it is refused",
+      }
     }
+    const pending = this.dependencies.consume(request)
+    if (!pending) {
+      return {
+        kind: "refused",
+        reason:
+          "vibe-agent: the request has no binding — its correlation id was never recorded or was already " +
+          "consumed — so it is refused",
+      }
+    }
+    if (pending.sessionID !== sessionID) {
+      return {
+        kind: "refused",
+        reason: "vibe-agent: the bound request belongs to another OpenCode session, so it is refused",
+      }
+    }
+    const binding = pending.binding
     if (binding.kind === "refused") return { kind: "refused", reason: binding.reason }
     const pinned = binding.binding
     if (pinned.sessionID !== sessionID || pinned.provider !== PROVIDER_ID) {

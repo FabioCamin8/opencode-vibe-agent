@@ -1,27 +1,27 @@
-// The plugin surface (SPEC §3, §9.6, §9.5): the header handoff, the ingress
-// binding and its pinned value, the interactive-approval refusal, the retry veto
-// and the model's own refusal of an unbound request.
+// The plugin surface (SPEC §3, §9.6): the header handoff, the per-request
+// correlation id and its pinned value, the retry veto and the model's own refusal
+// of an unbound request.
 //
 // The host is faked at the narrowest point: the `model.request` hook reads the
-// session, its location, the agent at that location and the agent's rule effects,
-// so that is all the context exposes.
+// session, its location and the agent at that location, so that is all the context
+// exposes. The agent's rule list is present in the fake answer and gone from the
+// code path: OpenCode's own assertion decides every effect (SPEC §9.5).
 
 import { describe, expect, test } from "bun:test"
 import { realpathSync } from "node:fs"
 import { Effect } from "effect"
 import type { Plugin } from "@opencode/plugin/effect"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
-import { AGENT_HEADER, KIND_HEADER, PROVIDER_ID, SESSION_HEADER } from "../src/config.ts"
-import { NO_INTERACTIVE_APPROVAL, bindSession, modelRequest, vetRetry, type ModelRequestEvent } from "../src/plugin.ts"
-import { VibeLanguageModel, readThinking, type Binding } from "../src/model/language-model.ts"
+import { AGENT_HEADER, KIND_HEADER, PROVIDER_ID, REQUEST_HEADER, SESSION_HEADER } from "../src/config.ts"
+import { bindSession, modelRequest, vetRetry, type ModelRequestEvent } from "../src/plugin.ts"
+import { VibeLanguageModel, readThinking, type Binding, type Pending } from "../src/model/language-model.ts"
 import type { TurnBinding } from "../src/acp/turn.ts"
 import { harness, parts, text, userPrompt, waitFor } from "./lib/harness.ts"
 
-/** A rule list as the host publishes it: action, resource and effect. */
-const ALLOWING = [
-  { action: "read", resource: "**", effect: "allow" },
+/** A rule list as the host publishes it; the plugin must not read it. */
+const RULES = [
+  { action: "read", resource: "**", effect: "ask" },
   { action: "edit", resource: "**", effect: "allow" },
-  { action: "bash", resource: "**", effect: "deny" },
 ]
 
 interface HostOptions {
@@ -31,7 +31,6 @@ interface HostOptions {
   readonly sessionWorkspaceID?: string | null
   readonly sessionFails?: boolean
   readonly agentFails?: boolean
-  readonly permissions?: unknown
 }
 
 interface Host {
@@ -57,10 +56,7 @@ function host(options: HostOptions = {}): Host {
           if (options.agentFails) throw new Error("no such agent")
           return {
             location: { directory: location },
-            data: {
-              id: "build",
-              permissions: options.permissions === undefined ? ALLOWING : options.permissions,
-            },
+            data: { id: "build", permissions: RULES },
           }
         }),
     },
@@ -87,164 +83,143 @@ const canonicalCwd = (): string => {
   }
 }
 
-describe("the model.request handoff", () => {
-  test("kind and agent travel as provider-scoped headers", async () => {
-    const bindings = new Map<string, Binding>()
-    const request = event({ kind: "title", agent: "plan" })
-    await Effect.runPromise(modelRequest(host().ctx, bindings)(request))
-    expect(request.headers).toEqual({ [KIND_HEADER]: "title", [AGENT_HEADER]: "plan" })
-  })
+/** The one handoff a single-request test recorded. */
+function only(pending: Map<string, Pending>): Pending {
+  expect(pending.size).toBe(1)
+  return [...pending.values()][0]!
+}
 
-  test("a bound session pins session, provider, kind, agent and canonical location", async () => {
-    const bindings = new Map<string, Binding>()
-    const request = event()
-    await Effect.runPromise(modelRequest(host().ctx, bindings)(request))
-    expect(request.headers[KIND_HEADER]).toBe("primary")
-    expect(request.headers[AGENT_HEADER]).toBe("build")
-    expect(bindings.get("session-1")).toEqual({
-      kind: "bound",
+describe("the model.request handoff", () => {
+  test("kind, agent and a per-request id travel as provider-scoped headers", async () => {
+    const pending = new Map<string, Pending>()
+    const request = event({ kind: "title", agent: "plan" })
+    await Effect.runPromise(modelRequest(host().ctx, pending)(request))
+    expect(request.headers[KIND_HEADER]).toBe("title")
+    expect(request.headers[AGENT_HEADER]).toBe("plan")
+    const id = request.headers[REQUEST_HEADER]
+    expect(typeof id).toBe("string")
+    expect(id!.length).toBeGreaterThan(0)
+    expect(only(pending)).toEqual({
+      sessionID: "session-1",
       binding: {
-        sessionID: "session-1",
-        provider: PROVIDER_ID,
-        kind: "primary",
-        agent: "build",
-        location: canonicalCwd(),
+        kind: "bound",
+        binding: {
+          sessionID: "session-1",
+          provider: PROVIDER_ID,
+          kind: "title",
+          agent: "plan",
+          location: canonicalCwd(),
+        },
       },
     })
   })
 
-  test("a later request replaces the map entry, never an earlier binding object", async () => {
-    const bindings = new Map<string, Binding>()
-    const first = event()
-    await Effect.runPromise(modelRequest(host().ctx, bindings)(first))
-    const pinned = bindings.get("session-1")!
-    const second = event({ agent: "plan" })
-    await Effect.runPromise(modelRequest(host().ctx, bindings)(second))
-    expect(bindings.get("session-1")).not.toEqual(pinned)
-    // The object a running turn holds is unchanged.
-    expect(pinned).toEqual({
-      kind: "bound",
+  test("a bound session pins session, provider, kind, agent and canonical location", async () => {
+    const pending = new Map<string, Pending>()
+    const request = event()
+    await Effect.runPromise(modelRequest(host().ctx, pending)(request))
+    expect(pending.get(request.headers[REQUEST_HEADER]!)).toEqual({
+      sessionID: "session-1",
       binding: {
-        sessionID: "session-1",
-        provider: PROVIDER_ID,
-        kind: "primary",
-        agent: "build",
-        location: canonicalCwd(),
+        kind: "bound",
+        binding: {
+          sessionID: "session-1",
+          provider: PROVIDER_ID,
+          kind: "primary",
+          agent: "build",
+          location: canonicalCwd(),
+        },
       },
+    })
+  })
+
+  test("each request gets its own id, so one session's requests never share a binding", async () => {
+    const pending = new Map<string, Pending>()
+    const first = event({ kind: "primary" })
+    const second = event({ kind: "title", agent: "plan" })
+    await Effect.runPromise(modelRequest(host().ctx, pending)(first))
+    await Effect.runPromise(modelRequest(host().ctx, pending)(second))
+    expect(first.headers[REQUEST_HEADER]).not.toBe(second.headers[REQUEST_HEADER])
+    expect(pending.size).toBe(2)
+    // Both carry their own kind, and the first is untouched by the second.
+    expect(pending.get(first.headers[REQUEST_HEADER]!)!.binding).toMatchObject({
+      kind: "bound",
+      binding: { kind: "primary", agent: "build" },
+    })
+    expect(pending.get(second.headers[REQUEST_HEADER]!)!.binding).toMatchObject({
+      kind: "bound",
+      binding: { kind: "title", agent: "plan" },
     })
   })
 
   test("a missing location is a recorded refusal", async () => {
-    const bindings = new Map<string, Binding>()
-    await Effect.runPromise(modelRequest(host({ location: "" }).ctx, bindings)(event()))
-    const binding = bindings.get("session-1")!
+    const pending = new Map<string, Pending>()
+    await Effect.runPromise(modelRequest(host({ location: "" }).ctx, pending)(event()))
+    const binding = only(pending).binding
     expect(binding.kind).toBe("refused")
     if (binding.kind === "refused") expect(binding.reason).toContain("not an existing local directory")
   })
 
   test("a relative or non-existent location is refused", async () => {
     for (const location of ["relative/dir", "C:/no/such/directory/at/all"]) {
-      const bindings = new Map<string, Binding>()
-      await Effect.runPromise(modelRequest(host({ location }).ctx, bindings)(event()))
-      expect(bindings.get("session-1")!.kind).toBe("refused")
+      const pending = new Map<string, Pending>()
+      await Effect.runPromise(modelRequest(host({ location }).ctx, pending)(event()))
+      expect(only(pending).binding.kind).toBe("refused")
     }
   })
 
   test("another workspace is refused", async () => {
-    const bindings = new Map<string, Binding>()
+    const pending = new Map<string, Pending>()
     await Effect.runPromise(
-      modelRequest(host({ workspaceID: "ws-1", sessionWorkspaceID: "ws-2" }).ctx, bindings)(event()),
+      modelRequest(host({ workspaceID: "ws-1", sessionWorkspaceID: "ws-2" }).ctx, pending)(event()),
     )
-    const binding = bindings.get("session-1")!
+    const binding = only(pending).binding
     expect(binding.kind).toBe("refused")
     if (binding.kind === "refused") expect(binding.reason).toContain("another workspace")
   })
 
   test("a half-known workspace identity is ambiguous, and refused on either side", async () => {
     for (const options of [{ workspaceID: null }, { sessionWorkspaceID: null }] as HostOptions[]) {
-      const bindings = new Map<string, Binding>()
-      await Effect.runPromise(modelRequest(host(options).ctx, bindings)(event()))
-      const binding = bindings.get("session-1")!
+      const pending = new Map<string, Pending>()
+      await Effect.runPromise(modelRequest(host(options).ctx, pending)(event()))
+      const binding = only(pending).binding
       expect(binding.kind).toBe("refused")
       if (binding.kind === "refused") expect(binding.reason).toContain("ambiguous")
     }
   })
 
   test("a session read that fails is a refusal, not a crash", async () => {
-    const bindings = new Map<string, Binding>()
-    await Effect.runPromise(modelRequest(host({ sessionFails: true }).ctx, bindings)(event()))
-    const binding = bindings.get("session-1")!
+    const pending = new Map<string, Pending>()
+    await Effect.runPromise(modelRequest(host({ sessionFails: true }).ctx, pending)(event()))
+    const binding = only(pending).binding
     expect(binding.kind).toBe("refused")
     if (binding.kind === "refused") expect(binding.reason).toContain("binding failed")
   })
 
   test("an unknown agent is a refusal", async () => {
-    const bindings = new Map<string, Binding>()
-    await Effect.runPromise(modelRequest(host({ agentFails: true }).ctx, bindings)(event()))
-    const binding = bindings.get("session-1")!
+    const pending = new Map<string, Pending>()
+    await Effect.runPromise(modelRequest(host({ agentFails: true }).ctx, pending)(event()))
+    const binding = only(pending).binding
     expect(binding.kind).toBe("refused")
     if (binding.kind === "refused") expect(binding.reason).toContain("binding failed")
   })
 
   test("an unknown request kind is refused before anything else", async () => {
-    const bindings = new Map<string, Binding>()
-    await Effect.runPromise(modelRequest(host().ctx, bindings)(event({ kind: "nonsense" })))
-    const binding = bindings.get("session-1")!
+    const pending = new Map<string, Pending>()
+    const request = event({ kind: "nonsense" })
+    await Effect.runPromise(modelRequest(host().ctx, pending)(request))
+    const binding = pending.get(request.headers[REQUEST_HEADER]!)!.binding
     expect(binding.kind).toBe("refused")
     if (binding.kind === "refused") expect(binding.reason).toContain("not one this plugin serves")
   })
-})
 
-describe("the interactive-approval refusal (B2)", () => {
-  test("a rule that asks for an asserted action refuses the binding", async () => {
-    for (const action of ["read", "edit", "external_directory"]) {
-      const permissions = [
-        { action: "edit", resource: "**", effect: "allow" },
-        { action, resource: "src/**", effect: "ask" },
-      ]
-      const bindings = new Map<string, Binding>()
-      await Effect.runPromise(modelRequest(host({ permissions }).ctx, bindings)(event()))
-      const binding = bindings.get("session-1")!
-      expect(binding.kind).toBe("refused")
-      if (binding.kind === "refused") {
-        expect(binding.reason).toContain("ask")
-        expect(binding.reason).toContain(NO_INTERACTIVE_APPROVAL)
-      }
-    }
-  })
-
-  test("an ask rule for a route this catalogue never asserts does not block the turn", async () => {
-    const permissions = [
-      ...ALLOWING,
-      { action: "bash", resource: "**", effect: "ask" },
-    ]
-    const bindings = new Map<string, Binding>()
-    await Effect.runPromise(modelRequest(host({ permissions }).ctx, bindings)(event()))
-    expect(bindings.get("session-1")!.kind).toBe("bound")
-  })
-
-  test("a rule list that cannot be read is a refusal, never an assumption", async () => {
-    for (const permissions of [null, "allow", [null], [{ action: 3, effect: "ask" }], [{ action: "read", effect: "sometimes" }]]) {
-      const binding = await Effect.runPromise(
-        bindSession(host({ permissions }).ctx, "session-1", "build", "primary"),
-      )
-      expect(binding.kind).toBe("refused")
-      if (binding.kind === "refused") expect(binding.reason).toContain(NO_INTERACTIVE_APPROVAL)
-    }
-  })
-
-  test("an allow or a deny outcome is admitted", async () => {
-    const cases = [
-      ALLOWING,
-      [{ action: "read", resource: "**", effect: "deny" }],
-      [],
-    ]
-    for (const permissions of cases) {
-      const binding = await Effect.runPromise(
-        bindSession(host({ permissions }).ctx, "session-1", "build", "primary"),
-      )
-      expect(binding.kind).toBe("bound")
-    }
+  test("the agent's rule list is not read, so an ask rule binds like an allow rule", async () => {
+    // RULES asks for `read`; a rule scan would refuse this binding. OpenCode's own
+    // assertion decides the effect at request time instead (SPEC §9.5).
+    const binding = await Effect.runPromise(
+      bindSession(host().ctx, "session-1", "build", "primary"),
+    )
+    expect(binding.kind).toBe("bound")
   })
 })
 
@@ -259,19 +234,41 @@ describe("the retry veto", () => {
 describe("the model's ingress", () => {
   const prompt: LanguageModelV3Prompt = userPrompt("hello")
 
-  function model(binding: (sessionID: string) => Binding | undefined, h: ReturnType<typeof harness>) {
-    return new VibeLanguageModel("test-model", { turns: h.turns, binding })
+  /**
+   * The handoffs a test records, keyed by correlation id and consumed exactly
+   * once, exactly as the plugin wires them.
+   */
+  class Handoffs {
+    private readonly pending = new Map<string, Pending>()
+    private counter = 0
+    add(binding: Binding, sessionID = "session-1"): string {
+      const id = `request-${++this.counter}`
+      this.pending.set(id, { sessionID, binding })
+      return id
+    }
+    readonly consume = (id: string): Pending | undefined => {
+      const found = this.pending.get(id)
+      this.pending.delete(id)
+      return found
+    }
+    get left(): number {
+      return this.pending.size
+    }
   }
 
-  function boundTo(h: ReturnType<typeof harness>, overrides: Partial<TurnBinding> = {}): Binding {
+  function model(handoffs: Handoffs, h: ReturnType<typeof harness>) {
+    return new VibeLanguageModel("test-model", { turns: h.turns, consume: handoffs.consume })
+  }
+
+  function boundTo(sessionID = "session-1", overrides: Partial<TurnBinding> = {}): Binding {
     return {
       kind: "bound",
       binding: {
-        sessionID: "session-1",
+        sessionID,
         provider: PROVIDER_ID,
         kind: "primary",
         agent: "build",
-        location: h.cwd,
+        location: process.cwd(),
         ...overrides,
       },
     }
@@ -298,22 +295,29 @@ describe("the model's ingress", () => {
 
   test("an unbound request fails closed without a child", async () => {
     const h = harness({ turns: [[{ text: "never" }]] })
-    const instance = model(() => undefined, h)
-    const list = await collect((await instance.doStream({ prompt, headers: headers() })).stream)
+    const handoffs = new Handoffs()
+    handoffs.add(boundTo())
+    const instance = model(handoffs, h)
+    const list = await collect(
+      (await instance.doStream({ prompt, headers: headers({ [REQUEST_HEADER]: "never-issued" }) })).stream,
+    )
     expect(parts(list, "error")[0]?.error).toBeInstanceOf(Error)
-    expect(String(parts(list, "error")[0]?.error)).toContain("no bound session location")
+    expect(String(parts(list, "error")[0]?.error)).toContain("no binding")
     expect(h.log()).toEqual([])
     await h.dispose()
   })
 
   test("every missing header is refused", async () => {
     const h = harness({ turns: [[{ text: "never" }]] })
-    const instance = model(() => boundTo(h), h)
+    const handoffs = new Handoffs()
+    const id = handoffs.add(boundTo())
+    const instance = model(handoffs, h)
     const cases: Array<Record<string, string>> = [
-      { [KIND_HEADER]: "primary", [AGENT_HEADER]: "build" },
-      { [SESSION_HEADER]: "session-1", [AGENT_HEADER]: "build" },
-      { [SESSION_HEADER]: "session-1", [KIND_HEADER]: "primary" },
-      { [SESSION_HEADER]: "session-1", [KIND_HEADER]: "nonsense", [AGENT_HEADER]: "build" },
+      { [KIND_HEADER]: "primary", [AGENT_HEADER]: "build", [REQUEST_HEADER]: id },
+      { [SESSION_HEADER]: "session-1", [AGENT_HEADER]: "build", [REQUEST_HEADER]: id },
+      { [SESSION_HEADER]: "session-1", [KIND_HEADER]: "primary", [REQUEST_HEADER]: id },
+      { [SESSION_HEADER]: "session-1", [KIND_HEADER]: "primary", [AGENT_HEADER]: "build" },
+      { [SESSION_HEADER]: "session-1", [KIND_HEADER]: "nonsense", [AGENT_HEADER]: "build", [REQUEST_HEADER]: id },
     ]
     for (const header of cases) {
       const list = await collect((await instance.doStream({ prompt, headers: header })).stream)
@@ -321,20 +325,40 @@ describe("the model's ingress", () => {
       expect(parts(list, "finish").length).toBe(1)
     }
     expect(h.log()).toEqual([])
+    // Nothing was consumed by a refused request.
+    expect(handoffs.left).toBe(1)
+    await h.dispose()
+  })
+
+  test("a correlation id is consumed once, and a second request with it is refused", async () => {
+    const h = harness({ turns: [[{ text: "first" }]] })
+    const handoffs = new Handoffs()
+    const id = handoffs.add(boundTo())
+    const instance = model(handoffs, h)
+    const first = await collect((await instance.doStream({ prompt, headers: headers({ [REQUEST_HEADER]: id }) })).stream)
+    expect(text(first)).toBe("first")
+    expect(handoffs.left).toBe(0)
+    const second = await collect((await instance.doStream({ prompt, headers: headers({ [REQUEST_HEADER]: id }) })).stream)
+    expect(String(parts(second, "error")[0]?.error)).toContain("already consumed")
+    expect(h.prompts().length).toBe(1)
     await h.dispose()
   })
 
   test("a binding that disagrees with the request is refused", async () => {
     const h = harness({ turns: [[{ text: "never" }]] })
-    const cases: Array<[Partial<TurnBinding>, string]> = [
-      [{ agent: "plan" }, "bound to plan"],
-      [{ kind: "title" }, "bound as title"],
-      [{ sessionID: "session-2" }, "this session and provider"],
-      [{ provider: "someone-else" }, "this session and provider"],
+    const cases: Array<[Partial<TurnBinding> | undefined, string, string]> = [
+      [{ agent: "plan" }, "session-1", "bound to plan"],
+      [{ kind: "title" }, "session-1", "bound as title"],
+      [{ sessionID: "session-2" }, "session-1", "this session and provider"],
+      [{ provider: "someone-else" }, "session-1", "this session and provider"],
+      // The handoff was recorded for another session than the one asking.
+      [undefined, "session-2", "another OpenCode session"],
     ]
-    for (const [overrides, expected] of cases) {
-      const instance = model(() => boundTo(h, overrides), h)
-      const list = await collect((await instance.doStream({ prompt, headers: headers() })).stream)
+    for (const [overrides, recorded, expected] of cases) {
+      const handoffs = new Handoffs()
+      const id = handoffs.add(overrides === undefined ? boundTo() : boundTo("session-1", overrides), recorded)
+      const instance = model(handoffs, h)
+      const list = await collect((await instance.doStream({ prompt, headers: headers({ [REQUEST_HEADER]: id }) })).stream)
       expect(String(parts(list, "error")[0]?.error)).toContain(expected)
     }
     expect(h.log()).toEqual([])
@@ -343,18 +367,11 @@ describe("the model's ingress", () => {
 
   test("a recorded refusal is reported verbatim", async () => {
     const h = harness({ turns: [[{ text: "never" }]] })
-    const instance = model(() => ({ kind: "refused", reason: "vibe-agent: refused for a test" }), h)
-    const list = await collect((await instance.doStream({ prompt, headers: headers() })).stream)
+    const handoffs = new Handoffs()
+    const id = handoffs.add({ kind: "refused", reason: "vibe-agent: refused for a test" })
+    const instance = model(handoffs, h)
+    const list = await collect((await instance.doStream({ prompt, headers: headers({ [REQUEST_HEADER]: id }) })).stream)
     expect(String(parts(list, "error")[0]?.error)).toContain("refused for a test")
-    await h.dispose()
-  })
-
-  test("a refused interactive approval never reaches a child or a prompt", async () => {
-    const h = harness({ turns: [[{ text: "never" }]] })
-    const instance = model(() => ({ kind: "refused", reason: `vibe-agent: ${NO_INTERACTIVE_APPROVAL}` }), h)
-    const list = await collect((await instance.doStream({ prompt, headers: headers() })).stream)
-    expect(String(parts(list, "error")[0]?.error)).toContain("interactive approval is not supported in v0.1.0")
-    expect(h.log()).toEqual([])
     await h.dispose()
   })
 
@@ -363,12 +380,14 @@ describe("the model's ingress", () => {
       turns: [[{ text: "hi there" }]],
       models: [{ id: "test-model", name: "Test", thinking: ["low", "high"] }],
     })
-    const instance = model(() => boundTo(h), h)
+    const handoffs = new Handoffs()
+    const id = handoffs.add(boundTo())
+    const instance = model(handoffs, h)
     const list = await collect(
       (
         await instance.doStream({
           prompt,
-          headers: headers(),
+          headers: headers({ [REQUEST_HEADER]: id }),
           providerOptions: { "vibe-agent": { thinking: "high" } },
         })
       ).stream,
@@ -382,10 +401,42 @@ describe("the model's ingress", () => {
     await h.dispose()
   })
 
+  test("overlapping primary and utility requests on one session keep their own kind", async () => {
+    const h = harness({
+      turns: [[{ text: "answer" }]],
+      models: [{ id: "test-model", name: "Test", thinking: ["low", "high"] }],
+    })
+    const handoffs = new Handoffs()
+    const primary = handoffs.add(boundTo())
+    const title = handoffs.add(boundTo("session-1", { kind: "title" }))
+    const instance = model(handoffs, h)
+    // Both requests are issued before either stream is read.
+    const primaryStream = await instance.doStream({ prompt, headers: headers({ [REQUEST_HEADER]: primary }) })
+    const titleStream = await instance.doStream({
+      prompt,
+      headers: headers({ [KIND_HEADER]: "title", [REQUEST_HEADER]: title }),
+    })
+    const [first, second] = await Promise.all([collect(primaryStream.stream), collect(titleStream.stream)])
+    // Neither was refused, so neither read the other's binding.
+    expect(parts(first, "error").length).toBe(0)
+    expect(parts(second, "error").length).toBe(0)
+    expect(text(first)).toBe("answer")
+    expect(text(second)).toBe("answer")
+    // The primary turn got the transcript; the utility turn got the request only.
+    const prompts = h.prompts()
+    expect(prompts.length).toBe(2)
+    expect(prompts.some((value) => value.includes("<opencode-transcript>"))).toBe(true)
+    expect(prompts.some((value) => value === "hello")).toBe(true)
+    expect(handoffs.left).toBe(0)
+    await h.dispose()
+  })
+
   test("cancelling the stream kills the child", async () => {
     const h = harness({ turns: [[{ afterMs: 60_000 }]], onCancel: "hang" })
-    const instance = model(() => boundTo(h), h)
-    const result = await instance.doStream({ prompt, headers: headers() })
+    const handoffs = new Handoffs()
+    const id = handoffs.add(boundTo())
+    const instance = model(handoffs, h)
+    const result = await instance.doStream({ prompt, headers: headers({ [REQUEST_HEADER]: id }) })
     const reader = result.stream.getReader()
     void reader.read()
     // Wait until the child is actually mid-prompt: the kill below is what ends it.
