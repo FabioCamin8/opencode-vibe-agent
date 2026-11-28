@@ -1,15 +1,15 @@
-// The prompt Vibe receives: a delimited transcript of OpenCode's visible history
-// (SPEC §3.1, §9.7).
+// What Vibe receives: role instructions and the inputs not yet delivered
+// (SPEC §3.2, §3.4).
 //
-// There is no warm Vibe session, no `session/load` and no fork, so every turn is
-// given the whole visible conversation as text: the system content first, then
-// the user, assistant and tool messages as tagged blocks. Nothing is ever sent
-// as a tool RPC; an earlier tool result is text like any other.
+// Vibe keeps its own history, so a turn normally sends only the user inputs
+// admitted since the last delivered one. The first prompt of a Vibe session
+// carries the OpenCode system/role instructions as well, and the one fallback —
+// a request that no longer extends the delivered messages — renders the whole
+// visible conversation as plain text instead (the seed below).
 //
-// The rendering is deterministic *per block*, which is what the crash-safe
-// admission marker hashes: the marker stores the number of blocks and the hash of
-// that prefix, so the next request is admitted only when those blocks are
-// unchanged and a further user turn was appended. No user text is ever stored.
+// Nothing is ever sent as a tool RPC; an earlier tool result is text like any
+// other. The render is deterministic per message, which is what the lineage
+// check hashes.
 
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 
@@ -18,24 +18,13 @@ const SYSTEM_CLOSE = "</opencode-system>"
 const TRANSCRIPT_OPEN = "<opencode-transcript>"
 const TRANSCRIPT_CLOSE = "</opencode-transcript>"
 
-/** The tag a user message is rendered under; the admission rule looks for it. */
-export const USER_ROLE = "user"
-
 export interface Rendered {
-  /** The whole prompt, as the deterministic transcript Vibe is given. */
-  readonly text: string
-  /** The last user message's text, all a utility turn is given. */
-  readonly request: string
-  /**
-   * One entry per structured message block: the system block, or a role-tagged
-   * message. The marker hashes a *prefix* of these, never raw text equality.
-   */
-  readonly blocks: ReadonlyArray<string>
-  /**
-   * The blocks joined, up to the closing tag. A later turn of the same
-   * conversation starts with exactly these lines.
-   */
-  readonly base: string
+  /** The whole visible prompt as one text block: the seed of a new session. */
+  readonly seed: string
+  /** Every user message, rendered in order; a later turn sends the tail. */
+  readonly users: ReadonlyArray<string>
+  /** The system/role instructions, when the request carries any. */
+  readonly system: ReadonlyArray<string>
 }
 
 function json(value: unknown): string {
@@ -57,7 +46,7 @@ function textOf(content: unknown): string[] {
     }
     if (part.type === "reasoning") continue
     if (part.type === "file") {
-      // Attachments are not forwarded: Vibe receives text only (SPEC §6).
+      // Attachments are not forwarded: Vibe receives text only (SPEC §1).
       lines.push(`[attachment: ${String(part.mediaType ?? "unknown")}]`)
       continue
     }
@@ -78,33 +67,49 @@ function textOf(content: unknown): string[] {
   return lines
 }
 
+function block(role: string, lines: ReadonlyArray<string>): string {
+  return [`<${role}>`, ...lines, `</${role}>`].join("\n")
+}
+
 /**
  * Renders the whole visible prompt. Roles become tags even for a single message,
  * so the shape of a one-message request is the shape of every later turn.
  */
 export function transcript(prompt: LanguageModelV3Prompt): Rendered {
   const blocks: string[] = []
-  let request = ""
+  const users: string[] = []
+  const system: string[] = []
   for (const message of prompt) {
     if (message.role === "system") {
-      blocks.push([SYSTEM_OPEN, message.content, SYSTEM_CLOSE].join("\n"))
+      const text = typeof message.content === "string" ? message.content : textOf(message.content).join("\n")
+      system.push(text)
+      blocks.push([SYSTEM_OPEN, text, SYSTEM_CLOSE].join("\n"))
       continue
     }
     const lines = textOf(message.content)
     if (lines.length === 0) continue
-    blocks.push([`<${message.role}>`, ...lines, `</${message.role}>`].join("\n"))
-    if (message.role === USER_ROLE) request = lines.join("\n")
+    blocks.push(block(message.role, lines))
+    if (message.role === "user") users.push(block("user", lines))
   }
-  const base = [TRANSCRIPT_OPEN, ...blocks].join("\n")
-  return { text: `${base}\n${TRANSCRIPT_CLOSE}`, request, blocks, base }
+  return { seed: [TRANSCRIPT_OPEN, ...blocks, TRANSCRIPT_CLOSE].join("\n"), users, system }
 }
 
-/** The ACP `session/prompt` content for one rendered transcript. */
-export function content(rendered: Rendered): Array<{ readonly type: "text"; readonly text: string }> {
-  return [{ type: "text", text: rendered.text }]
+/** A later turn: every newly admitted user input, in order, as one text block. */
+export function followUp(users: ReadonlyArray<string>): string {
+  return users.join("\n")
 }
 
-/** The request Vibe receives for a utility turn: short, and never a transcript. */
-export function utility(rendered: Rendered): Array<{ readonly type: "text"; readonly text: string }> {
-  return [{ type: "text", text: rendered.request }]
+/**
+ * The visible notice a restarted session begins with (SPEC §3.4). It is a real
+ * text part, so the user sees why the next request is not cache-warm.
+ */
+export const NOTICE =
+  "<opencode-notice>\n" +
+  "The Vibe session was restarted because the conversation no longer extends the messages already " +
+  "delivered to it, so the visible history was re-sent as plain text. The next request is not cached.\n" +
+  "</opencode-notice>"
+
+/** The ACP `session/prompt` content for one text. */
+export function content(text: string): Array<{ readonly type: "text"; readonly text: string }> {
+  return [{ type: "text", text }]
 }

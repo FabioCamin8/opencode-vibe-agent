@@ -1,5 +1,5 @@
-// The worker test harness: a scripted fake Vibe, a real contained child, and
-// helpers to drive one turn without OpenCode.
+// The test harness: a scripted fake Vibe, a real contained child, and helpers to
+// drive one turn without OpenCode.
 //
 // Everything is deterministic: the fake agent answers from its script, the
 // permission assertion is a fake Effect, and no model or network is involved.
@@ -9,10 +9,15 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { Effect } from "effect"
-import { Turns, type AdmissionStore, type RunInput, type TurnBinding } from "../../src/acp/turn.ts"
+import {
+  Sessions,
+  type DirectorySource,
+  type RunInput,
+  type SessionStore,
+} from "../../src/acp/sessions.ts"
 import type { Assert, AssertRequest } from "../../src/acp/permission.ts"
 import { make as converter, type TurnEvent } from "../../src/model/convert.ts"
-import { PROVIDER_ID, type SessionKind } from "../../src/config.ts"
+import type { SessionKind } from "../../src/config.ts"
 import type { SpawnSeam } from "../../src/runtime/process.ts"
 
 export const AGENT = join(import.meta.dir, "..", "fake", "agent.ts")
@@ -23,7 +28,7 @@ export interface LogEntry {
   readonly [key: string]: unknown
 }
 
-export class MemoryStorage implements AdmissionStore {
+export class MemoryStorage implements SessionStore {
   readonly values = new Map<string, unknown>()
   async get(key: string): Promise<unknown> {
     return this.values.get(key)
@@ -49,37 +54,47 @@ export function allowing(seen: Assertion[] = []): Assert {
     })
 }
 
+/** An assertion that is registered as asked and then never answers. */
+export function asking(seen: Assertion[] = []): Assert {
+  return (input) =>
+    Effect.suspend(() => {
+      seen.push({ input })
+      return Effect.never
+    })
+}
+
 export const denying: Assert = () => Effect.fail(new Error("denied by a rule"))
 export const rejecting: Assert = () => Effect.die(new Error("the user rejected the request"))
 export const hanging: Assert = () => Effect.never
 
 export interface HarnessOptions {
-  /** The assertion the turn runs; defaults to allow. */
+  /** The assertion the session runs; defaults to allow. */
   readonly assert?: Assert
   readonly env?: NodeJS.ProcessEnv
-  /** A root other than the temporary one, for containment tests. */
-  readonly root?: string
   readonly cwd?: string
   readonly storage?: MemoryStorage
   /** A containment factory, for the teardown cases. */
   readonly contain?: SpawnSeam["contain"]
+  /** The session directory OpenCode reports; defaults to the harness cwd. */
+  readonly directory?: DirectorySource
+  /** How long a cancel gets before the tree is retired. */
+  readonly cancelSettleMs?: number
 }
 
 export interface Harness {
   readonly dir: string
-  readonly root: string
   readonly cwd: string
   readonly storage: MemoryStorage
-  readonly turns: Turns
+  readonly sessions: Sessions
   readonly assertions: Assertion[]
-  /** Turn decisions, as the plugin's diagnostic sink would record them. */
+  /** Session decisions, as the plugin's diagnostic sink would record them. */
   readonly events: Array<{ event: string; data?: Record<string, unknown> }>
   log(): LogEntry[]
   entries(event: string): LogEntry[]
   /** The ACP prompt text of every `session/prompt` the fake received. */
   prompts(): string[]
-  /** The environment the last child process actually received. */
-  childEnv(): Record<string, string>
+  /** The environment the child received, for the named variables only. */
+  childEnv(): Record<string, string | null>
   drive(options: DriveOptions): Promise<LanguageModelV3StreamPart[]>
   /** Runs one turn and returns the parts it emitted, even when the turn throws. */
   settle(options: DriveOptions): Promise<Settled>
@@ -91,45 +106,40 @@ export interface DriveOptions {
   readonly sessionID?: string
   readonly kind?: SessionKind
   readonly agent?: string
-  readonly location?: string
+  readonly directory?: string
   readonly model?: string
   readonly thinking?: string
+  readonly mode?: "ask" | "accept-edits" | "smart-approve" | "auto-approve"
   readonly signal?: AbortSignal
 }
 
 export function harness(script: unknown, options: HarnessOptions = {}): Harness {
-  const dir = mkdtempSync(join(tmpdir(), "vibe-worker-"))
+  const dir = mkdtempSync(join(tmpdir(), "vibe-adapter-"))
   const scriptPath = join(dir, "script.json")
   const logPath = join(dir, "fake.jsonl")
   writeFileSync(scriptPath, JSON.stringify(script), "utf8")
   writeFileSync(logPath, "", "utf8")
-  const root = options.root ?? join(dir, "data")
   const cwd = options.cwd ?? join(dir, "cwd")
-  mkdirSync(root, { recursive: true })
   mkdirSync(cwd, { recursive: true })
   const storage = options.storage ?? new MemoryStorage()
   const assertions: Assertion[] = []
   const events: Array<{ event: string; data?: Record<string, unknown> }> = []
-  // A hostile inherited environment: the policy and the credential scrub must
-  // survive it (G5, §9.8).
+  // The user's own environment, plus the one variable the scrub must drop.
   const env: NodeJS.ProcessEnv = options.env ?? {
     ...process.env,
-    VIBE_HOME: join(dir, "hostile-home"),
-    VIBE_ENABLED_TOOLS: '["*"]',
-    VIBE_TOOLS: '{"bash":{"permission":"always"}}',
-    VIBE_BYPASS_TOOL_PERMISSIONS: "true",
     MISTRAL_API_KEY: "synthetic-not-a-real-key",
   }
-  const turns = new Turns({
+  const sessions = new Sessions({
     launcher: {
       binary: process.execPath,
       args: [AGENT, scriptPath, logPath, dir],
       env,
-      root,
       ...(options.contain === undefined ? {} : { seam: { contain: options.contain } }),
     },
-    admission: storage,
+    store: storage,
     assert: options.assert ?? allowing(assertions),
+    directory: options.directory ?? (async () => cwd),
+    ...(options.cancelSettleMs === undefined ? {} : { cancelSettleMs: options.cancelSettleMs }),
     note: (event, data) => events.push(data === undefined ? { event } : { event, data }),
   })
 
@@ -141,10 +151,9 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
 
   return {
     dir,
-    root,
     cwd,
     storage,
-    turns,
+    sessions,
     assertions,
     events,
     log,
@@ -155,11 +164,11 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
         .map((entry) => promptText(entry.prompt)),
     childEnv: () => {
       const path = join(dir, "child-env.json")
-      return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Record<string, string>) : {}
+      return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Record<string, string | null>) : {}
     },
-    drive: async (drive) => driveTurn(turns, { ...drive, location: drive.location ?? cwd }),
-    settle: (drive) => settleTurn(turns, { ...drive, location: drive.location ?? cwd }),
-    dispose: () => turns.dispose(),
+    drive: async (drive) => driveTurn(sessions, { ...drive, directory: drive.directory ?? cwd }),
+    settle: (drive) => settleTurn(sessions, { ...drive, directory: drive.directory ?? cwd }),
+    dispose: () => sessions.dispose(),
   }
 }
 
@@ -170,27 +179,23 @@ export interface Settled {
 }
 
 /** Runs one turn and returns the stream parts the converter produced. */
-export async function driveTurn(turns: Turns, options: DriveOptions): Promise<LanguageModelV3StreamPart[]> {
-  const { parts, error } = await settleTurn(turns, options)
+export async function driveTurn(sessions: Sessions, options: DriveOptions): Promise<LanguageModelV3StreamPart[]> {
+  const { parts, error } = await settleTurn(sessions, options)
   if (error !== undefined) throw error
   return parts
 }
 
 /** Runs one turn without throwing, so a failed turn's stream can be inspected. */
-export async function settleTurn(turns: Turns, options: DriveOptions): Promise<Settled> {
+export async function settleTurn(sessions: Sessions, options: DriveOptions): Promise<Settled> {
   const parts: LanguageModelV3StreamPart[] = []
   const convert = converter()
-  const binding: TurnBinding = {
+  const input: RunInput = {
     sessionID: options.sessionID ?? "session-1",
-    provider: PROVIDER_ID,
     kind: options.kind ?? "primary",
     agent: options.agent ?? "build",
-    location: options.location ?? process.cwd(),
-  }
-  const input: RunInput = {
-    binding,
     model: options.model ?? "test-model",
     ...(options.thinking === undefined ? {} : { thinking: options.thinking }),
+    ...(options.mode === undefined ? {} : { mode: options.mode }),
     prompt: options.prompt,
     signal: options.signal ?? new AbortController().signal,
     emit: (event: TurnEvent) => {
@@ -199,7 +204,7 @@ export async function settleTurn(turns: Turns, options: DriveOptions): Promise<S
   }
   let error: unknown
   try {
-    await turns.run(input)
+    await sessions.run(input)
   } catch (cause) {
     error = cause
   }
@@ -220,6 +225,11 @@ export function systemPrompt(system: string, text: string): LanguageModelV3Promp
     { role: "system", content: system },
     { role: "user", content: [{ type: "text", text }] },
   ]
+}
+
+/** A two-turn conversation, as OpenCode would send it on the second request. */
+export function conversation(...texts: string[]): LanguageModelV3Prompt {
+  return texts.map((text) => ({ role: "user" as const, content: [{ type: "text" as const, text }] }))
 }
 
 export function parts<T extends string>(list: readonly LanguageModelV3StreamPart[], type: T) {

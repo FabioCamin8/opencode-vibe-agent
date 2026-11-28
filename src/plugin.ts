@@ -1,42 +1,36 @@
-// The OpenCode V2 plugin entry (SPEC §3, §9.6).
+// The OpenCode V2 plugin entry (SPEC §3.7, §5).
 //
 // Authored against the public *Effect* plugin entry, because that is where the
 // interruptible permission assertion lives: `ctx.permission.assert` returns an
-// Effect, and the turn runs it as a fiber it can interrupt on abort, fencing,
-// disposal and session deletion (SPEC §9.5).
+// Effect, and the session runs it as a fiber it can interrupt on abort, fencing,
+// disposal and session deletion (SPEC §4.1).
 //
-// What it registers: the provider and its models, the `aisdk` language model, the
-// `model.request` handoff that carries the effective agent, request kind and a
-// per-request correlation id to the provider, the retry veto, `session.deleted`,
-// and a dispose that fences and kills everything this plugin started.
+// What it registers: the provider and its discovered models and variants, the
+// `aisdk` language model, the `model.request` hook that marks the request kind and
+// the effective agent, the retry veto, `session.deleted`, and a dispose that
+// terminates everything this plugin started.
 //
-// Authorization is OpenCode's own (SPEC §9.5): every mapped file action goes
-// through `ctx.permission.assert` against the host's effective policy, which may
-// publish OpenCode's own approval prompt. The plugin neither suppresses that
-// prompt nor evaluates rules itself; the packaged-host proof that the prompt and
-// its finalizer behave under interruption is the W6 gate and has not run yet.
+// Authorization is OpenCode's own (SPEC §4.1): every relayed ask goes through
+// `ctx.permission.assert` against the host's effective policy, which may publish
+// OpenCode's own approval prompt. The plugin neither suppresses that prompt nor
+// evaluates rules itself.
 
 import { Model, Plugin, Provider } from "@opencode/plugin/effect"
 import { Effect, Stream } from "effect"
-import { randomUUID } from "node:crypto"
-import { realpathSync } from "node:fs"
-import { isAbsolute } from "node:path"
 import {
   AGENT_HEADER,
+  DEFAULT_APPROVAL_MODE,
   KIND_HEADER,
   PACKAGE_NAME,
   PLUGIN_ID,
   PROVIDER_ID,
   PROVIDER_NAME,
   PROVIDER_PACKAGE,
-  REQUEST_HEADER,
   STORAGE_CATALOG,
-  parseKind,
 } from "./config.ts"
-import { Turns, isDirectory, type AdmissionStore, type TurnBinding, type TurnOptions } from "./acp/turn.ts"
+import { Sessions, type DirectorySource, type SessionStore } from "./acp/sessions.ts"
 import { discover, type CatalogModel } from "./catalog.ts"
-import { VibeLanguageModel, type Pending } from "./model/language-model.ts"
-import { dataRoot } from "./runtime/home.ts"
+import { VibeLanguageModel } from "./model/language-model.ts"
 import { locate } from "./runtime/locate.ts"
 
 const PROVIDER = Provider.ID.make(PROVIDER_ID)
@@ -56,29 +50,29 @@ export default Plugin.define({
       const options = ctx.options as Record<string, unknown>
       const binary = locate({ binary: stringOption(options.binary) })
       const args = argsOption(options.args)
-      const root = dataRoot(process.env)
-      const pending = new Map<string, Pending>()
+      const env = process.env
 
-      // The host's storage domain is Effect-based; the turn and the admission
-      // marker are plain promises, so this is the one adapter between them.
-      const admission: AdmissionStore = {
+      // The host's storage domain is Effect-based; the session registry is plain
+      // promises, so this is the one adapter between them.
+      const store: SessionStore = {
         get: (key) => Effect.runPromise(ctx.storage.get(key)),
         set: (key, value) => Effect.runPromise(ctx.storage.set(key, value as never)),
         remove: (key) => Effect.runPromise(ctx.storage.remove(key)),
       }
-      const turnOptions: TurnOptions = {
-        launcher: {
-          binary,
-          ...(args ? { args } : {}),
-          env: process.env,
-          root,
-        },
-        admission,
-        // The public Effect assertion: the turn owns the fiber that runs it.
+      const directory: DirectorySource = (sessionID) =>
+        Effect.runPromise(
+          ctx.session
+            .get({ sessionID } as unknown as Parameters<typeof ctx.session.get>[0])
+            .pipe(Effect.map((session) => sessionDirectory(session, sessionID))),
+        )
+      const sessions = new Sessions({
+        launcher: { binary, ...(args ? { args } : {}), env },
+        store,
+        directory,
+        // The public Effect assertion: the session owns the fiber that runs it.
         assert: (input) =>
           ctx.permission.assert(input as unknown as Parameters<typeof ctx.permission.assert>[0]),
-      }
-      const turns = new Turns(turnOptions)
+      })
 
       const cached = yield* Effect.promise(() => readCache(ctx))
       let catalog: CatalogModel[] = [...(cached?.models ?? [])]
@@ -98,31 +92,18 @@ export default Plugin.define({
         "sdk",
         (event) => {
           if (event.package !== PACKAGE_NAME) return Effect.void
-          event.sdk = {
-            languageModel: (modelID: string) =>
-              new VibeLanguageModel(modelID, {
-                turns,
-                // Consumed exactly once: the ingress deletes the entry, so a
-                // request can never read another request's binding.
-                consume: (request) => {
-                  const found = pending.get(request)
-                  pending.delete(request)
-                  return found
-                },
-              }),
-          }
+          event.sdk = { languageModel: (modelID: string) => new VibeLanguageModel(modelID, { sessions }) }
           return Effect.void
         },
         { providerID: PROVIDER_ID },
       )
 
-      // The public handoff: kind, agent and a per-request correlation id travel as
-      // provider-scoped headers, and the binding is validated here, against this
-      // location, before the model ever sees the request (SPEC §9.6).
-      yield* ctx.session.hook("model.request", modelRequest(ctx, pending), { providerID: PROVIDER_ID })
+      // The public handoff: the kind and the effective agent travel as
+      // provider-scoped headers. The session id is core's own (§3.3).
+      yield* ctx.session.hook("model.request", modelRequest(), { providerID: PROVIDER_ID })
 
       // Vibe's own runtime owns retries; replaying a whole turn here could repeat
-      // an effect whose result never arrived (SPEC §3.1).
+      // an effect whose result never arrived (§3.5).
       yield* ctx.session.hook("retry", vetRetry(), { providerID: PROVIDER_ID })
 
       yield* Effect.forkScoped(
@@ -132,14 +113,8 @@ export default Plugin.define({
             Stream.runForEach((event) =>
               Effect.promise(async () => {
                 const data = (event as { data?: { sessionID?: string } }).data
-                const sessionID = data?.sessionID
-                if (!sessionID) return
-                // Any handoff of that session that the model never consumed is
-                // dropped with it; nothing may be bound to a deleted session.
-                for (const [request, entry] of pending) {
-                  if (entry.sessionID === sessionID) pending.delete(request)
-                }
-                await turns.stop(sessionID, "session deleted")
+                if (!data?.sessionID) return
+                await sessions.stop(data.sessionID, "session deleted")
               }),
             ),
             Effect.catchCause(() => Effect.void),
@@ -155,8 +130,7 @@ export default Plugin.define({
           discover({
             binary,
             ...(args ? { args } : {}),
-            root,
-            env: process.env,
+            env,
             signal: discovery.signal,
           }),
         )
@@ -172,62 +146,27 @@ export default Plugin.define({
       yield* Effect.addFinalizer(() =>
         Effect.promise(async () => {
           discovery.abort()
-          await turns.dispose()
+          await sessions.dispose()
         }),
       )
     }).pipe(Effect.orDie),
 })
 
 /**
- * The `model.request` handoff (SPEC §9.6). It writes the provider-scoped headers,
- * validates the session's location, workspace identity and agent, and pins one
- * binding object per request under a freshly generated correlation id. The id is
- * the only key: two requests on one session (a primary turn and a title, say) each
- * carry their own, and the model consumes exactly one. The hook cannot fail, so
- * every problem becomes a recorded refusal that the model turns into a failed
- * stream.
+ * The `model.request` handoff (SPEC §3.3): the request kind, so a title,
+ * compaction or generate request can be refused with a clear error, and the
+ * effective agent, which the permission relay asserts with. Nothing else is
+ * carried and nothing is stored: the session id is core's own header.
  */
-export function modelRequest(
-  ctx: Plugin.Context,
-  pending: Map<string, Pending>,
-): (event: ModelRequestEvent) => Effect.Effect<void> {
-  return (event) => {
-    const request = randomUUID()
-    event.headers[KIND_HEADER] = event.kind
-    event.headers[AGENT_HEADER] = event.agent
-    event.headers[REQUEST_HEADER] = request
-    const sessionID = String(event.sessionID)
-    return Effect.gen(function* () {
-      const kind = parseKind(event.kind)
-      if (kind === undefined) {
-        pending.set(request, {
-          sessionID,
-          binding: {
-            kind: "refused",
-            reason: `vibe-agent: the request kind "${event.kind}" is not one this plugin serves, so it is refused`,
-          },
-        })
-        return
-      }
-      const binding = yield* bindSession(ctx, sessionID, String(event.agent), kind)
-      pending.set(request, { sessionID, binding })
-    }).pipe(
-      Effect.catchCause((cause) =>
-        Effect.sync(() => {
-          pending.set(request, {
-            sessionID,
-            binding: {
-              kind: "refused",
-              reason: `vibe-agent: the request binding failed (${describe(cause)}), so the request is refused`,
-            },
-          })
-        }),
-      ),
-    )
-  }
+export function modelRequest(): (event: ModelRequestEvent) => Effect.Effect<void> {
+  return (event) =>
+    Effect.sync(() => {
+      event.headers[KIND_HEADER] = event.kind
+      event.headers[AGENT_HEADER] = event.agent
+    })
 }
 
-/** The retry veto: a Vibe turn is never replayed by the host (SPEC §3.1). */
+/** The retry veto: a Vibe turn is never replayed by the host (SPEC §3.5). */
 export function vetRetry(): (event: { decision: { retry: boolean; delay?: number } }) => Effect.Effect<void> {
   return (event) =>
     Effect.sync(() => {
@@ -244,142 +183,39 @@ export interface ModelRequestEvent {
 }
 
 /**
- * Validates, then pins, the ingress binding: the session's own location must be a
- * local, existing, absolute directory that is *the same directory* this plugin runs
- * in, canonicalised and case-folded on Windows; the workspace identity must be
- * known on both sides and equal; and the agent must exist at that location. Anything
- * else — missing, invalid, remote, another directory or an ambiguous identity — is a
- * refusal. The host's project root for that location travels with the binding, so
- * the turn classifies a file as internal or external exactly as native OpenCode does
- * (`permission.ts`).
- *
- * The rule list is not read: OpenCode decides every effect at assertion time
- * (SPEC §9.5), and reading effects here would be a second, weaker evaluator.
+ * The session's own directory: the child's cwd and the resource base for every
+ * relayed path (SPEC §3.1). Anything else — no location, or not a string — is a
+ * refusal, never a fallback to this process's cwd.
  */
-export const bindSession = (ctx: Plugin.Context, sessionID: string, agent: string, kind: TurnBinding["kind"]) =>
-  Effect.gen(function* () {
-    const session = yield* ctx.session.get({ sessionID } as unknown as Parameters<typeof ctx.session.get>[0])
-    const location = session.location
-    if (!location || typeof location.directory !== "string") {
-      return refused("vibe-agent: the session has no location, so the request is refused")
-    }
-    if (!isAbsolute(location.directory) || !isDirectory(location.directory)) {
-      return refused(
-        `vibe-agent: the session location ${location.directory} is not an existing local directory, so the request is refused`,
-      )
-    }
-    // The session's workspace and this plugin's host must both name one, and they
-    // must agree: a half-known identity cannot be checked, so it is ambiguous.
-    const sessionWorkspace = location.workspaceID === undefined ? undefined : String(location.workspaceID)
-    const hostWorkspace = ctx.location.workspaceID === undefined ? undefined : String(ctx.location.workspaceID)
-    if ((sessionWorkspace === undefined) !== (hostWorkspace === undefined)) {
-      return refused(
-        "vibe-agent: only one of the session and the host reports a workspace id, so the workspace identity " +
-          "is ambiguous and the request is refused",
-      )
-    }
-    if (sessionWorkspace !== undefined && hostWorkspace !== undefined && sessionWorkspace !== hostWorkspace) {
-      return refused("vibe-agent: the session belongs to another workspace, so the request is refused")
-    }
-    const canonical = realLocation(location.directory)
-    if (canonical === undefined) {
-      return refused(
-        `vibe-agent: the session location ${location.directory} does not resolve to a canonical directory, so the request is refused`,
-      )
-    }
-    // The same directory, not merely a valid one: the turn, its child's cwd and every
-    // permission check are bound to this location, so a session anywhere else would
-    // be judged against another tree.
-    const hostDirectory = typeof ctx.location.directory === "string" ? ctx.location.directory : ""
-    if (hostDirectory.length === 0) {
-      return refused("vibe-agent: this plugin's host reports no location directory, so the request is refused")
-    }
-    const host = realLocation(hostDirectory)
-    if (host === undefined) {
-      return refused(
-        `vibe-agent: this plugin's host location ${hostDirectory} does not resolve to a canonical directory, ` +
-          "so the request is refused",
-      )
-    }
-    if (!sameLocation(host, canonical)) {
-      return refused(
-        `vibe-agent: the session location ${canonical} is not the location this plugin runs in (${host}), ` +
-          "so the request is refused",
-      )
-    }
-    const answer = yield* ctx.agent.get({
-      agentID: agent,
-      location: { directory: canonical },
-    } as unknown as Parameters<typeof ctx.agent.get>[0])
-    const info = (answer as { readonly data?: unknown }).data
-    if (info === undefined || info === null) {
-      return refused(`vibe-agent: the agent ${agent} does not exist at ${canonical}, so the request is refused`)
-    }
-    return {
-      kind: "bound",
-      binding: { sessionID, provider: PROVIDER_ID, kind, agent, location: canonical, root: projectRoot(ctx, canonical) },
-    } as const
-  })
-
-/**
- * The project root the host reports for this location, canonicalised. Native
- * OpenCode treats a path inside the cwd *or* inside the project/worktree root as
- * internal (`packages/core/src/file-access.ts:218-225`), so the root has to travel
- * with the binding; without one, the location is the narrower boundary and the
- * classification falls back to it rather than widening.
- */
-function projectRoot(ctx: Plugin.Context, location: string): string {
-  const project = ctx.location.project as
-    | { readonly directory?: unknown; readonly canonical?: unknown }
-    | undefined
-  const declared =
-    typeof project?.directory === "string"
-      ? project.directory
-      : typeof project?.canonical === "string"
-        ? project.canonical
-        : undefined
-  if (declared === undefined || !isAbsolute(declared)) return location
-  return realLocation(declared) ?? location
-}
-
-/** Canonical equality: both sides are realpaths, case-folded on Windows. */
-function sameLocation(left: string, right: string): boolean {
-  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right
-}
-
-function refused(reason: string) {
-  return { kind: "refused", reason } as const
-}
-
-/** The canonical form of a session directory, or `undefined` if it has none. */
-function realLocation(directory: string): string | undefined {
-  try {
-    return realpathSync.native(directory)
-  } catch {
-    try {
-      return realpathSync(directory)
-    } catch {
-      return undefined
-    }
+export function sessionDirectory(session: unknown, sessionID: string): string {
+  const location = (session as { readonly location?: { readonly directory?: unknown } } | undefined)?.location
+  const directory = location?.directory
+  if (typeof directory !== "string" || directory.length === 0) {
+    throw new Error(`vibe-agent: the session ${sessionID} has no location directory, so the request is refused`)
   }
+  return directory
 }
 
-function modelInfo(model: CatalogModel): Model.Info {
+export function modelInfo(model: CatalogModel): Model.Info {
   const defaults = Model.Info.default(PROVIDER, Model.ID.make(model.id))
   return {
     ...defaults,
     name: model.name,
     // Vibe takes text prompts; attachments are not forwarded and never reach the
-    // model (SPEC §6, README). Its native tools are its own, not OpenCode's.
+    // model (SPEC §1). Its native tools are its own, not OpenCode's.
     capabilities: { ...defaults.capabilities, tools: true, input: ["text"], output: ["text"] },
-    // ACP publishes no context window; `usage_update.size` is the compaction
-    // budget (P2), not the raw window, so this stays OpenCode's default.
+    // ACP publishes no context window, and `usage_update.size` is Vibe's
+    // compaction budget (P2), not the raw window, so this stays the default.
     limit: { context: defaults.limit.context, output: 0 },
     variants: model.thinking.map((level) => ({
       id: Model.VariantID.make(level),
       settings: { thinking: level },
     })),
-  }
+    // The approval policy (§4.4) is a per-model setting like a variant's
+    // `thinking`: it reaches the language model as `providerOptions["vibe-agent"]`,
+    // and an OMO agent overrides it through OpenCode's model options.
+    settings: { mode: DEFAULT_APPROVAL_MODE },
+  } as unknown as Model.Info
 }
 
 async function readCache(ctx: Plugin.Context): Promise<CatalogCache | undefined> {
@@ -396,9 +232,4 @@ function argsOption(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined
   const args = value.filter((entry): entry is string => typeof entry === "string")
   return args.length > 0 ? args : undefined
-}
-
-function describe(cause: unknown): string {
-  const value = cause as { message?: string } | undefined
-  return typeof value?.message === "string" ? value.message : "unknown error"
 }

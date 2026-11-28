@@ -1,16 +1,15 @@
-// Discovery (SPEC §3, §9.8).
+// Discovery (SPEC §3.7; A2).
 //
-// One throwaway session in an empty directory, with the utility profile, the
-// same generated-home and credential checks as a turn, and a contained child.
-// Nothing here infers: the ids and thinking levels are what Vibe advertises.
+// One throwaway session in an empty directory, with the same launcher every other
+// child uses and a contained child. Nothing here infers: the ids, names and
+// thinking levels are what Vibe advertises, and no prompt is ever sent.
 
 import { describe, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DiscoveryRefused, discover, type CatalogModel } from "../src/catalog.ts"
 import { ContainmentError, stopAll } from "../src/runtime/process.ts"
-import { UTILITY_TOOL } from "../src/config.ts"
 import { AGENT } from "./lib/harness.ts"
 
 const MODELS = [
@@ -18,52 +17,65 @@ const MODELS = [
   { id: "zai-glm-5-3-flash", name: "GLM 5.3 Flash", thinking: ["low", "high", "max"] },
 ]
 
-function fixture(script: unknown): { root: string; args: string[]; stateDir: string } {
+function fixture(script: unknown): { stateDir: string; args: string[] } {
   const dir = mkdtempSync(join(tmpdir(), "vibe-catalog-"))
   const scriptPath = join(dir, "script.json")
   const logPath = join(dir, "fake.jsonl")
   writeFileSync(scriptPath, JSON.stringify(script), "utf8")
   writeFileSync(logPath, "", "utf8")
-  return {
-    root: join(dir, "data"),
-    stateDir: dir,
-    args: [AGENT, scriptPath, logPath, dir],
-  }
+  return { stateDir: dir, args: [AGENT, scriptPath, logPath, dir] }
 }
 
-describe("discover", () => {
-  test("it reports the ids and thinking levels Vibe advertises", async () => {
+function log(stateDir: string): Array<Record<string, unknown>> {
+  return readFileSync(join(stateDir, "fake.jsonl"), "utf8")
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+}
+
+describe("A2 discovery", () => {
+  test("it reports the ids, names and thinking levels Vibe advertises", async () => {
     const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
     const catalog: CatalogModel[] = await discover({
       binary: process.execPath,
       args: f.args,
-      root: f.root,
       env: process.env,
     })
     expect(catalog.map((model) => model.id)).toEqual(MODELS.map((model) => model.id))
     expect(catalog[0]!.thinking).toEqual(["off", "low", "high", "max"])
     expect(catalog[1]!.name).toBe("GLM 5.3 Flash")
-    // The model ids are never hardcoded: they came from the fake's advertisement.
+    // The ids are never hardcoded: they came from the fake's advertisement.
     expect(catalog.map((model) => model.id)).not.toContain("test-model")
   })
 
-  test("the discovery child gets the utility profile and a generated home", async () => {
+  test("no prompt is ever sent", async () => {
     const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
-    await discover({ binary: process.execPath, args: f.args, root: f.root, env: process.env })
-    const env = JSON.parse(readFileSync(join(f.stateDir, "child-env.json"), "utf8")) as Record<string, string>
-    expect(JSON.parse(env.VIBE_ENABLED_TOOLS!)).toEqual([UTILITY_TOOL])
-    expect(JSON.parse(env.VIBE_TOOLS!).read_file.permission).toBe("never")
-    expect(env.VIBE_HOME).toBe(join(f.root, "discovery"))
-    expect(existsSync(join(f.root, "discovery", "config.toml"))).toBe(true)
+    await discover({ binary: process.execPath, args: f.args, env: process.env })
+    expect(log(f.stateDir).filter((entry) => entry.method === "session/prompt")).toHaveLength(0)
   })
 
-  test("a discovery child that cannot be contained is refused", async () => {
+  test("the child is the user's own environment minus MISTRAL_API_KEY", async () => {
+    const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+    await discover({
+      binary: process.execPath,
+      args: f.args,
+      env: { ...process.env, MISTRAL_API_KEY: "synthetic-not-a-real-key", VIBE_HOME: "C:\\users\\home\\.vibe" },
+    })
+    const raw = readFileSync(join(f.stateDir, "child-env.json"), "utf8")
+    const env = JSON.parse(raw) as Record<string, string | null>
+    expect(env.MISTRAL_API_KEY).toBeNull()
+    // The user's own home is kept: this provider writes no configuration.
+    expect(env.VIBE_HOME).toBe("set")
+    // Nothing else about the environment is ever recorded.
+    expect(Object.keys(env).sort()).toEqual(["MISTRAL_API_KEY", "PATH", "VIBE_HOME"])
+  })
+
+  test("a child that cannot be contained is refused", async () => {
     const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
     await expect(
       discover({
         binary: process.execPath,
         args: f.args,
-        root: f.root,
         env: process.env,
         seam: { contain: null },
       }),
@@ -75,7 +87,6 @@ describe("discover", () => {
     const error = await discover({
       binary: process.execPath,
       args: f.args,
-      root: f.root,
       env: process.env,
       signal: AbortSignal.abort(),
     }).then(
@@ -84,21 +95,21 @@ describe("discover", () => {
     )
     expect(error).toBeInstanceOf(DiscoveryRefused)
     expect(String((error as Error).message)).toContain("stopped")
+    await stopAll()
   })
 
   test.skipIf(process.platform !== "win32")(
     "a discovery failure keeps its own error and carries the cleanup failure",
     async () => {
-      // The request failed on its own terms (here: it was stopped before it started)
-      // and the close cannot prove the tree gone. The caller gets the request's error,
-      // which is what a caller acts on, with the teardown attached as its cause.
+      // The request failed on its own terms (stopped before it started) and the
+      // close cannot prove the tree gone. The caller gets the request's error,
+      // with the teardown attached as its cause.
       const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
       let active: number | undefined = undefined
       const job = { active: () => active, terminate: () => {}, close: () => {} }
       const error = await discover({
         binary: process.execPath,
         args: f.args,
-        root: f.root,
         env: process.env,
         signal: AbortSignal.abort(),
         seam: { contain: () => job },
@@ -117,30 +128,24 @@ describe("discover", () => {
   )
 
   // Last in the file: an unprovable teardown deliberately keeps its registration,
-  // so it must not colour another test's process accounting. The job reports
-  // nothing about its members, which is what an unconfirmed kill looks like.
-  test.skipIf(process.platform !== "win32")(
-    "a discovery child whose tree cannot be proven gone is an error",
-    async () => {
-      const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
-      let active: number | undefined = undefined
-      const job = { active: () => active, terminate: () => {}, close: () => {} }
-      const error = await discover({
-        binary: process.execPath,
-        args: f.args,
-        root: f.root,
-        env: process.env,
-        seam: { contain: () => job },
-      }).then(
-        () => undefined,
-        (cause: unknown) => cause,
-      )
-      expect(error).toBeInstanceOf(DiscoveryRefused)
-      expect(String((error as Error).message)).toContain("could not be confirmed gone")
-      // Once the job reports itself empty, the retained registration is released,
-      // so this fixture cannot colour another file's process accounting.
-      active = 0
-      await stopAll()
-    },
-  )
+  // so it must not colour another test's process accounting.
+  test.skipIf(process.platform !== "win32")("a child whose tree cannot be proven gone is an error", async () => {
+    const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+    let active: number | undefined = undefined
+    const job = { active: () => active, terminate: () => {}, close: () => {} }
+    const error = await discover({
+      binary: process.execPath,
+      args: f.args,
+      env: process.env,
+      seam: { contain: () => job },
+    }).then(
+      () => undefined,
+      (cause: unknown) => cause,
+    )
+    expect(error).toBeInstanceOf(DiscoveryRefused)
+    expect(String((error as Error).message)).toContain("could not be confirmed gone")
+    // Once the job reports itself empty, the retained registration is released.
+    active = 0
+    await stopAll()
+  })
 })

@@ -1,11 +1,11 @@
-// The ACP client: one `vibe-acp` child, one ACP connection (SPEC §3, §9.8).
+// The ACP client: one `vibe-acp` child, one ACP connection (SPEC §3.1).
 //
-// Thin on purpose. It knows how to start a contained child, speak the four ACP
-// methods this worker uses plus Vibe's `identity/read` and `account/read`
-// extensions, and answer `session/request_permission` through a callback the turn
-// owns. It decides nothing: no tool is enabled here, no permission is granted
-// here, and no capability is advertised that would let Vibe act through the
-// client (no fs, no terminal, no elicitation).
+// Thin on purpose. It knows how to start a contained child, speak the ACP
+// methods this adapter uses plus Vibe's `identity/read` and `account/read`
+// extensions, and answer `session/request_permission` through a callback the
+// session owns. It decides nothing: no tool is enabled here, no permission is
+// granted here, and no capability is advertised that would let Vibe act through
+// the client (no fs, no terminal, no elicitation).
 //
 // The client identity is honest: Vibe reports it upstream, so it is never spoofed.
 
@@ -13,7 +13,7 @@ import type { ChildProcess } from "node:child_process"
 import { client as acpClient, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk"
 import { CLIENT_INFO } from "../config.ts"
 import { Tail, sanitize } from "../redact.ts"
-import { spawn, stop, type SpawnSeam } from "../runtime/process.ts"
+import { spawn, stop, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 
 export interface SessionUpdateNotification {
   readonly sessionId: string
@@ -27,14 +27,14 @@ export interface AcpClientInput {
   readonly binary: string
   readonly args?: readonly string[]
   readonly cwd: string
-  readonly env: Record<string, string>
+  readonly env: NodeJS.ProcessEnv
   readonly onUpdate: (notification: SessionUpdateNotification) => void
   /** Every `session/request_permission`; the answer is an option id or a cancel. */
   readonly onPermission: (params: PermissionRequest) => Promise<PermissionAnswer>
   readonly seam?: SpawnSeam
 }
 
-/** The parts of `session/request_permission` this worker reads. */
+/** The parts of `session/request_permission` this adapter reads. */
 export interface PermissionRequest {
   readonly sessionId: string
   readonly toolCall: {
@@ -44,7 +44,28 @@ export interface PermissionRequest {
     readonly rawInput?: unknown
     readonly _meta?: Record<string, unknown>
   }
-  readonly options: ReadonlyArray<{ readonly optionId?: string; readonly kind?: string; readonly name?: string }>
+  readonly options: ReadonlyArray<PermissionOption>
+}
+
+/**
+ * One option of a permission request. `_meta.required_permissions` is carried on
+ * the grant options only (`vibe/acp/utils.py:41-60`: `field_meta=session_meta`
+ * on `allow_always`, `allow_always_permanent` and the path-scope options), which
+ * is where an `outside_directory` scope is found (SPEC §4.2).
+ */
+export interface PermissionOption {
+  readonly optionId?: string
+  readonly kind?: string
+  readonly name?: string
+  readonly _meta?: { readonly required_permissions?: ReadonlyArray<RequiredPermission> } & Record<string, unknown>
+}
+
+/** A required permission as Vibe serialises it: snake_case, no alias (`utils.py:44-47`). */
+export interface RequiredPermission {
+  readonly scope?: string
+  readonly invocation_pattern?: string
+  readonly session_pattern?: string
+  readonly label?: string
 }
 
 export class AuthError extends Error {
@@ -68,12 +89,15 @@ export class AcpClient {
   /** Set synchronously by `start`, before the first request can be awaited. */
   private connection!: Connection
 
-  private constructor(private readonly child: ChildProcess) {}
+  private constructor(
+    private readonly child: ChildProcess,
+    private readonly job?: { active(): number | undefined; terminate(): void },
+  ) {}
 
   /**
    * Starts the child and connects. The child is already contained when this
    * returns, so the caller can await a handshake without owning the fence: a
-   * fence closes this client, which ends the child.
+   * close ends the child.
    */
   static start(input: AcpClientInput): AcpClient {
     const spawned = spawn(
@@ -86,7 +110,7 @@ export class AcpClient {
       input.seam ?? {},
     )
     const child = spawned.child
-    const client = new AcpClient(child)
+    const client = new AcpClient(child, spawned.job)
     child.stdin?.on("error", () => {})
     child.stderr?.on("data", (chunk: Buffer) => client.errors.push(chunk.toString("utf8")))
 
@@ -96,7 +120,7 @@ export class AcpClient {
           try {
             controller.enqueue(new Uint8Array(chunk))
           } catch {
-            // The stream was already closed by a fence or an exit.
+            // The stream was already closed by a teardown or an exit.
           }
         })
         child.stdout?.on("end", () => {
@@ -150,16 +174,23 @@ export class AcpClient {
     await this.request("initialize", {
       protocolVersion: PROTOCOL_VERSION,
       // No fs, no terminal, no elicitation: Vibe reaches the workspace only
-      // through its own contained tools, each approved by OpenCode.
+      // through its own contained tools (SPEC §3.1).
       clientCapabilities: {},
       clientInfo: CLIENT_INFO,
     })
   }
 
-  async newSession(cwd: string): Promise<NewSessionResponse> {
-    // No MCP servers: Vibe MCP is unsupported in v0.1.0, and an MCP server is a
-    // process Vibe starts before any approval exists.
+  async newSession(cwd: string): Promise<SessionResponse> {
     return this.request("session/new", { cwd, mcpServers: [] })
+  }
+
+  /**
+   * `session/load` (SPEC §3.1): the same Vibe session reopened after a restart.
+   * Vibe replays its history during this request, which is why the caller has to
+   * suppress updates while it is in flight.
+   */
+  async loadSession(sessionId: string, cwd: string): Promise<SessionResponse> {
+    return this.request("session/load", { sessionId, cwd, mcpServers: [] })
   }
 
   async setConfigOption(sessionId: string, configId: string, value: string): Promise<SetConfigResponse> {
@@ -170,12 +201,12 @@ export class AcpClient {
     return this.request("session/prompt", { sessionId, prompt: content })
   }
 
-  /** `identity/read`: the official extension, called before the first prompt. */
+  /** `identity/read`: the official extension, called before the first prompt (§5). */
   async readIdentity(sessionId: string): Promise<Record<string, unknown>> {
     return this.request("identity/read", { sessionId })
   }
 
-  /** `account/read`: the official extension, called before the first prompt. */
+  /** `account/read`: the official extension, called before the first prompt (§5). */
   async readAccount(sessionId: string): Promise<Record<string, unknown>> {
     return this.request("account/read", { sessionId })
   }
@@ -190,8 +221,37 @@ export class AcpClient {
     }
   }
 
+  /**
+   * Processes this child's tree still holds, or `undefined` when that cannot be
+   * read — on POSIX, where there is no Job Object, and on Windows when the query
+   * fails. `vibe-acp` itself is a member, so a settled cancel is clean only when
+   * this is exactly `1` (SPEC §3.5).
+   */
+  members(): number | undefined {
+    return this.job?.active()
+  }
+
+  /**
+   * Terminates the whole tree now, without the stdin grace. Used when a cancel
+   * leaves the child unsettled or a foreign member in its job; the next turn
+   * respawns and `session/load`s.
+   */
+  terminate(): void {
+    if (this.job) {
+      this.job.terminate()
+      return
+    }
+    const pid = this.child.pid
+    if (pid === undefined) return
+    try {
+      process.kill(-pid, "SIGKILL")
+    } catch {
+      // Already gone.
+    }
+  }
+
   /** Closes the connection and the child's whole tree. Bounded by `stop`. */
-  async close(): Promise<{ confirmed: boolean; note?: string }> {
+  async close(): Promise<Teardown> {
     try {
       this.connection.close()
     } catch {
@@ -209,7 +269,7 @@ export class AcpClient {
   }
 }
 
-export interface NewSessionResponse {
+export interface SessionResponse {
   readonly sessionId: string
   readonly configOptions?: ReadonlyArray<ConfigOption> | null
   readonly _meta?: Record<string, unknown> | null
@@ -243,7 +303,7 @@ export function translate(method: string, error: unknown, stderr = ""): Error {
   if (/missing api key|not signed in|unauthorized|credential/i.test(text)) {
     return new AuthError(
       `Mistral Vibe is not signed in (${text}). Run the official setup once, then retry: ` +
-        "`vibe --setup` (or `vibe` and /login). The worker never reads or copies credentials.",
+        "`vibe --setup` (or `vibe` and /login). This provider never reads or copies credentials.",
     )
   }
   const suffix = text.length === 0 ? "" : `: ${text}`

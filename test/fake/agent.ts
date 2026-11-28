@@ -1,9 +1,9 @@
-// A scripted fake ACP agent for the worker tests (SPEC §9).
+// A scripted fake ACP agent for the deterministic tests (SPEC §9).
 //
-// It speaks ACP JSON-RPC over stdio for the methods this plugin uses, and it is
+// It speaks ACP JSON-RPC over stdio for the methods this provider uses, and it is
 // deterministic: no model, no network. Every received method is appended to the
-// log, and the child's environment is dumped once so a test can assert the exact
-// policy the launcher pinned.
+// log, and the child environment is recorded for **named variables only** — a
+// credential scrub is asserted by name, never by dumping what the child received.
 //
 // Usage: bun test/fake/agent.ts <script.json> <log.jsonl> <stateDir>
 //
@@ -12,34 +12,36 @@
 //     "models": [{ "id": "m1", "name": "Model 1", "thinking": ["low","high"] }],
 //     "initialModels": ["m1"],        // advertised before the first model write
 //     "identity": { "id": "user-1" }, // identity/read answer
-//     "account": { "status": "ready", "plan": { "kind": "chat", ... }, "apiKey": null },
+//     "account": { "status": "ready", "plan": { "kind": "chat", ... }, ... },
 //     "accountByModel": { "m1": { ... } },  // account/read answer for the *current* model
 //     "failIdentity": true,           // identity/read answers an error
 //     "failAccount": true,            // account/read answers an error
 //     "onCancel": "hang" | "answer",  // what a running prompt does when cancelled
 //     "stallInitializeMs": 50,        // delay the handshake (fence during startup)
+//     "load": { "error": "…", "replay": [ step, ... ] },  // session/load behaviour
 //     "turns": [[ step, ... ], ...]   // one step list per session/prompt, in order
 //   }
 //
 // Step shape:
 //   { "text": "..." } | { "thought": "..." }
-//   { "call": { "id": "c1", "tool": "read_file", "input": { "filePath": "a", "offset": null, "limit": 2000 } } }
+//   { "call": { "id": "c1", "tool": "read_file", "input": { "filePath": "a" } } }
 //   { "update": { "id": "c1", "status": "completed", "text": "ok" } }
 //   { "usage": { "promptTokens": 10, "completionTokens": 2 } }
-//   { "permission": { "id": "c1", "tool": "write_file", "options": [...] } }
+//   { "permission": { "id": "c1", "scope": ["outside_directory"] } }
 //   { "permissions": [{ "id": "c1" }, { "id": "c2" }] }   // concurrent asks
-//   { "backgroundPermission": { "id": "c1" } }  // ask, without waiting for the answer
+//   { "backgroundPermission": { "id": "c1" } }            // ask, without waiting
 //   { "failPrompt": "message" }      // answer the in-flight prompt with an error
 //   { "afterMs": 20 } | { "stop": "cancelled" }
 
-import { appendFileSync, writeFileSync } from "node:fs"
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 /** One `session/request_permission` the script asks for. */
 interface Ask {
   readonly id?: string
-  readonly tool?: string
   readonly options?: ReadonlyArray<{ readonly optionId: string; readonly kind?: string; readonly name?: string }>
+  /** Scopes put on the grant options' `_meta.required_permissions`, as Vibe does. */
+  readonly scope?: ReadonlyArray<string>
 }
 
 interface Step {
@@ -55,14 +57,8 @@ interface Step {
   }
   readonly usage?: Record<string, unknown>
   readonly permission?: Ask
-  /** Several asks in flight at once, which is how a real turn overlaps them. */
   readonly permissions?: ReadonlyArray<Ask>
-  /**
-   * An ask that is *not* awaited, so the script can end the prompt while the
-   * approval is still outstanding - the overlap the join has to survive.
-   */
   readonly backgroundPermission?: Ask
-  /** Answer the in-flight `session/prompt` with an error, mid-script. */
   readonly failPrompt?: string
   readonly afterMs?: number
   readonly stop?: string
@@ -73,37 +69,68 @@ interface Script {
   readonly initialModels?: readonly string[]
   readonly identity?: Record<string, unknown>
   readonly account?: Record<string, unknown>
-  /** The answer for the model currently selected, as the real runtime builds it. */
   readonly accountByModel?: Readonly<Record<string, Record<string, unknown>>>
   readonly failIdentity?: boolean
   readonly failAccount?: boolean
   readonly onCancel?: "hang" | "answer"
-  /** `null` reports no usage at all, which must stay missing rather than zero. */
   readonly usage?: Record<string, number> | null
+  /** One `PromptResponse.usage` per prompt, in order; overrides `usage`. */
+  readonly usages?: ReadonlyArray<Record<string, number> | null>
   readonly stallInitializeMs?: number
+  readonly load?: { readonly error?: string; readonly replay?: ReadonlyArray<Step> }
+  /** Answer a mode write with an error, as a runtime that refuses it does. */
+  readonly rejectMode?: boolean
+  /** Log a mode write but keep the old value, so the effective value disagrees. */
+  readonly stickyMode?: boolean
   readonly turns?: ReadonlyArray<ReadonlyArray<Step>>
 }
 
-const [scriptPath, logPath, stateDir] = process.argv.slice(2)
-if (!scriptPath || !logPath || !stateDir) {
+/** The only environment names this file ever records. */
+const LOGGED_ENV = ["MISTRAL_API_KEY", "VIBE_HOME", "PATH"] as const
+
+const [scriptArg, logArg, stateArg] = process.argv.slice(2)
+if (!scriptArg || !logArg || !stateArg) {
   process.stderr.write("usage: agent.ts <script.json> <log.jsonl> <stateDir>\n")
   process.exit(2)
 }
+// Rebound as constants, so the helpers below see three strings, not three options.
+const scriptPath: string = scriptArg
+const logPath: string = logArg
+const stateDir: string = stateArg
 
 const script = (await Bun.file(scriptPath).json()) as Script
-writeFileSync(join(stateDir, "child-env.json"), JSON.stringify(process.env), "utf8")
+const env: Record<string, unknown> = {}
+for (const name of LOGGED_ENV) env[name] = process.env[name] === undefined ? null : "set"
+writeFileSync(join(stateDir, "child-env.json"), JSON.stringify(env), "utf8")
 
 const models = script.models?.length
   ? [...script.models]
   : [{ id: "test-model", name: "Test Model", thinking: ["low", "high"] }]
 let currentModel = models[0]!.id
 let currentThinking = models[0]!.thinking?.[0]
+let currentMode = "accept-edits"
 let catalogLoaded = false
 let cancelled = false
-const turns: Step[][] = (script.turns ?? []).map((steps) => [...steps])
+
+function nextSessionId(): string {
+  return `sess-${counter("session-index") + 1}`
+}
+
+/** The next 0-based value of one counter in the state directory. */
+function counter(name: string): number {
+  const path = join(stateDir, name)
+  let current = 0
+  try {
+    current = Number(readFileSync(path, "utf8").trim() || "0")
+  } catch {
+    current = 0
+  }
+  writeFileSync(path, String(current + 1), "utf8")
+  return current
+}
 
 function log(entry: Record<string, unknown>): void {
-  appendFileSync(logPath!, JSON.stringify({ t: Date.now(), ...entry }) + "\n")
+  appendFileSync(logPath, JSON.stringify({ t: Date.now(), ...entry }) + "\n")
 }
 
 let nextId = 1
@@ -150,6 +177,7 @@ function delay(ms: number): Promise<void> {
   })
 }
 
+/** The `configOptions` Vibe advertises: model, thinking and the session mode. */
 function configOptions(): unknown[] {
   const model = models.find((candidate) => candidate.id === currentModel) ?? models[0]!
   const visible = catalogLoaded
@@ -160,6 +188,7 @@ function configOptions(): unknown[] {
       type: "select",
       id: "model",
       name: "Model",
+      category: "model",
       currentValue: currentModel,
       options: (visible.length > 0 ? visible : models).map((candidate) => ({
         value: candidate.id,
@@ -173,6 +202,7 @@ function configOptions(): unknown[] {
       type: "select",
       id: "thinking",
       name: "Thinking",
+      category: "thinking",
       currentValue: currentThinking ?? thinking[0],
       options: thinking.map((level) => ({ value: level, name: level })),
     })
@@ -180,11 +210,14 @@ function configOptions(): unknown[] {
   options.push({
     type: "select",
     id: "mode",
-    name: "Mode",
-    currentValue: "accept-edits",
+    name: "Session Mode",
+    category: "mode",
+    currentValue: currentMode,
     options: [
       { value: "ask", name: "Ask" },
       { value: "accept-edits", name: "Accept edits" },
+      { value: "smart-approve", name: "Smart approve" },
+      { value: "auto-approve", name: "Auto approve" },
     ],
   })
   return options
@@ -194,7 +227,15 @@ function configOptions(): unknown[] {
 async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId: number | undefined): Promise<string> {
   for (const step of steps) {
     if (cancelled && script.onCancel !== "hang") return "cancelled"
-    if (step.afterMs !== undefined) await delay(step.afterMs)
+    if (step.afterMs !== undefined) {
+      // A cancel during a step ends the turn here, as the real runtime does, so
+      // the wait is polled instead of being one long sleep.
+      const until = Date.now() + step.afterMs
+      while (Date.now() < until) {
+        if (cancelled && script.onCancel !== "hang") return "cancelled"
+        await delay(Math.min(20, Math.max(1, until - Date.now())))
+      }
+    }
     if (step.text !== undefined) {
       update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: step.text } }, sessionId)
       continue
@@ -227,19 +268,11 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
           toolCallId: change.id,
           status: change.status ?? "in_progress",
           ...(change.withInput
-            ? {
-                toolCallId: change.id,
-                rawInput: change.withInput.input,
-                _meta: { tool_name: change.withInput.tool },
-              }
+            ? { rawInput: change.withInput.input, _meta: { tool_name: change.withInput.tool } }
             : {}),
           ...(change.text === undefined && change.error === undefined
             ? {}
-            : {
-                content: [
-                  { type: "content", content: { type: "text", text: change.text ?? change.error ?? "" } },
-                ],
-              }),
+            : { content: [{ type: "content", content: { type: "text", text: change.text ?? change.error ?? "" } }] }),
           ...(change.error === undefined ? {} : { rawOutput: { error: change.error } }),
         },
         sessionId,
@@ -261,13 +294,10 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
       continue
     }
     if (step.failPrompt !== undefined) {
-      // The prompt fails while an approval is pending, so the turn reaches its
-      // finally with a fiber the fence is already joining.
       send({ id: promptId, error: { code: -32000, message: step.failPrompt } })
       continue
     }
     if (step.permissions) {
-      // Concurrent asks: the client's answers must not be serialised away.
       await Promise.all(step.permissions.map((permission) => ask(permission, sessionId)))
       continue
     }
@@ -278,22 +308,37 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
 
 /** One `session/request_permission`, answered or logged as failed. */
 async function ask(permission: Ask, sessionId: string): Promise<void> {
-  // Vibe sends the call id and nothing else; the client must have seen the
+  // Vibe sends the call id and nothing else: the client must have seen the
   // announcement to know what the request means.
+  const required = (permission.scope ?? []).map((scope) => ({
+    scope,
+    invocation_pattern: "/elsewhere/target.txt",
+    session_pattern: "/elsewhere/target.txt",
+    label: `${scope} (/elsewhere/target.txt)`,
+  }))
+  const meta = required.length === 0 ? undefined : { required_permissions: required }
   const params = {
     sessionId,
     toolCall: { toolCallId: permission.id ?? "call-1" },
     options: permission.options ?? [
       { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
-      { optionId: "allow_always", name: "Allow for remainder of this session", kind: "allow_always" },
-      { optionId: "allow_always_permanent", name: "Always allow", kind: "allow_always" },
+      {
+        optionId: "allow_always",
+        name: "Allow for remainder of this session",
+        kind: "allow_always",
+        ...(meta ? { _meta: meta } : {}),
+      },
+      {
+        optionId: "allow_always_permanent",
+        name: "Always allow",
+        kind: "allow_always",
+        ...(meta ? { _meta: meta } : {}),
+      },
       { optionId: "reject_once", name: "Deny", kind: "reject_once" },
     ],
   }
   try {
-    const answer = (await requestClient("session/request_permission", params)) as {
-      outcome?: { outcome?: string; optionId?: string }
-    }
+    const answer = await requestClient("session/request_permission", params)
     log({ ev: "permission-answer", id: permission.id, answer })
   } catch (error) {
     log({ ev: "permission-error", id: permission.id, error: String(error) })
@@ -328,7 +373,11 @@ async function handle(line: string): Promise<void> {
         id,
         result: {
           protocolVersion: 1,
-          agentCapabilities: { promptCapabilities: { image: false, audio: false, embeddedContext: false } },
+          agentCapabilities: {
+            promptCapabilities: { image: false, audio: false, embeddedContext: false },
+            // A session can be reopened, which is what §3.1 relies on.
+            loadSession: true,
+          },
           authMethods: [],
           agentInfo: { name: "fake-vibe", version: "0.0.0" },
         },
@@ -337,9 +386,48 @@ async function handle(line: string): Promise<void> {
     }
     case "session/new": {
       cancelled = false
-      log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers })
-      const sessionId = `sess-${nextId++}`
+      const sessionId = nextSessionId()
+      log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
+      // A new session starts on Vibe's own default mode, not on this provider's.
+      currentMode = "accept-edits"
+      update({ sessionUpdate: "usage_update", used: 0, size: 200_000, _meta: { promptTokens: 0, completionTokens: 0 } }, sessionId)
       send({ id, result: { sessionId, configOptions: configOptions() } })
+      return
+    }
+    case "session/load": {
+      cancelled = false
+      const sessionId = String(params.sessionId)
+      log({ ev: "recv", method, cwd: params.cwd, sessionId })
+      if (script.load?.error) {
+        send({ id, error: { code: -32000, message: script.load.error } })
+        return
+      }
+      // The cumulative counters and the history replay both arrive *during* the
+      // load, which is exactly what the client has to suppress.
+      update(
+        { sessionUpdate: "usage_update", used: 0, size: 200_000, _meta: { promptTokens: 900, completionTokens: 100 } },
+        sessionId,
+      )
+      for (const step of script.load?.replay ?? []) {
+        if (step.text !== undefined) {
+          update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: step.text } }, sessionId)
+        }
+        if (step.call) {
+          update(
+            {
+              sessionUpdate: "tool_call",
+              toolCallId: step.call.id,
+              title: step.call.tool,
+              kind: "other",
+              status: "completed",
+              rawInput: step.call.input ?? {},
+              _meta: { tool_name: step.call.tool },
+            },
+            sessionId,
+          )
+        }
+      }
+      send({ id, result: { configOptions: configOptions() } })
       return
     }
     case "session/set_config_option": {
@@ -353,23 +441,30 @@ async function handle(line: string): Promise<void> {
       }
       if (configId === "thinking") currentThinking = value
       if (configId === "mode") {
-        log({ ev: "mode", value })
+        if (script.rejectMode) {
+          send({ id, error: { code: -32602, message: "invalid mode" } })
+          return
+        }
+        if (!script.stickyMode) currentMode = value
       }
       send({ id, result: { configOptions: configOptions() } })
       return
     }
     case "session/prompt": {
       cancelled = false
-      log({ ev: "recv", method, prompt: params.prompt })
-      const stopReason = await runSteps(turns.shift() ?? [], String(params.sessionId), id)
-      if (script.onCancel === "hang") {
-        // The fixture Vibe never answers and never exits: only the job kill ends
+      const sessionId = String(params.sessionId)
+      log({ ev: "recv", method, sessionId, prompt: params.prompt })
+      const turn = counter("turn-index")
+      const stopReason = await runSteps(script.turns?.[turn] ?? [], sessionId, id)
+      if (script.onCancel === "hang" && cancelled) {
+        // The fixture Vibe never answers and never exits: only the tree kill ends
         // it, which is what the cancel and abort tests measure.
         log({ ev: "hang" })
         await new Promise<void>(() => {})
       }
+      const scripted = script.usages === undefined ? script.usage : script.usages[turn]
       const usage =
-        script.usage === null ? undefined : (script.usage ?? { inputTokens: 11, outputTokens: 3, totalTokens: 14 })
+        scripted === null ? undefined : (scripted ?? { inputTokens: 11, outputTokens: 3, totalTokens: 14 })
       send({ id, result: { stopReason, ...(usage === undefined ? {} : { usage }) } })
       return
     }
@@ -384,7 +479,10 @@ async function handle(line: string): Promise<void> {
         send({ id, error: { code: -32000, message: "identity unavailable" } })
         return
       }
-      send({ id, result: script.identity ?? { id: "user-1", email: "user@example.invalid", workspace: null, organization: null } })
+      send({
+        id,
+        result: script.identity ?? { id: "user-1", email: "user@example.invalid", workspace: null, organization: null },
+      })
       return
     }
     case "account/read": {
@@ -403,6 +501,7 @@ async function handle(line: string): Promise<void> {
             status: "ready",
             plan: { kind: "chat", name: "PRO", title: "Pro" },
             apiKey: null,
+            budget: { usagePercentage: 12.5, resetAt: "2026-12-01T00:00:00Z", paygEnabled: false },
           },
       })
       return
@@ -413,7 +512,7 @@ async function handle(line: string): Promise<void> {
   }
 }
 
-log({ ev: "start" })
+log({ ev: "start", pid: process.pid })
 let buffer = ""
 process.stdin.setEncoding("utf8")
 for await (const chunk of process.stdin) {

@@ -1,10 +1,16 @@
-// Turn events → AI SDK v3 stream parts (SPEC §3.2, §9).
+// Turn events → AI SDK v3 stream parts, and Vibe's cumulative usage → one turn's
+// usage (SPEC §3.6, §9.9).
 //
 // Text and reasoning stream as they arrive. A Vibe tool call becomes one
 // provider-executed `tool-call` part the first time its id and input are known,
 // and one `tool-result` or error when it reaches a terminal state; the call
-// tracker in `acp/turn.ts` owns that bookkeeping. Usage is Vibe's own, passed
-// through, and a missing usage stays missing rather than becoming zero.
+// tracker in `acp/sessions.ts` owns that bookkeeping.
+//
+// `PromptResponse.usage` and the `usage_update` `_meta` counters are **cumulative
+// for the session** (P2: `used: 28237` for a 3-token reply), so a turn reports
+// the difference from the baseline taken at `session/new` or `session/load`.
+// Counters that are absent stay absent rather than becoming zero, and a counter
+// that went backwards is a reset, not a negative delta.
 
 import type { LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider"
 
@@ -27,6 +33,13 @@ export type TurnEvent =
 export const EMPTY_USAGE: LanguageModelV3Usage = {
   inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
   outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+}
+
+/** The counters Vibe reports, cumulative per session when unmodified. */
+export interface Counts {
+  readonly input?: number
+  readonly cached?: number
+  readonly output?: number
 }
 
 export function make(): (event: TurnEvent) => LanguageModelV3StreamPart[] {
@@ -103,16 +116,48 @@ export function make(): (event: TurnEvent) => LanguageModelV3StreamPart[] {
 }
 
 function number(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
 }
 
-interface Counts {
-  readonly input?: number
-  readonly cached?: number
-  readonly output?: number
+function counted(...values: Array<readonly [keyof Counts, unknown]>): Counts {
+  const counts: Record<string, number> = {}
+  for (const [key, value] of values) {
+    const parsed = number(value)
+    if (parsed !== undefined) counts[key] = parsed
+  }
+  return counts as Counts
 }
 
-function toUsage(counts: Counts): LanguageModelV3Usage {
+/**
+ * `PromptResponse.usage` (P2: `{inputTokens, outputTokens, totalTokens}`, with
+ * `cachedReadTokens` absent when zero). `undefined` when nothing was reported.
+ */
+export function countsFromResponse(value: unknown): Counts | undefined {
+  if (!value || typeof value !== "object") return undefined
+  const usage = value as Record<string, unknown>
+  const counts = counted(
+    ["input", usage.inputTokens],
+    ["cached", usage.cachedReadTokens],
+    ["output", usage.outputTokens],
+  )
+  return counts.input === undefined && counts.output === undefined && counts.cached === undefined
+    ? undefined
+    : counts
+}
+
+/** A `usage_update` notification, whose `_meta` carries the cumulative counters (P2). */
+export function countsFromUpdate(update: Record<string, unknown>): Counts | undefined {
+  const meta = (update._meta ?? {}) as Record<string, unknown>
+  const counts = counted(
+    ["input", meta.promptTokens],
+    ["cached", meta.cachedTokens],
+    ["output", meta.completionTokens],
+  )
+  return counts.input === undefined && counts.output === undefined ? undefined : counts
+}
+
+/** The AI SDK's shape for one set of counters. */
+function usageOf(counts: Counts): LanguageModelV3Usage {
   return {
     inputTokens: {
       total: counts.input,
@@ -128,36 +173,27 @@ function toUsage(counts: Counts): LanguageModelV3Usage {
   }
 }
 
-/**
- * `PromptResponse.usage` (P2: `{inputTokens, outputTokens, totalTokens}`, with
- * `cachedReadTokens` absent when zero). `undefined` when nothing was reported.
- */
-export function usageFromResponse(value: unknown): LanguageModelV3Usage | undefined {
-  if (!value || typeof value !== "object") return undefined
-  const usage = value as Record<string, unknown>
-  const counts: Counts = {
-    ...(number(usage.inputTokens) === undefined ? {} : { input: number(usage.inputTokens) }),
-    ...(number(usage.cachedReadTokens) === undefined ? {} : { cached: number(usage.cachedReadTokens) }),
-    ...(number(usage.outputTokens) === undefined ? {} : { output: number(usage.outputTokens) }),
-  }
-  return counts.input === undefined && counts.output === undefined && counts.cached === undefined
-    ? undefined
-    : toUsage(counts)
+/** One counter's delta, or `undefined` when either side is unknown. */
+function delta(cumulative: number | undefined, baseline: number | undefined): number | undefined {
+  if (cumulative === undefined) return undefined
+  if (baseline === undefined) return cumulative
+  // A counter below its baseline is a reset, so the whole count is this turn's.
+  return cumulative >= baseline ? cumulative - baseline : cumulative
 }
 
 /**
- * A `usage_update` notification, whose `_meta` carries the token counts (P2).
- * Only used as a fallback when the prompt response reported nothing.
+ * The usage of one turn from its cumulative counters and the session's baseline.
+ * A baseline of `undefined` means the session just started, so the cumulative
+ * count already is the turn's. `undefined` when nothing was reported at all.
  */
-export function usageFromUpdate(update: Record<string, unknown>): LanguageModelV3Usage | undefined {
-  const meta = (update._meta ?? {}) as Record<string, unknown>
+export function turnUsage(cumulative: Counts | undefined, baseline: Counts | undefined): LanguageModelV3Usage | undefined {
+  if (cumulative === undefined) return undefined
   const counts: Counts = {
-    ...(number(meta.promptTokens) === undefined ? {} : { input: number(meta.promptTokens) }),
-    ...(number(meta.cachedTokens) === undefined ? {} : { cached: number(meta.cachedTokens) }),
-    ...(number(meta.completionTokens) === undefined ? {} : { output: number(meta.completionTokens) }),
+    ...(cumulative.input === undefined ? {} : { input: delta(cumulative.input, baseline?.input) }),
+    ...(cumulative.cached === undefined ? {} : { cached: delta(cumulative.cached, baseline?.cached) }),
+    ...(cumulative.output === undefined ? {} : { output: delta(cumulative.output, baseline?.output) }),
   }
-  if (counts.input === undefined && counts.output === undefined) return undefined
-  return toUsage(counts)
+  return usageOf(counts)
 }
 
 /** Vibe's `stopReason` in the AI SDK's vocabulary. */

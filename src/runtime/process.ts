@@ -1,4 +1,4 @@
-// Child process ownership (SPEC §3.3, §9.8).
+// Child process ownership (SPEC §3.1, §3.5).
 //
 // One launcher, used by turns and by discovery alike: args array, no shell,
 // `windowsHide`, and containment established *before* the caller can write a
@@ -15,9 +15,8 @@
 //   POSIX   — the child is spawned detached, so its pid is its process group id
 //             and the whole group is signalled even after the root exited.
 //
-// Teardown is unconditional and bounded by one budget. Scope, documented in the
-// README: the job/group contains this child's process tree, not processes it
-// starts through another service.
+// The child environment is the user's own, minus `MISTRAL_API_KEY` (SPEC §3.1):
+// Vibe selects its credential itself, and §5 checks what it selected.
 
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process"
 import { contain, type Job } from "./job.ts"
@@ -78,7 +77,7 @@ export interface SpawnInput {
   readonly binary: string
   readonly args?: readonly string[]
   readonly cwd: string
-  readonly env: Record<string, string>
+  readonly env: NodeJS.ProcessEnv
 }
 
 /** The containment factory, injectable so a test can prove the refusal path. */
@@ -94,6 +93,38 @@ function delay(ms: number): Promise<void> {
   })
 }
 
+/** Resolves `true` when `value` settles within `ms`; the losing timer is cleared. */
+async function within(value: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      value.then(() => true as const),
+      new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), Math.max(0, ms))
+        timer.unref?.()
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+/**
+ * The child environment (SPEC §3.1): the user's own, minus `MISTRAL_API_KEY`.
+ * Vibe still selects the credential itself — it may load its own home `.env` —
+ * and §5 checks what it selected, so this is a scrub, not a guarantee. Dropping
+ * a name is not reading a secret: no value is ever inspected here.
+ */
+export function childEnv(base: NodeJS.ProcessEnv): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const [key, value] of Object.entries(base)) {
+    if (value === undefined) continue
+    if (key.toUpperCase() === "MISTRAL_API_KEY") continue
+    env[key] = value
+  }
+  return env
+}
+
 export interface Spawned {
   readonly child: ChildProcess
   readonly job?: Job
@@ -107,7 +138,7 @@ export interface Spawned {
 export function spawn(input: SpawnInput, seam: SpawnSeam = {}): Spawned {
   const child = nodeSpawn(input.binary, [...(input.args ?? [])], {
     cwd: input.cwd,
-    env: input.env,
+    env: childEnv(input.env),
     stdio: ["pipe", "pipe", "pipe"],
     shell: false,
     windowsHide: true,
@@ -137,7 +168,7 @@ export function spawn(input: SpawnInput, seam: SpawnSeam = {}): Spawned {
     throw new ContainmentError(
       "vibe-agent: this build cannot contain a Vibe child in a Windows Job Object " +
         "(Bun FFI, CreateJobObjectW or AssignProcessToJobObject failed, or a parent job refuses nesting), " +
-        "so the worker refuses to run",
+        "so the provider refuses to run",
     )
   }
   registry.set(child, { job })
@@ -176,99 +207,58 @@ class Budget {
   }
 }
 
-/** Resolves `true` when `value` settles within `ms`; the losing timer is cleared. */
-async function within(value: Promise<unknown>, ms: number): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      value.then(() => true as const),
-      new Promise<false>((resolve) => {
-        timer = setTimeout(() => resolve(false), Math.max(0, ms))
-        timer.unref?.()
-      }),
-    ])
-  } finally {
-    if (timer) clearTimeout(timer)
-  }
-}
-
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    // EPERM means the process exists but belongs to someone else.
-    return (error as { code?: string }).code === "EPERM"
-  }
-}
-
-/** A POSIX process group is empty when signalling it fails with ESRCH. */
-function groupAlive(pid: number): boolean {
-  try {
-    process.kill(-pid, 0)
-    return true
-  } catch (error) {
-    return (error as { code?: string }).code === "EPERM"
-  }
-}
-
 async function posix(child: ChildProcess, pid: number, budget: Budget): Promise<Teardown> {
+  const exited = new Promise<void>((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) return resolve()
+    child.once("exit", () => resolve())
+  })
   try {
     // The child was spawned detached, so its pid is its process group id; the
     // group is signalled even when the root itself already exited.
     process.kill(-pid, "SIGKILL")
   } catch {
     killRoot(child)
-    return { confirmed: !alive(pid), note: "the process group was already empty" }
+    return { confirmed: true, note: "the process group was already empty" }
   }
-  while (groupAlive(pid)) {
-    if (budget.spent) return { confirmed: false, note: `process group ${pid} survived teardown` }
-    await delay(Math.min(POLL_MS, budget.left))
+  if (!(await within(exited, budget.left))) {
+    return { confirmed: false, note: `the process group ${pid} did not report its exit` }
   }
-  return { confirmed: true, note: "process group signalled" }
+  return { confirmed: true, note: "the process group was signalled" }
 }
 
 async function windows(child: ChildProcess, job: Job, budget: Budget): Promise<Teardown> {
   job.terminate()
   for (;;) {
-    const state = jobState(job)
-    if (state.kind === "empty") {
+    const active = job.active()
+    if (active === undefined) {
+      // The query failed, so emptiness cannot be proven: the handle stays open and
+      // kill-on-close remains the guarantee for whatever is left.
+      return { confirmed: false, note: "the job object query failed" }
+    }
+    if (active === 0) {
       // Confirmed gone: the handle can be released, which is also what keeps a
-      // long-lived host from leaking one job per turn. Kill-on-close has nothing
-      // left to do once `ActiveProcesses` is zero.
+      // long-lived host from leaking one job per child.
       job.close()
       registry.delete(child)
       settled.add(child)
       return { confirmed: true, note: "the job object is empty" }
     }
-    if (state.kind === "unknown") {
-      // The query failed, so emptiness cannot be proven: the handle stays open and
-      // kill-on-close remains the guarantee for whatever is left.
-      return { confirmed: false, note: state.note }
-    }
     if (budget.spent) {
       // The handle stays open: kill-on-close is the last-resort guarantee, so a
       // teardown that could not be confirmed must not release the tree.
-      return { confirmed: false, note: `${state.active} process(es) still in the job` }
+      return { confirmed: false, note: `${active} process(es) still in the job` }
     }
     await delay(Math.min(POLL_MS, budget.left))
   }
 }
 
-/** `ActiveProcesses` after the kill; the query itself can fail. */
-function jobState(job: Job): { kind: "empty" } | { kind: "live"; active: number } | { kind: "unknown"; note: string } {
-  const active = job.active()
-  if (active === undefined) return { kind: "unknown", note: "the job object query failed" }
-  return active === 0 ? { kind: "empty" } : { kind: "live", active }
-}
-
 /**
  * stdin EOF, a bounded grace wait, then the whole tree. Single-flight: every
- * caller for one child — the fence, the turn's teardown and `stopAll` — joins the
- * same teardown, so a second kill cannot race the first or observe a half-closed
- * tree. A teardown that ends *unconfirmed* keeps the registration and the job
- * handle (kill-on-close stays in effect) and clears the join, so a later caller
- * may retry instead of being handed the old failure forever.
+ * caller for one child — the fence, a retirement and `stopAll` — joins the same
+ * teardown, so a second kill cannot race the first or observe a half-closed tree.
+ * A teardown that ends *unconfirmed* keeps the registration and the job handle
+ * (kill-on-close stays in effect) and clears the join, so a later caller may
+ * retry instead of being handed the old failure forever.
  */
 export async function stop(child: ChildProcess, grace = SHUTDOWN_GRACE_MS): Promise<Teardown> {
   if (settled.has(child)) return { confirmed: true, note: "already stopped" }
@@ -316,11 +306,7 @@ async function teardown(child: ChildProcess, grace: number): Promise<Teardown> {
   }
 
   const job = registration?.job
-  if (!job) {
-    // A refused launcher never registers a job, so this is only reachable for a
-    // child that was already released.
-    return { confirmed: !alive(pid), note: "no job object was recorded for this child" }
-  }
+  if (!job) return { confirmed: false, note: "no job object was recorded for this child" }
   return windows(child, job, budget)
 }
 

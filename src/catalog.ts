@@ -1,26 +1,22 @@
-// Dynamic model and thinking discovery (SPEC §3, §9.8).
+// Dynamic model and thinking discovery (SPEC §3.7).
 //
-// A dedicated generated home runs one throwaway session in an empty directory:
-// `session/new`, one `set_config_option(model)` to make Vibe load the remote
-// catalog, then per model its advertised thinking levels. Model ids are never
-// hardcoded here, and no inference happens: the catalogue is what Vibe offers.
+// One throwaway session in an empty directory: `session/new`, one
+// `set_config_option(model)` to make Vibe load the remote catalog, then per model
+// its advertised thinking levels and its approval modes. Model ids are never
+// hardcoded here, and no inference happens: the catalogue is what the install
+// offers.
 //
-// The launch path is the turn's, not a second one: the same generated home, the
-// same environment policy, the same credential-origin check and the same
-// contained child. A discovery child that cannot be contained is refused exactly
-// as a turn's is.
-//
-// The catalogue leaves only with a positive teardown. A close that throws, or that
-// cannot prove the tree gone, fails the request; when the request had already
-// failed, its own error is what propagates and the cleanup failure is attached to
-// it as the cause, so neither fact is dropped.
+// The child is the launcher every other child uses — the user's own Vibe home and
+// environment, contained in a Job Object or a process group. The catalogue leaves
+// only with a positive teardown: a close that throws or cannot prove the tree gone
+// fails the request, and when the request had already failed its own error is what
+// propagates, with the cleanup attached as the cause.
 
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { AcpClient, type ConfigOption } from "./acp/client.ts"
 import { withCleanup } from "./runtime/cleanup.ts"
-import { childEnv, credentialMode, homePath, prepare } from "./runtime/home.ts"
 import type { SpawnSeam, Teardown } from "./runtime/process.ts"
 
 export interface CatalogModel {
@@ -33,12 +29,15 @@ export interface CatalogModel {
 export interface DiscoverInput {
   readonly binary: string
   readonly args?: readonly string[]
-  /** The plugin's data root; the generated discovery home sits strictly inside. */
-  readonly root: string
   readonly env: NodeJS.ProcessEnv
   readonly seam?: SpawnSeam
   /** Teardown: a starting discovery child is closed instead of awaited. */
   readonly signal?: AbortSignal
+  /**
+   * How the scratch directory is discarded; the real one removes it. Injectable so
+   * a removal that throws can be exercised, exactly as `seam` injects containment.
+   */
+  readonly discard?: (path: string) => void
 }
 
 export class DiscoveryRefused extends Error {
@@ -50,68 +49,86 @@ export class DiscoveryRefused extends Error {
 
 export async function discover(input: DiscoverInput): Promise<CatalogModel[]> {
   const cwd = mkdtempSync(join(tmpdir(), "vibe-agent-discovery-"))
-  const home = homePath(input.root, "discovery")
+  const discard = input.discard ?? ((path: string) => rmSync(path, { recursive: true, force: true }))
+  let failure: unknown
+  let discovered: CatalogModel[] | undefined
   try {
-    await prepare({ root: input.root, home, utility: true })
-    const env = childEnv({ base: input.env, home, utility: true })
-    const credential = credentialMode(env)
-    if ("refused" in credential) throw new DiscoveryRefused(credential.refused)
+    discovered = await session(input, cwd)
+  } catch (error) {
+    failure = error
+  }
+  // The scratch directory is removed on every exit, and a removal that throws must
+  // not replace a failure the request already had: both facts are kept.
+  let removal: unknown
+  try {
+    discard(cwd)
+  } catch (error) {
+    removal = error
+  }
+  if (removal !== undefined) {
+    throw withCleanup(
+      failure,
+      new DiscoveryRefused(
+        `vibe-agent: the discovery scratch directory could not be removed (${describe(removal)}), so it is left ` +
+          "in place. The catalogue it produced is withheld.",
+      ),
+    )
+  }
+  if (failure !== undefined) throw failure
+  return discovered ?? []
+}
 
-    const client = AcpClient.start({
-      binary: input.binary,
-      ...(input.args ? { args: input.args } : {}),
-      ...(input.seam ? { seam: input.seam } : {}),
-      cwd,
-      env,
-      onUpdate: () => {},
-      // Discovery never prompts, so nothing may ever be approved here.
-      onPermission: async () => "cancelled",
-    })
-    const onAbort = () => {
-      void client.close().catch(() => {})
+async function session(input: DiscoverInput, cwd: string): Promise<CatalogModel[]> {
+  const client = AcpClient.start({
+    binary: input.binary,
+    ...(input.args ? { args: input.args } : {}),
+    ...(input.seam ? { seam: input.seam } : {}),
+    cwd,
+    env: input.env,
+    onUpdate: () => {},
+    // Discovery never prompts, so nothing may ever be approved here.
+    onPermission: async () => "cancelled",
+  })
+  const onAbort = () => {
+    client.terminate()
+    void client.close().catch(() => {})
+  }
+  input.signal?.addEventListener("abort", onAbort, { once: true })
+  let failure: unknown
+  try {
+    if (input.signal?.aborted) throw new DiscoveryRefused("vibe-agent: discovery was stopped")
+    await client.initialize()
+    const opened = await client.newSession(cwd)
+    let options = opened.configOptions ?? []
+    let models = selectValues(options, "model")
+    // The first advertisement can predate the remote catalog; one write loads it.
+    const loaded = models.length === 0 ? undefined : await client.setConfigOption(opened.sessionId, "model", models[0]!)
+    if (loaded) {
+      options = loaded.configOptions ?? options
+      const refreshed = selectValues(options, "model")
+      if (refreshed.length > 0) models = refreshed
     }
-    input.signal?.addEventListener("abort", onAbort, { once: true })
-    let failure: unknown
-    try {
-      if (input.signal?.aborted) throw new DiscoveryRefused("vibe-agent: discovery was stopped")
-      await client.initialize()
-      const session = await client.newSession(cwd)
-      let options = session.configOptions ?? []
-      let models = selectValues(options, "model")
-      // The first advertisement can predate the remote catalog; one write loads it.
-      const loaded = models.length === 0 ? undefined : await client.setConfigOption(session.sessionId, "model", models[0]!)
-      if (loaded) {
-        options = loaded.configOptions ?? options
-        const refreshed = selectValues(options, "model")
-        if (refreshed.length > 0) models = refreshed
-      }
 
-      const catalog: CatalogModel[] = []
-      let current = options
-      for (const id of models) {
-        if (id !== currentModel(current)) {
-          const response = await client.setConfigOption(session.sessionId, "model", id)
-          current = response.configOptions ?? current
-        }
-        const name = optionValueName(current, "model", id) ?? id
-        catalog.push({ id, name, thinking: selectValues(current, "thinking") })
+    const catalog: CatalogModel[] = []
+    let current = options
+    for (const id of models) {
+      if (id !== currentModel(current)) {
+        const response = await client.setConfigOption(opened.sessionId, "model", id)
+        current = response.configOptions ?? current
       }
-      // The catalogue leaves only through the close below: a `throw` in the `finally`
-      // overrides this return, so an unproven teardown can never hand one back.
-      return catalog
-    } catch (error) {
-      failure = error
-      throw error
-    } finally {
-      input.signal?.removeEventListener("abort", onAbort)
-      // Closed exactly once, and never swallowed: closed() reports a throwing or
-      // unproven close as an error, and it is attached to the request's own failure
-      // rather than replacing it.
-      const cleanup = await closed(client)
-      if (cleanup !== undefined) throw withCleanup(failure, cleanup)
+      const name = optionValueName(current, "model", id) ?? id
+      catalog.push({ id, name, thinking: selectValues(current, "thinking") })
     }
+    // The catalogue leaves only through the close below: a `throw` in the `finally`
+    // overrides this return, so an unproven teardown can never hand one back.
+    return catalog
+  } catch (error) {
+    failure = error
+    throw error
   } finally {
-    rmSync(cwd, { recursive: true, force: true })
+    input.signal?.removeEventListener("abort", onAbort)
+    const cleanup = await closed(client)
+    if (cleanup !== undefined) throw withCleanup(failure, cleanup)
   }
 }
 
