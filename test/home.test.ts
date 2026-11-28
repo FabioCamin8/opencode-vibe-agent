@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs"
 import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -155,6 +155,15 @@ describe("containment", () => {
   test("a relative data root is refused", async () => {
     const home = join("relative-root", "abc")
     await expect(prepare({ home, root: "relative-root", remotes: [] })).rejects.toBeInstanceOf(UnsafeHomeError)
+  })
+
+  // Windows ACLs are not readable without native code, so this rule is a
+  // documented gap there rather than a claim.
+  test.skipIf(process.platform === "win32")("a home other users can write is refused", async () => {
+    const { root, home } = owned("ses_shared")
+    await prepare({ home, root, remotes: [] })
+    chmodSync(home, 0o777)
+    await expect(prepare({ home, root, remotes: [] })).rejects.toBeInstanceOf(UnsafeHomeError)
   })
 
   test("a home outside the data root is refused", async () => {
