@@ -77,7 +77,10 @@ Implementation of the ACP+MCP provider is PAUSED beyond PoC until resolved. Step
 - B1 confirmed; app-server documented client tools inherit it; agent socket is hidden/experimental/Unix-only. Recommends (e) upstream issue with implementation paused; (a) acceptable only as a restricted PoC.
 - SPEC corrections required: batch boundary + stable invocation id before parallel/non-idempotent tools (Vibe reconnect retry); system_prompt_id template fallback; disable Vibe subagents/background processes/project-context explicitly; helper kinds in disposable state; Windows cleanup bound to plugin disposal; usage per session generation.
 
-## In flight (2026-11-28)
-- Research F (Vibe glm-5-3-flash, thinking max): app-server client-tools feasibility -> docs/research/F-vibe-app-server.md
+## Research F done -> docs/research/F-vibe-app-server.md
+- VERDICT NO for out-of-process app-server: JSON-RPC client tools have no modelAccess (extra=forbid) -> always programmatic -> same 60 s budget. `direct` only via in-process Python embedding or hidden experimental Unix-only agent socket. T3 distro ships only vibe-acp.exe (no vibe-app-server.exe). T3 PR #31881 does not solve >60 s either.
+- All three independent sources (Council, Oracle, F) converge: B1 has no compliant in-scope workaround in Vibe 3.1.4.
+
+## Escalated to owner (2026-11-28): B1 decision pending
 ## Next action
-Integrate F + both reviews; escalate B1 to owner with options and recommendation (mission §11). No further allowance-consuming PoC runs until direction is chosen.
+Await owner decision on B1. No further allowance-consuming PoC runs until direction is chosen.
