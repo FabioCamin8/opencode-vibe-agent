@@ -84,7 +84,6 @@ system_prompt_id = "opencode"           # VIBE_HOME/prompts/opencode.md; a missi
 
 [tools.bash]
 permission = "never"
-allowlist = []
 [tools.read_file]
 permission = "never"
 [tools.write_file]
@@ -96,16 +95,29 @@ permission = "never"
 [tools.opencode_t1]
 permission = "always"
 ```
-The exact keys (`enable_connectors`, `allowlist`, compaction threshold) are checked against `vibe_schema.py` by the
-implementation and by gate G5; an unknown key that Vibe rejects or ignores is a gate failure, not a silent drop.
+The exact keys are checked against `vibe_schema.py` by the implementation and by gate G5; an unknown key that Vibe rejects or
+ignores is a gate failure, not a silent drop. **The primary native-shell control is catalogue exclusion** (`enabled_tools` excludes
+every shell source, so the Rust mode is `deny` before any allowlist resolver runs; Oracle review 4 #11, Paladin boundary checks).
+A `[tools.bash] allowlist` is not written: Vibe's migration refills an explicit empty list and the default allowlist applies
+when the key is absent, so it is never relied on. `auto_compact_threshold` is best-effort (model thresholds and clamps win);
+we do not claim OpenCode always compacts first.
 - Filesystem builtins stay model-visible (#1552) and are refused at call time ("Tool call denied by permission policy.",
   `permission_denied`). Vibe app tools and other catalogue tools are filtered out entirely.
 - Project overrides: the session cwd is never trusted, so `<cwd>/.vibe/config.toml`, project prompts/skills/agents/tools and
   AGENTS.md are not loaded; `include_project_context = false` is additional. Organisation/admin-enforced Vibe settings sit above
   local config and are **not** overridden by us; G5 checks the effective behaviour and a conflicting effective policy is a refusal.
-- ACP client: no `fs`, no `terminal`, no elicitation. Every `session/request_permission` is answered `reject_once` and logged,
-  except a request whose `toolCall._meta.tool_name` is `mcp_opencode.<known id>` → `allow_once` (never an "always" option;
-  should not occur with `permission = "always"`). OpenCode keeps the real authorization decision.
+- ACP client: no `fs`, no `terminal`, no elicitation. **Every** `session/request_permission` is answered `reject_once` (or
+  cancelled if no reject option exists) and logged: bridge tools are pre-approved by `permission = "always"`, so any request is
+  unexpected and fails closed (Paladin M1). OpenCode keeps the real authorization decision.
+- Home integrity (Paladin H1/H2): data root must be absolute; the owned path and every launch-sensitive entry are `lstat`-checked
+  and refused if a symlink/junction/reparse point; refuse a home containing `.env` (any type), `tools/`, `skills/`, `agents/`,
+  `plugins/`, `hooks.toml`, a foreign `AGENTS.md` or foreign prompt files; deletion uses the same containment checks.
+- Binary and env (Paladin H3): an explicit absolute `binary` option is an operator choice; automatic lookup accepts only
+  canonical absolute paths (relative PATH entries skipped). Child env additionally drops interpreter/loader overrides
+  (`PYTHON*`, `UV_*` that redirect the runtime, `NODE_OPTIONS`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_*`); the rest is kept
+  because Vibe's keyring integration needs the normal user environment.
+- Organisation/admin-enforced policy above local config cannot be verified over ACP in 3.1.4 (Paladin H4): documented as an
+  unsupported deployment; G5 checks effective behaviour on this machine.
 - **Vibe-internal orchestration operations that still run inside Vibe** (no workspace, shell or network access):
   `search_tool_functions` (tool discovery), `run_typescript` (the program runner through which every bridged call goes) and
   `self.sleep` (Core builtin, capped at 30 s by the hardcoded `max_sleep_ms`, not configurable; harness/core/src/core/tools/resolved/self_tools.rs:26-45).
