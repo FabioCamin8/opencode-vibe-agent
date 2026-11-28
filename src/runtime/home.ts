@@ -8,7 +8,7 @@
 // configuration we did not write (Paladin H1/H2).
 
 import { createHash } from "node:crypto"
-import { lstatSync, readdirSync, realpathSync, rmSync, rmdirSync, unlinkSync } from "node:fs"
+import { lstatSync, readdirSync, realpathSync, rmSync, rmdirSync, statSync, unlinkSync } from "node:fs"
 import { mkdir, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
@@ -229,6 +229,24 @@ function assertOwned(home: string) {
   }
 }
 
+/**
+ * A home another principal can write is not private: Vibe would load whatever
+ * was left there (Paladin H1/H2). Windows ACLs are not readable without native
+ * code, so this is enforced where the platform reports an owner.
+ */
+function assertPrivate(home: string) {
+  if (process.platform === "win32") return
+  let stats
+  try {
+    stats = statSync(home)
+  } catch {
+    return
+  }
+  const uid = process.getuid?.()
+  if (uid !== undefined && stats.uid !== uid) throw new UnsafeHomeError(home, "it is owned by another user")
+  if ((stats.mode & 0o022) !== 0) throw new UnsafeHomeError(home, "it is writable by other users")
+}
+
 function assertContainment(root: string, home: string) {
   if (!isAbsolute(root)) throw new UnsafeHomeError(home, `the data root ${root} is not absolute`)
   if (!isAbsolute(home)) throw new UnsafeHomeError(home, "the home path is not absolute")
@@ -251,10 +269,12 @@ export async function prepare(input: PrepareInput): Promise<void> {
   if (exists(input.home)) {
     const stats = lstatSync(input.home)
     if (!stats.isDirectory()) throw new UnsafeHomeError(input.home, "it is not a directory")
+    assertPrivate(input.home)
   }
   await mkdir(input.home, { recursive: true, mode: 0o700 })
   // Re-checked after creation: the directory must still be ours and unlinked.
   assertNoLinks(input.home, input.root)
+  assertPrivate(input.home)
   assertOwned(input.home)
   const trusted = join(input.home, TRUSTED_FILE)
   if (exists(trusted)) rmSync(trusted, { force: true })

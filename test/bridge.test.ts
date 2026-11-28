@@ -84,6 +84,47 @@ describe("invocation table", () => {
     expect([...table.all()].find((invocation) => invocation.id === next!.id)?.state).toBe("abandoned")
   })
 
+  test("a disconnect before the response is written keeps the result claimable", async () => {
+    const lost: string[] = []
+    const table = make({ notify: { lost: (invocation) => lost.push(invocation.id) } })
+    table.addGeneration("gen", "token")
+    const call = table.receive({ generation: "gen", tool: "read", input: {} })
+    const [cohort] = table.freeze("gen")
+    table.dispatch([cohort!.id])
+
+    // OpenCode committed a result; the response was never written to Vibe.
+    expect(table.settle(call.id, { text: "ran", isError: false })).toBe("responded")
+    expect([...table.all()][0]?.state).toBe("committed")
+    call.lost()
+    // A committed-but-unanswered call is still the host's result to reconcile.
+    expect(lost).toEqual([call.id])
+    expect([...table.all()][0]?.state).toBe("committed")
+    expect(table.snapshot()[call.id]?.state).toBe("committed")
+    table.setStatus("gen", "quarantined")
+    expect(table.pendingReconciliation().map((invocation) => invocation.id)).toEqual([call.id])
+
+    // Once the transport wrote the response, a later loss proves nothing.
+    const other = table.receive({ generation: "gen", tool: "read", input: {} })
+    expect(table.settle(other.id, { text: "ran", isError: false })).toBe("ignored")
+    expect((await call.result).content[0]?.text).toBe("ran")
+  })
+
+  test("a response written before a loss is delivered and needs no reconciliation", async () => {
+    const lost: string[] = []
+    const table = make({ notify: { lost: (invocation) => lost.push(invocation.id) } })
+    table.addGeneration("gen", "token")
+    const call = table.receive({ generation: "gen", tool: "read", input: {} })
+    table.freeze("gen")
+    table.dispatch([call.id])
+    expect(table.settle(call.id, { text: "ran", isError: false })).toBe("responded")
+    call.answered()
+    expect([...table.all()][0]?.state).toBe("delivered")
+    call.lost()
+    // The answer reached Vibe: a lost request changes nothing.
+    expect(lost).toEqual([])
+    expect([...table.all()][0]?.state).toBe("delivered")
+  })
+
   test("cancelling a generation settles every parked request", async () => {
     const table = make()
     table.addGeneration("gen", "token")

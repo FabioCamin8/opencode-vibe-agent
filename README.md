@@ -52,8 +52,10 @@ On Windows use forward slashes or escaped backslashes, and point `binary` at `..
 When `binary` is unset the plugin looks, in order, at `VIBE_ACP_PATH`, the canonical absolute entries of
 `PATH` (a relative `PATH` entry is skipped), `~/.t3/tools/mistral-vibe/<version>/<platform>/`, and the `uv`
 tool directory. Only canonical absolute files are accepted; nothing is resolved through the current working
-directory or through a link an unprivileged writer could replace. If nothing is found the provider stays
-registered with no models and a warning is logged — set `binary`.
+directory or through a link an unprivileged writer could replace. On platforms that report a file owner, an
+automatic candidate must also be owned by the current user and must not be group- or other-writable. Windows
+ACLs are not readable without native code, so that last check does not apply there. If nothing is found the
+provider stays registered with no models and a warning is logged — set `binary`.
 
 ### Using the models
 
@@ -124,9 +126,10 @@ Practical consequences:
 - On every launch the plugin rewrites its own `config.toml` and prompt, deletes `trusted_folders.toml`, and
   enables only the bridge tools plus the two documented core tools; the native shell and file tools are
   denied by catalogue exclusion and `permission = "never"`.
-- A reused home is refused if it is a symlink/junction/reparse point, is not strictly inside the data root, or
-  contains anything the plugin did not write: `.env` (any filesystem type), `tools/`, `skills/`, `agents/`,
-  `plugins/`, `hooks.toml`, a foreign `AGENTS.md`, or foreign prompt files. Deletion applies the same checks.
+- A reused home is refused if it is a symlink/junction/reparse point, is not strictly inside the data root,
+  is owned by another user or writable by other users (where the platform reports that), or contains anything
+  the plugin did not write: `.env` (any filesystem type), `tools/`, `skills/`, `agents/`, `plugins/`,
+  `hooks.toml`, a foreign `AGENTS.md`, or foreign prompt files. Deletion applies the same checks.
 - The child environment drops every `VIBE_*` variable plus interpreter/loader overrides (`PYTHON*`,
   `NODE_OPTIONS`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_*`, `UV_*`). The rest of the user environment is kept
   because Vibe's keyring access needs it.

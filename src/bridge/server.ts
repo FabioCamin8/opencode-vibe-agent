@@ -218,12 +218,19 @@ export async function start(options: BridgeOptions): Promise<Bridge> {
       call.lost()
     })
     await server.connect(transport)
-    const response = await transport.handleRequest(request, { parsedBody: body })
-    answered = true
-    call?.answered()
-    void transport.close().catch(() => {})
-    void server.close().catch(() => {})
-    return response
+    try {
+      const response = await transport.handleRequest(request, { parsedBody: body })
+      answered = true
+      call?.answered()
+      return response
+    } catch (error) {
+      // The response never reached the peer: the same rule as a disconnect.
+      if (!answered) call?.lost()
+      throw error
+    } finally {
+      void transport.close().catch(() => {})
+      void server.close().catch(() => {})
+    }
   }
 
   const http = Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, fetch: handle })
