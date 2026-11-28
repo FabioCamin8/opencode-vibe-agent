@@ -62,6 +62,12 @@ export interface TurnBinding {
   readonly agent: string
   /** The canonical, absolute, existing session directory. */
   readonly location: string
+  /**
+   * The host's canonical project root (worktree) for that location, when it reports
+   * one. Native OpenCode treats a path inside the cwd *or* inside that root as
+   * internal, so the classification needs both; absent, the location is the boundary.
+   */
+  readonly root?: string
 }
 
 /** One request the plugin admits and runs; the binding is already validated. */
@@ -808,7 +814,13 @@ export class Turns {
   private async permission(live: Live, request: PermissionRequest): Promise<PermissionAnswer> {
     if (live.fenced.value) return "cancelled"
     const binding = live.binding
-    const mapping = map({ request, acpSessionId: live.acp, calls: live.calls, location: binding.location })
+    const mapping = map({
+      request,
+      acpSessionId: live.acp,
+      calls: live.calls,
+      location: binding.location,
+      ...(binding.root === undefined ? {} : { root: binding.root }),
+    })
     const id = request.toolCall.toolCallId
     if (id !== undefined) {
       // A request consumes its announcement: a second ask for the same call can

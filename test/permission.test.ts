@@ -11,7 +11,7 @@
 import { describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join, relative } from "node:path"
+import { dirname, join, parse, relative } from "node:path"
 import { Effect, Fiber } from "effect"
 import {
   answer,
@@ -505,5 +505,69 @@ describe("the canonical target", () => {
     const target = canonicalTarget(location, join(nested, "c.txt"))
     expect(target?.inside).toBe(true)
     expect(dirname(target!.absolute)).toBe(nested)
+  })
+})
+
+describe("the internal boundary", () => {
+  /** A project with a nested cwd and a sibling directory under its root. */
+  function project() {
+    const root = mkdtempSync(join(tmpdir(), "vibe-boundary-"))
+    const nested = join(root, "app")
+    const sibling = join(root, "other")
+    mkdirSync(nested, { recursive: true })
+    mkdirSync(sibling, { recursive: true })
+    writeFileSync(join(sibling, "b.txt"), "x")
+    return { root, nested, sibling }
+  }
+
+  test("a sibling of a nested cwd under the project root is internal, relative to the cwd", () => {
+    // Native OpenCode: a path inside the cwd *or* inside the project root is
+    // internal (`packages/core/src/file-access.ts:218-225`); the resource stays
+    // relative to the directory the path was written in.
+    const { root, nested, sibling } = project()
+    const wire = wireRead(join(sibling, "b.txt"))
+    const mapping = map({ request: wire.request, acpSessionId: SESSION, calls: announced(wire), location: nested, root })
+    if (mapping.kind !== "assert") throw new Error(`expected assert, got ${mapping.kind}`)
+    expect(mapping.checks).toEqual([{ action: "read", resources: ["../other/b.txt"] }])
+  })
+
+  test("without the root the same sibling is external, never wider", () => {
+    // The documented difference from native: no project root means the location is
+    // the whole boundary, so the file asks for its directory.
+    const { nested, sibling } = project()
+    const wire = wireRead(join(sibling, "b.txt"))
+    const mapping = map({ request: wire.request, acpSessionId: SESSION, calls: announced(wire), location: nested })
+    if (mapping.kind !== "assert") throw new Error(`expected assert, got ${mapping.kind}`)
+    expect(mapping.checks.map((check) => check.action)).toEqual(["external_directory", "read"])
+  })
+
+  test("a file outside both the cwd and the project root is still external", () => {
+    const { root, nested } = project()
+    const outside = mkdtempSync(join(tmpdir(), "vibe-outside-"))
+    writeFileSync(join(outside, "c.txt"), "x")
+    const wire = wireRead(join(outside, "c.txt"))
+    const mapping = map({ request: wire.request, acpSessionId: SESSION, calls: announced(wire), location: nested, root })
+    if (mapping.kind !== "assert") throw new Error(`expected assert, got ${mapping.kind}`)
+    expect(mapping.checks).toEqual([
+      { action: "external_directory", resources: [slash(join(outside, "*"))] },
+      { action: "read", resources: [slash(join(outside, "c.txt"))] },
+    ])
+  })
+
+  test("a volume root is never a boundary", () => {
+    // Everything is inside a volume root, so native OpenCode skips it too. A root
+    // that resolves to one falls back to the session directory.
+    const { root, nested, sibling } = project()
+    const volume = parse(root).root
+    const wire = wireRead(join(sibling, "b.txt"))
+    const mapping = map({
+      request: wire.request,
+      acpSessionId: SESSION,
+      calls: announced(wire),
+      location: nested,
+      root: volume,
+    })
+    if (mapping.kind !== "assert") throw new Error(`expected assert, got ${mapping.kind}`)
+    expect(mapping.checks[0]?.action).toBe("external_directory")
   })
 })

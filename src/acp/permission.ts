@@ -9,8 +9,11 @@
 //   2. the target is canonicalised against the bound session location, and a link
 //      or reparse point at it is refused rather than followed;
 //   3. the target becomes an OpenCode resource in the host's own form — a
-//      workspace-relative, slash-normalised path inside the workspace, and an
-//      absolute path plus an `external_directory` directory glob outside it;
+//      session-relative, slash-normalised path when it is internal, and an absolute
+//      path plus an `external_directory` directory glob when it is not. Internal is
+//      native OpenCode's boundary: inside the session directory *or* inside the
+//      project root the host reports for it, so a nested cwd does not make its
+//      siblings external;
 //   4. anything unmapped, ambiguous or mismatched is refused.
 //
 // The assertion itself runs through the public Effect plugin entry as a
@@ -19,7 +22,7 @@
 // selects a permanent or path-scope option, or answers `allow_always`.
 
 import { lstatSync, realpathSync } from "node:fs"
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path"
 import { Cause, Effect, Exit, Fiber } from "effect"
 import type { PermissionRequest } from "./client.ts"
 
@@ -56,7 +59,16 @@ export interface MapInput {
   readonly request: PermissionRequest
   readonly acpSessionId: string
   readonly calls: ReadonlyMap<string, AnnouncedCall>
+  /** The bound session directory: the child's cwd and the resource base. */
   readonly location: string
+  /**
+   * The host's project root (worktree) for that location. Native OpenCode treats a
+   * path inside the cwd *or* inside the project root as internal
+   * (`packages/core/src/file-access.ts:218-225`), so a file that is a sibling of a
+   * nested cwd is internal and needs no `external_directory` check. Absent, the
+   * location is the whole boundary — the stricter direction, never the wider one.
+   */
+  readonly root?: string
 }
 
 export type Mapping =
@@ -157,6 +169,19 @@ function insideOf(root: string, path: string): boolean {
   if (samePath(root, path)) return false
   const prefix = process.platform === "win32" ? `${root.toLowerCase()}${sep}` : `${root}${sep}`
   return (process.platform === "win32" ? path.toLowerCase() : path).startsWith(prefix)
+}
+
+/**
+ * The project boundary a path is judged against, or the location when the host
+ * reports no usable root. A volume root is never a boundary: native OpenCode skips
+ * it too (`worktree !== path.parse(worktree).root`), because everything is inside it.
+ */
+function boundary(location: string, root: string | undefined): string {
+  if (root !== undefined && isAbsolute(root)) {
+    const project = canonical(root) ?? resolve(root)
+    if (project !== parse(project).root) return project
+  }
+  return canonical(location) ?? resolve(location)
 }
 
 export interface Target {
@@ -275,11 +300,16 @@ export function map(input: MapInput): Mapping {
         "(a link, a missing parent or a non-canonical location is refused)",
     )
   }
+  // Internal means inside the session directory *or* inside the host's project root,
+  // as native OpenCode classifies it; the resource stays relative to the session
+  // directory, which is the base the host wrote the path in.
+  const project = boundary(input.location, input.root)
+  const inside = target.inside || insideOf(project, target.absolute)
   return {
     kind: "assert",
     tool,
     target: target.absolute,
-    checks: checks(target, input.location, action),
+    checks: checks({ absolute: target.absolute, inside }, input.location, action),
   }
 }
 

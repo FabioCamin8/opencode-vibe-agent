@@ -5,10 +5,14 @@
 // The host is faked at the narrowest point: the `model.request` hook reads the
 // session, its location and the agent at that location, so that is all the context
 // exposes. The agent's rule list is present in the fake answer and gone from the
-// code path: OpenCode's own assertion decides every effect (SPEC §9.5).
+// code path: OpenCode's own assertion decides every effect (SPEC §9.5). The host's
+// own location and project root are present too, because the binding requires the
+// two locations to be the same canonical directory and carries the root.
 
 import { describe, expect, test } from "bun:test"
 import { realpathSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
 import { Effect } from "effect"
 import type { Plugin } from "@opencode/plugin/effect"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
@@ -25,7 +29,12 @@ const RULES = [
 ]
 
 interface HostOptions {
+  /** The host's own location directory; defaults to `process.cwd()`. */
   readonly location?: string
+  /** The session's location directory; defaults to the host's. */
+  readonly sessionLocation?: string
+  /** The project root the host reports; defaults to the location. */
+  readonly projectRoot?: string
   /** `null` omits the id entirely, which is what "unknown" looks like. */
   readonly workspaceID?: string | null
   readonly sessionWorkspaceID?: string | null
@@ -42,12 +51,25 @@ function host(options: HostOptions = {}): Host {
   const workspace = (value: string | null | undefined) =>
     value === null ? {} : { workspaceID: value ?? "ws-1" }
   const ctx = {
-    location: workspace(options.workspaceID),
+    location: {
+      directory: location,
+      project: {
+        id: "prj-1",
+        directory: options.projectRoot ?? location,
+        canonical: options.projectRoot ?? location,
+      },
+      ...workspace(options.workspaceID),
+    },
     session: {
       get: () =>
         Effect.sync(() => {
           if (options.sessionFails) throw new Error("no such session")
-          return { location: { directory: location, ...workspace(options.sessionWorkspaceID) } }
+          return {
+            location: {
+              directory: options.sessionLocation ?? location,
+              ...workspace(options.sessionWorkspaceID),
+            },
+          }
         }),
     },
     agent: {
@@ -74,14 +96,16 @@ function event(overrides: Partial<ModelRequestEvent> = {}): ModelRequestEvent {
   }
 }
 
-const canonicalCwd = (): string => {
-  const cwd = process.cwd()
+/** The canonical form of a path, as the plugin computes it. */
+function canonical(path: string): string {
   try {
-    return realpathSync.native(cwd)
+    return realpathSync.native(path)
   } catch {
-    return cwd
+    return realpathSync(path)
   }
 }
+
+const canonicalCwd = (): string => canonical(process.cwd())
 
 /** The one handoff a single-request test recorded. */
 function only(pending: Map<string, Pending>): Pending {
@@ -109,6 +133,7 @@ describe("the model.request handoff", () => {
           kind: "title",
           agent: "plan",
           location: canonicalCwd(),
+          root: canonicalCwd(),
         },
       },
     })
@@ -128,6 +153,7 @@ describe("the model.request handoff", () => {
           kind: "primary",
           agent: "build",
           location: canonicalCwd(),
+          root: canonicalCwd(),
         },
       },
     })
@@ -185,6 +211,36 @@ describe("the model.request handoff", () => {
       const binding = only(pending).binding
       expect(binding.kind).toBe("refused")
       if (binding.kind === "refused") expect(binding.reason).toContain("ambiguous")
+    }
+  })
+
+  test("a session in another directory is refused, whatever the workspace says", async () => {
+    const pending = new Map<string, Pending>()
+    await Effect.runPromise(modelRequest(host({ sessionLocation: tmpdir() }).ctx, pending)(event()))
+    const binding = only(pending).binding
+    expect(binding.kind).toBe("refused")
+    if (binding.kind === "refused") expect(binding.reason).toContain("is not the location this plugin runs in")
+  })
+
+  test("the same directory reached by another spelling is admitted", async () => {
+    // Canonical equality, not string equality: the host may spell a path with a
+    // trailing separator or a `.` segment.
+    const pending = new Map<string, Pending>()
+    await Effect.runPromise(modelRequest(host({ sessionLocation: join(process.cwd(), ".") }).ctx, pending)(event()))
+    expect(only(pending).binding.kind).toBe("bound")
+  })
+
+  test("the host's project root travels with the binding", async () => {
+    const pending = new Map<string, Pending>()
+    const root = dirname(process.cwd())
+    await Effect.runPromise(modelRequest(host({ projectRoot: root }).ctx, pending)(event()))
+    const binding = only(pending).binding
+    expect(binding.kind).toBe("bound")
+    if (binding.kind === "bound") {
+      expect(binding.binding.root).toBe(canonical(root))
+      // The location stays the session's own directory: the root only widens the
+      // internal/external boundary (permission.ts).
+      expect(binding.binding.location).toBe(canonicalCwd())
     }
   })
 

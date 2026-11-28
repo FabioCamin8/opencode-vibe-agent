@@ -245,9 +245,14 @@ export interface ModelRequestEvent {
 
 /**
  * Validates, then pins, the ingress binding: the session's own location must be a
- * local, existing, absolute directory in this workspace; the workspace identity
- * must be known on both sides and equal; and the agent must exist at that
- * location. Anything else — missing, invalid, remote or ambiguous — is a refusal.
+ * local, existing, absolute directory that is *the same directory* this plugin runs
+ * in, canonicalised and case-folded on Windows; the workspace identity must be
+ * known on both sides and equal; and the agent must exist at that location. Anything
+ * else — missing, invalid, remote, another directory or an ambiguous identity — is a
+ * refusal. The host's project root for that location travels with the binding, so
+ * the turn classifies a file as internal or external exactly as native OpenCode does
+ * (`permission.ts`).
+ *
  * The rule list is not read: OpenCode decides every effect at assertion time
  * (SPEC §9.5), and reading effects here would be a second, weaker evaluator.
  */
@@ -282,6 +287,26 @@ export const bindSession = (ctx: Plugin.Context, sessionID: string, agent: strin
         `vibe-agent: the session location ${location.directory} does not resolve to a canonical directory, so the request is refused`,
       )
     }
+    // The same directory, not merely a valid one: the turn, its child's cwd and every
+    // permission check are bound to this location, so a session anywhere else would
+    // be judged against another tree.
+    const hostDirectory = typeof ctx.location.directory === "string" ? ctx.location.directory : ""
+    if (hostDirectory.length === 0) {
+      return refused("vibe-agent: this plugin's host reports no location directory, so the request is refused")
+    }
+    const host = realLocation(hostDirectory)
+    if (host === undefined) {
+      return refused(
+        `vibe-agent: this plugin's host location ${hostDirectory} does not resolve to a canonical directory, ` +
+          "so the request is refused",
+      )
+    }
+    if (!sameLocation(host, canonical)) {
+      return refused(
+        `vibe-agent: the session location ${canonical} is not the location this plugin runs in (${host}), ` +
+          "so the request is refused",
+      )
+    }
     const answer = yield* ctx.agent.get({
       agentID: agent,
       location: { directory: canonical },
@@ -290,8 +315,37 @@ export const bindSession = (ctx: Plugin.Context, sessionID: string, agent: strin
     if (info === undefined || info === null) {
       return refused(`vibe-agent: the agent ${agent} does not exist at ${canonical}, so the request is refused`)
     }
-    return { kind: "bound", binding: { sessionID, provider: PROVIDER_ID, kind, agent, location: canonical } } as const
+    return {
+      kind: "bound",
+      binding: { sessionID, provider: PROVIDER_ID, kind, agent, location: canonical, root: projectRoot(ctx, canonical) },
+    } as const
   })
+
+/**
+ * The project root the host reports for this location, canonicalised. Native
+ * OpenCode treats a path inside the cwd *or* inside the project/worktree root as
+ * internal (`packages/core/src/file-access.ts:218-225`), so the root has to travel
+ * with the binding; without one, the location is the narrower boundary and the
+ * classification falls back to it rather than widening.
+ */
+function projectRoot(ctx: Plugin.Context, location: string): string {
+  const project = ctx.location.project as
+    | { readonly directory?: unknown; readonly canonical?: unknown }
+    | undefined
+  const declared =
+    typeof project?.directory === "string"
+      ? project.directory
+      : typeof project?.canonical === "string"
+        ? project.canonical
+        : undefined
+  if (declared === undefined || !isAbsolute(declared)) return location
+  return realLocation(declared) ?? location
+}
+
+/** Canonical equality: both sides are realpaths, case-folded on Windows. */
+function sameLocation(left: string, right: string): boolean {
+  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right
+}
 
 function refused(reason: string) {
   return { kind: "refused", reason } as const
