@@ -90,6 +90,12 @@ describe("plugin", () => {
         "low",
         "high",
       ])
+      // Text only: attachments are not forwarded and their content never
+      // reaches the model (SPEC §5, §8; Major 12).
+      const capabilities = provider.models[0]!.capabilities as { input: string[]; output: string[]; tools: boolean }
+      expect(capabilities.input).toEqual(["text"])
+      expect(capabilities.output).toEqual(["text"])
+      expect(capabilities.tools).toBe(true)
       expect(s.reloads).toBe(0)
     } finally {
       await cleanup?.()
