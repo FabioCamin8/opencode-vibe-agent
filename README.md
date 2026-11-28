@@ -264,6 +264,13 @@ provider.
   suppresses nor adds to it. The packaged-host proof that the prompt is removed when the turn is interrupted, that
   parallel approvals work and that no save is persisted (SPEC §9.5, W6) has not run, so treat interactive approval
   as unproven and prefer `allow`/`deny` rules until `docs/STATUS.md` records that gate as passed.
+- **Approval feedback is grouped by session, not by message.** `ctx.permission.assert` accepts a `source`
+  (`{ type: "tool", messageID, id }`) that the host uses to tie a rejection to the OpenCode tool call that asked, and
+  this plugin deliberately sends none: a provider receives `LanguageModelV3CallOptions`, whose prompt carries roles
+  and content only, and the `model.request` hook carries the session, agent, model, kind and headers — there is no
+  OpenCode message or tool-call id here to tell the truth with. Vibe's own `toolCallId` is not an OpenCode tool call,
+  so passing it would point the host at a call that does not exist. A rejection is therefore recorded against the
+  session, and its feedback is not attributed to a specific Vibe action.
 - **A fresh child and a fresh Vibe session per turn.** Nothing is resumed: no `session/load`, no fork, no
   compaction sync, no shared local state (variables, loops, spawned background work) between turns. The whole
   visible conversation is re-sent as a delimited transcript each time, so a continuation costs tokens.

@@ -853,6 +853,12 @@ export class Turns {
       this.note("permission.refused", { sessionID: binding.sessionID, reason: mapping.reason })
       return "cancelled"
     }
+    // No `source` is sent with these assertions: the host uses it to attribute a
+    // rejection to the OpenCode tool call that asked, and no such id reaches a
+    // provider — `LanguageModelV3CallOptions` carries the prompt and the sampling
+    // options, not message or tool-call ids, and `model.request` carries the session,
+    // agent, model and kind. Vibe's own `toolCallId` is not an OpenCode call, so
+    // naming it would be a false record. The README states the limit.
     const asserts: AssertRequest[] = mapping.checks.map((check) => ({
       sessionID: binding.sessionID,
       agent: binding.agent,
