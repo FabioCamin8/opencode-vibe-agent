@@ -35,3 +35,5 @@ Synthesize A–E into docs/SPEC.md + docs/PLAN.md, then architecture review (Cod
 ## Delegate incidents
 - C attempt 1: model emitted garbage reasoning and ended with no output (transient model failure). Relaunched unchanged.
 - C attempt 2: failed with "Rate limit exceeded for mistral (model: zai-glm-5-3-flash)" after cloning all three repos (.upstream/pi-mistral-bridge, opencode-claude-code-acpbridge, t3code). 4-5 concurrent Vibe children were running. Plan: relaunch C once another Vibe child finishes (retry after a 429 is allowed; same model, no substitution).
+- Owner statement (2026-11-28): the account's API allowance is already exhausted; T3 Code's Vibe ACP sessions therefore draw on the Vibe allowance today. So the C-attempt-2 "Rate limit exceeded" is a Vibe-side rate limit (likely RPM/concurrency), not allowance exhaustion.
+- Verification design consequence: with api_budget at 100%, any request through our plugin that succeeds on/after 2026-12-01 must be billed to vibe_budget (otherwise it would fail with 402/2303). Confirm via the official billing view (vibe_budget utilization delta) with minimal requests.
