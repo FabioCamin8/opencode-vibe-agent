@@ -15,6 +15,7 @@ import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import { STORAGE_ADMISSION } from "../src/config.ts"
 import { TurnRefused } from "../src/acp/turn.ts"
+import { withCleanup } from "../src/runtime/cleanup.ts"
 import { running } from "../src/runtime/process.ts"
 import type { AssertRequest } from "../src/acp/permission.ts"
 import { harness, userPrompt, waitFor } from "./lib/harness.ts"
@@ -221,6 +222,40 @@ describe.skipIf(!WINDOWS)("the Windows job handle", () => {
     await h.dispose()
   })
 
+  test("a utility turn with its own failure keeps it and attaches the teardown", async () => {
+    // The request already failed for its own reason: that error is what the host
+    // acts on, and the unproven teardown rides along as its cause instead of
+    // replacing it or being dropped.
+    const unprovable = unprovableJob()
+    const h = harness(
+      { turns: [[{ failPrompt: "the runtime ended the request" }]] },
+      { contain: () => unprovable.job },
+    )
+    const { error } = await h.settle({ prompt: userPrompt("a title"), kind: "title" })
+    expect(error).toBeInstanceOf(Error)
+    expect(String((error as Error).message)).toContain("ended the request")
+    const cause = (error as { cause?: unknown }).cause
+    expect(cause).toBeInstanceOf(TurnRefused)
+    expect(String((cause as Error).message)).toContain("could not be confirmed gone")
+    expect(h.events.some((event) => event.event === "teardown.unconfirmed")).toBe(true)
+    unprovable.confirm()
+    await h.dispose()
+    expect(running()).toBe(0)
+  })
+
+  test("a utility turn cannot return a result without a proven teardown", async () => {
+    const unprovable = unprovableJob()
+    const h = harness({ turns: [[{ text: "Title" }]] }, { contain: () => unprovable.job })
+    const { parts, error } = await h.settle({ prompt: userPrompt("a title"), kind: "title" })
+    expect(error).toBeInstanceOf(TurnRefused)
+    expect(String((error as Error).message)).toContain("for this title request could not be confirmed gone")
+    // No successful finish and no result left the turn.
+    expect(parts.filter((part) => part.type === "finish")).toEqual([])
+    unprovable.confirm()
+    await h.dispose()
+    expect(running()).toBe(0)
+  })
+
   test("a teardown that cannot prove the tree is gone fails the turn and keeps the marker", async () => {
     const unprovable = unprovableJob()
     const h = harness({ turns: [[{ text: "ok" }]] }, { contain: () => unprovable.job })
@@ -241,4 +276,28 @@ describe.skipIf(!WINDOWS)("the Windows job handle", () => {
     expect(unprovable.closed()).toBe(1)
     expect(running()).toBe(0)
   })
-})
+})
+
+describe("the cleanup record", () => {
+  test("with no earlier failure, the cleanup failure is the failure", () => {
+    const cleanup = new Error("close failed")
+    expect(withCleanup(undefined, cleanup)).toBe(cleanup)
+  })
+
+  test("an earlier failure keeps its type and message, with the cleanup as its cause", () => {
+    const original = new TurnRefused("the request failed")
+    expect(withCleanup(original, new Error("close failed"))).toBe(original)
+    const cause = (original as { cause?: unknown }).cause
+    expect(cause).toBeInstanceOf(Error)
+    expect((cause as Error).message).toBe("close failed")
+  })
+
+  test("an error that cannot carry a cause becomes an aggregate that holds both", () => {
+    // A frozen error refuses the cause, and the cleanup must still be recorded.
+    const frozen = Object.freeze(new Error("frozen"))
+    const cleanup = new Error("close failed")
+    const error = withCleanup(frozen, cleanup) as AggregateError
+    expect(error).toBeInstanceOf(AggregateError)
+    expect(error.errors).toEqual([frozen, cleanup])
+  })
+})

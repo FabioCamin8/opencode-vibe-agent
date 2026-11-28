@@ -9,11 +9,17 @@
 // same environment policy, the same credential-origin check and the same
 // contained child. A discovery child that cannot be contained is refused exactly
 // as a turn's is.
+//
+// The catalogue leaves only with a positive teardown. A close that throws, or that
+// cannot prove the tree gone, fails the request; when the request had already
+// failed, its own error is what propagates and the cleanup failure is attached to
+// it as the cause, so neither fact is dropped.
 
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { AcpClient, type ConfigOption } from "./acp/client.ts"
+import { withCleanup } from "./runtime/cleanup.ts"
 import { childEnv, credentialMode, homePath, prepare } from "./runtime/home.ts"
 import type { SpawnSeam, Teardown } from "./runtime/process.ts"
 
@@ -65,6 +71,7 @@ export async function discover(input: DiscoverInput): Promise<CatalogModel[]> {
       void client.close().catch(() => {})
     }
     input.signal?.addEventListener("abort", onAbort, { once: true })
+    let failure: unknown
     try {
       if (input.signal?.aborted) throw new DiscoveryRefused("vibe-agent: discovery was stopped")
       await client.initialize()
@@ -89,13 +96,19 @@ export async function discover(input: DiscoverInput): Promise<CatalogModel[]> {
         const name = optionValueName(current, "model", id) ?? id
         catalog.push({ id, name, thinking: selectValues(current, "thinking") })
       }
-      // Confirmed before the catalogue is handed back: an unproven teardown is an
-      // error here, never a discarded note. The `finally` close is a no-op then.
-      await confirmedGone(client)
+      // The catalogue leaves only through the close below: a `throw` in the `finally`
+      // overrides this return, so an unproven teardown can never hand one back.
       return catalog
+    } catch (error) {
+      failure = error
+      throw error
     } finally {
       input.signal?.removeEventListener("abort", onAbort)
-      await client.close().catch(() => {})
+      // Closed exactly once, and never swallowed: closed() reports a throwing or
+      // unproven close as an error, and it is attached to the request's own failure
+      // rather than replacing it.
+      const cleanup = await closed(client)
+      if (cleanup !== undefined) throw withCleanup(failure, cleanup)
     }
   } finally {
     rmSync(cwd, { recursive: true, force: true })
@@ -107,17 +120,31 @@ function option(options: readonly ConfigOption[], id: string): ConfigOption | un
 }
 
 /**
- * Closes the discovery child and refuses when its tree cannot be proven gone: the
- * catalogue would otherwise describe a session whose orphan is still running.
+ * Closes the discovery child and reports why its tree is not proven gone, or
+ * `undefined` when it is: the catalogue would otherwise describe a session whose
+ * orphan is still running, so a throwing close and an absent teardown are errors
+ * too, not notes.
  */
-async function confirmedGone(client: AcpClient): Promise<void> {
-  const teardown: Teardown | undefined = await client.close().catch(() => undefined)
-  if (teardown && !teardown.confirmed) {
-    throw new DiscoveryRefused(
-      `vibe-agent: the discovery process tree could not be confirmed gone (${teardown.note ?? "unknown reason"}). ` +
+async function closed(client: AcpClient): Promise<DiscoveryRefused | undefined> {
+  let teardown: Teardown | undefined
+  try {
+    teardown = await client.close()
+  } catch (error) {
+    return new DiscoveryRefused(
+      `vibe-agent: the discovery child could not be closed (${describe(error)}), so its tree is not proven gone. ` +
         "The Job Object's kill-on-close remains in effect.",
     )
   }
+  if (teardown?.confirmed === true) return undefined
+  return new DiscoveryRefused(
+    `vibe-agent: the discovery process tree could not be confirmed gone (${teardown?.note ?? "no teardown report"}). ` +
+      "The Job Object's kill-on-close remains in effect.",
+  )
+}
+
+function describe(error: unknown): string {
+  const value = error as { message?: unknown } | undefined
+  return typeof value?.message === "string" ? value.message : "unknown error"
 }
 
 function selectValues(options: readonly ConfigOption[], id: string): string[] {

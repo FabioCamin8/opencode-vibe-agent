@@ -29,6 +29,7 @@ import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { Effect, Fiber } from "effect"
 import { APPROVAL_MODE, STORAGE_ADMISSION, isPrimary, type SessionKind } from "../config.ts"
 import { sanitize } from "../redact.ts"
+import { withCleanup } from "../runtime/cleanup.ts"
 import { childEnv, credentialMode, homePath, prepare } from "../runtime/home.ts"
 import { stopAll, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import {
@@ -388,12 +389,15 @@ export class Turns {
       if (teardown && !teardown.confirmed) {
         this.note("teardown.unconfirmed", { sessionID, note: teardown.note })
         clean = false
-        if (failure === undefined) {
-          failure = new TurnRefused(
+        // A failure of the turn is kept as it is and carries the cleanup as its
+        // cause: the host acts on the turn's own error, and nothing is dropped.
+        failure = withCleanup(
+          failure,
+          new TurnRefused(
             `vibe-agent: the Vibe process tree could not be confirmed gone (${teardown.note ?? "unknown reason"}), ` +
               "so the turn did not complete cleanly. The Job Object's kill-on-close remains in effect.",
-          )
-        }
+          ),
+        )
       }
       if (failure !== undefined) {
         // The error is this turn's terminal event; a fence also reports why the
@@ -458,13 +462,17 @@ export class Turns {
         input.signal.removeEventListener("abort", onAbort)
         await this.joinFibers(live)
         const teardown = await this.teardown(live, client)
-        // A utility child that cannot be proven gone is reported, never dropped:
-        // the caller asked for a result, not for a best effort.
-        if (teardown && !teardown.confirmed && failure === undefined) {
+        // A utility child that cannot be proven gone is a failure of the request,
+        // never a note: no result leaves without a positive teardown, and a failure
+        // the request already had keeps its identity and carries this one as a cause.
+        if (teardown && !teardown.confirmed) {
           this.note("teardown.unconfirmed", { sessionID, note: teardown.note })
-          failure = new TurnRefused(
-            `vibe-agent: the Vibe process tree for this ${live.binding.kind} request could not be confirmed gone ` +
-              `(${teardown.note ?? "unknown reason"}). The Job Object's kill-on-close remains in effect.`,
+          failure = withCleanup(
+            failure,
+            new TurnRefused(
+              `vibe-agent: the Vibe process tree for this ${live.binding.kind} request could not be confirmed gone ` +
+                `(${teardown.note ?? "unknown reason"}). The Job Object's kill-on-close remains in effect.`,
+            ),
           )
         }
         if (failure !== undefined) {

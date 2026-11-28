@@ -86,6 +86,36 @@ describe("discover", () => {
     expect(String((error as Error).message)).toContain("stopped")
   })
 
+  test.skipIf(process.platform !== "win32")(
+    "a discovery failure keeps its own error and carries the cleanup failure",
+    async () => {
+      // The request failed on its own terms (here: it was stopped before it started)
+      // and the close cannot prove the tree gone. The caller gets the request's error,
+      // which is what a caller acts on, with the teardown attached as its cause.
+      const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+      let active: number | undefined = undefined
+      const job = { active: () => active, terminate: () => {}, close: () => {} }
+      const error = await discover({
+        binary: process.execPath,
+        args: f.args,
+        root: f.root,
+        env: process.env,
+        signal: AbortSignal.abort(),
+        seam: { contain: () => job },
+      }).then(
+        () => undefined,
+        (cause: unknown) => cause,
+      )
+      expect(error).toBeInstanceOf(DiscoveryRefused)
+      expect(String((error as Error).message)).toContain("stopped")
+      const cause = (error as { cause?: unknown }).cause
+      expect(cause).toBeInstanceOf(DiscoveryRefused)
+      expect(String((cause as Error).message)).toContain("could not be confirmed gone")
+      active = 0
+      await stopAll()
+    },
+  )
+
   // Last in the file: an unprovable teardown deliberately keeps its registration,
   // so it must not colour another test's process accounting. The job reports
   // nothing about its members, which is what an unconfirmed kill looks like.
