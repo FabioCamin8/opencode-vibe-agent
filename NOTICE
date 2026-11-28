@@ -1,0 +1,43 @@
+opencode-vibe-agent
+===================
+
+MIT License. Copyright (c) the opencode-vibe-agent authors.
+
+This package adapts logic from OpenCode's built-in `claude-agent` provider
+(`packages/core/src/plugin/provider/claude-agent/`), part of
+OpenCode v2.4.2 (https://github.com/anomalyco/opencode), which is released
+under the MIT License:
+
+  MIT License
+
+  Copyright (c) 2025 opencode
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+Adapted files, each marked in its header:
+
+  src/sync/fingerprint.ts   <- claude-agent/sync/fingerprint.ts
+  src/sync/decide.ts        <- claude-agent/sync/decide.ts
+  src/sync/catch-up.ts      <- claude-agent/sync/catch-up.ts
+  src/sync/record.ts        <- claude-agent/sync/record.ts (shape only)
+  src/model/prompt.ts       <- claude-agent/language-model/convert-to-claude-message.ts
+  src/bridge/result.ts      <- claude-agent/tools/result.ts (conversion rules)
+
+Mistral Vibe (https://github.com/mistralai/mistral-vibe) is Apache-2.0. It is
+not vendored here: the plugin drives an installed `vibe-acp` over ACP.
