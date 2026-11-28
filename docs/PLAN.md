@@ -20,7 +20,30 @@ history and at the tag `mcp-bridge-final`. Delegation follows `~/.t3/ORCHESTRATI
 GPT-6.2 Sol Medium reviews the implementation against SPEC §9 and W1–W10. Small findings are fixed directly.
 
 ## Phase 3: live gates (Windows 11, minimal allowance)
-- W6/W7 proofs first, on the pinned Vibe: effective config and inventories, file allow/deny/ask, external directory,
+
+### Step 0: the W6 packaged-host proof — no Vibe, no inference
+
+The approval path is OpenCode's, so it is proven before any Vibe gate and without Vibe: the plugin's `binary` points
+at the deterministic fake ACP agent (`test/fake/agent.ts`), the host is a packaged OpenCode on Windows 11, nothing is
+sent to a model, and no `vibe-acp` is started. Every criterion is recorded in `docs/STATUS.md` with what was observed:
+
+- `allow`, `deny` and `ask` for `read` and for `edit`, each end to end: no prompt for `allow`, a host refusal with
+  feedback for `deny`, and the host's own prompt shown and answered for `ask`.
+- Both stages of an external-file authorisation, in order: the `external_directory` assertion for the directory and
+  then the file's own assertion, each answered separately — granting the directory must not answer the file.
+- The location cases: a session whose directory differs from the host's location is refused, and a nested cwd is
+  judged against the project root (a sibling under the root maps to a session-relative resource; a file outside it
+  maps to `external_directory` plus its absolute path).
+- Parallel prompts: two approvals in flight at once, both visible in the UI and separately answerable.
+- Abort while asking: the prompt disappears from the UI **and** from the host's pending-approval API, and the
+  assertion finalizer has run.
+- A late reply to that request grants nothing: the turn is fenced, no new child is started for it, and nothing runs.
+- No approval is saved: no new saved approval or rule appears for that path or directory afterwards.
+- The child is gone: the ACP child (the fake agent) has no surviving process, and `dispose` releases the Job
+  Object handle.
+
+Only then the Vibe gates:
+- W6/W7 on the pinned Vibe: effective config and inventories, file allow/deny/ask, external directory,
   the interruptible assertion with UI cleanup, pre-assignment process trace, and cancel/delete/reload leaving no
   members. W7's evidence is split (SPEC §8): **descendant termination** is the contained Windows process-tree
   fixture (`test/fake/tree.ts`) under the real Job Object code, and **live cancellation** is one permitted live ACP
