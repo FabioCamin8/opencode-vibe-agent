@@ -95,5 +95,14 @@ Implementation of the ACP+MCP provider is PAUSED beyond PoC until resolved. Step
 - Upstream issue published (owner-approved after 3 corrections): https://github.com/mistralai/mistral-vibe/issues/1692
 - Testing: deterministic/mocked wherever sufficient; live Vibe only for final integration gates. Preserve global Vibe config, T3 sessions, unrelated worktrees. Stop for external acceptance before release.
 
+## Progress since architecture A (2026-11-28)
+- SPEC v0.3, implementation, Oracle review 4, Paladin, fix round 1, re-check 1, fix round 2, G5 live diagnostic (docs/gates/G5.md: native tools refused at call time on the attempted paths), re-check 2 (3 blockers, 4 majors, 2 minors; docs/reviews/2026-11-28-oracle-recheck-2.md). Fix round 3 running.
+
+## Owner decisions (2026-11-28, after re-check 2)
+1. Supported scope of the experimental version: local, non-organisation-managed deployments only. Never bypass local permissions or organisation-enforced policy; where an applicable policy is detected and cannot be respected, fail closed. No claim of support for managed deployments.
+2. R8 conditionally approved: Vibe-internal `run_typescript`, `search_tool_functions`, `self.sleep` may stay; no reimplementation in OpenCode. Condition: verify they cannot independently perform external side effects or bypass the approved permission and tool-execution boundaries. Does not waive permission, workspace-isolation or account-compliance requirements.
+3. G6 stays a supervised diagnostic, not acceptance. G7 stays subject to closing the material blockers.
+4. Finish fix round 3, then its GPT-6.2 Sol Medium re-check, then **stop hardening** and do an architecture reassessment (standalone plugin vs native OpenCode integration), compared against anomalyco/opencode PR #58782 (native Claude Agent provider, merged) and PR #65489 (ACP-backed Antigravity provider), issues #65867, #66354 and CONTRIBUTING.md. GPT-6.2 Sol Medium challenges the architecture independently. Prepare an upstream comment draft for owner review. Do not publish anything, do not fork, do not rewrite, do not build a general ACP framework.
+
 ## Next action
-Research J (Vibe bridge facts: denial, project overrides, approval, call identity, ordering, cancellation, resume, prompt) and K (OpenCode claude-agent park/resume, doStream contract, tests) running; then SPEC v0.2 -> implementation -> Oracle review.
+Fix round 3 (running) -> re-check 3 -> architecture reassessment (upstream research U, R8 verification research V, metrics, Oracle challenge) -> report and comment draft to owner. No further hardening round without owner decision.
