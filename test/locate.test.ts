@@ -59,22 +59,63 @@ describe("binary lookup", () => {
   })
 })
 
-// Windows ACLs are not readable without native code, so the ownership rule is
-// a documented gap there rather than a claim.
-if (process.platform !== "win32") {
-  describe("trusted candidates", () => {
-    test("a group-writable binary in PATH is not trusted", () => {
-      const dir = binDir()
-      try {
-        const exe = fake(dir)
-        expect(locate({ env: { PATH: dir }, home: tmpdir() })).toBe(realpathSync(exe))
-        chmodSync(exe, 0o775)
-        expect(locate({ env: { PATH: dir }, home: tmpdir() })).toBeUndefined()
-        // An explicit path stays the operator's own choice.
-        expect(locate({ binary: exe, env: {}, home: tmpdir() })).toBe(realpathSync(exe))
-      } finally {
-        rmSync(dir, { recursive: true, force: true })
-      }
-    })
+// There is no provenance check beyond "absolute, canonical, a file": PATH
+// lookup trusts the user's PATH the way any CLI does, and the known install
+// roots (the T3 tools directory, the uv tool directory) are searched after the
+// operator's own choices (Oracle re-check 1 #9, README).
+describe("lookup roots", () => {
+  test("the explicit option and VIBE_ACP_PATH come first", () => {
+    const chosen = binDir()
+    const other = binDir()
+    try {
+      const exe = fake(chosen)
+      const fallback = fake(other)
+      expect(
+        locate({ binary: exe, env: { VIBE_ACP_PATH: fallback, PATH: other }, home: tmpdir() }),
+      ).toBe(realpathSync(exe))
+      // A configured VIBE_ACP_PATH is the next choice, ahead of PATH.
+      expect(locate({ env: { VIBE_ACP_PATH: exe, PATH: other }, home: tmpdir() })).toBe(realpathSync(exe))
+      // An unusable configured path is refused, never silently replaced.
+      expect(
+        locate({ env: { VIBE_ACP_PATH: join(chosen, "missing"), PATH: other }, home: tmpdir() }),
+      ).toBeUndefined()
+    } finally {
+      rmSync(chosen, { recursive: true, force: true })
+      rmSync(other, { recursive: true, force: true })
+    }
   })
-}
+
+  test("a PATH hit is used as-is, whatever its mode", () => {
+    const dir = binDir()
+    try {
+      const exe = fake(dir)
+      chmodSync(exe, 0o777)
+      expect(locate({ env: { PATH: dir }, home: tmpdir() })).toBe(realpathSync(exe))
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("the known install roots are searched after the operator's choices", () => {
+    const home = mkdtempSync(join(tmpdir(), "vibe-locate-home-"))
+    try {
+      // The uv tool directory.
+      const uv = join(home, ".local", "bin")
+      mkdirSync(uv, { recursive: true })
+      const uvExe = fake(uv)
+      expect(locate({ env: { PATH: "" }, home })).toBe(realpathSync(uvExe))
+      rmSync(uv, { recursive: true, force: true })
+
+      // The T3 tools directory, newest version first, platform directory name
+      // not predicted.
+      const older = join(home, ".t3", "tools", "mistral-vibe", "3.1.4", "some-platform")
+      const newer = join(home, ".t3", "tools", "mistral-vibe", "3.2.0", "another-platform")
+      expect(older).not.toBe(newer)
+      mkdirSync(newer, { recursive: true })
+      const newerExe = fake(newer)
+      expect(locate({ env: { PATH: "" }, home })).toBe(realpathSync(newerExe))
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+})

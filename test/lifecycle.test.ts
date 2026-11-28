@@ -277,7 +277,7 @@ describe("lifecycle", () => {
   )
 
   test(
-    "every permission request is rejected, and cancelled when no reject option exists",
+    "every permission request is rejected by kind, and cancelled without a unique reject_once",
     async () => {
       const h = harness({
         turns: [
@@ -290,6 +290,28 @@ describe("lifecycle", () => {
                 id: "p4",
                 tool: "mcp_opencode.read",
                 options: [{ optionId: "allow_once", name: "Allow", kind: "allow_once" }],
+              },
+            },
+            {
+              // An option whose *id* mentions reject is not a rejection option.
+              permission: {
+                id: "p5",
+                tool: "mcp_opencode.read",
+                options: [
+                  { optionId: "reject_once", name: "Deny", kind: "allow_once" },
+                  { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+                ],
+              },
+            },
+            {
+              // Two reject-once options are ambiguous, so nothing is selected.
+              permission: {
+                id: "p6",
+                tool: "mcp_opencode.read",
+                options: [
+                  { optionId: "deny-now", name: "Deny", kind: "reject_once" },
+                  { optionId: "deny-session", name: "Deny for session", kind: "reject_once" },
+                ],
               },
             },
           ],
@@ -305,10 +327,14 @@ describe("lifecycle", () => {
         }))
         // Bridged tools are pre-approved by the generated config, so *any*
         // request means the effective policy differs and nothing is authorized.
+        // Selection is by semantic kind only: an id that merely names a reject
+        // is not one, and an ambiguous pair selects nothing.
         expect(answers).toEqual([
           { tool: "mcp_opencode.read", option: "reject_once", outcome: "selected" },
           { tool: "mcp_filesystem.write_file", option: "reject_once", outcome: "selected" },
           { tool: "bash", option: "reject_once", outcome: "selected" },
+          { tool: "mcp_opencode.read", option: undefined, outcome: "cancelled" },
+          { tool: "mcp_opencode.read", option: undefined, outcome: "cancelled" },
           { tool: "mcp_opencode.read", option: undefined, outcome: "cancelled" },
         ])
       } finally {
