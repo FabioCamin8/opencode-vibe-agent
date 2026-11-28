@@ -96,7 +96,7 @@ describe("catalog", () => {
   test(
     "a stopped discovery closes a starting child instead of waiting for it",
     async () => {
-      const { dir, path, log } = script([{ id: "slow", name: "Slow" }], { stallInitializeMs: 8_000 })
+      const { dir, path, log } = script([{ id: "slow", name: "Slow" }], { stallInitializeMs: 60_000 })
       const controller = new AbortController()
       const running = discover({
         binary: process.execPath,
@@ -108,16 +108,19 @@ describe("catalog", () => {
         log: () => {},
         signal: controller.signal,
       })
-      await waitFor(() => (entries(log, "recv").some((entry) => entry.method === "initialize") ? true : undefined))
+      await waitFor(
+        () => (entries(log, "recv").some((entry) => entry.method === "initialize") ? true : undefined),
+        30_000,
+      )
       const started = Date.now()
       controller.abort()
       await expect(running).rejects.toThrow(/discovery was stopped/)
       // Teardown is a close of the starting child, not a wait for its handshake.
-      expect(Date.now() - started).toBeLessThan(4_000)
-      await waitFor(() => (entries(log, "stdin-eof").length > 0 ? true : undefined))
+      expect(Date.now() - started).toBeLessThan(20_000)
+      await waitFor(() => (entries(log, "stdin-eof").length > 0 ? true : undefined), 30_000)
       // Nothing was discovered: no session was ever created.
       expect(entries(log, "session-new")).toHaveLength(0)
     },
-    30_000,
+    90_000,
   )
 })

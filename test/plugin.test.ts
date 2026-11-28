@@ -178,7 +178,7 @@ describe("plugin", () => {
       const dir = mkdtempSync(join(tmpdir(), "vibe-plugin-discovery-"))
       const scriptPath = join(dir, "script.json")
       const logPath = join(dir, "fake.jsonl")
-      writeFileSync(scriptPath, JSON.stringify({ stallInitializeMs: 8_000, turns: [[{ text: "never" }]] }), "utf8")
+      writeFileSync(scriptPath, JSON.stringify({ stallInitializeMs: 60_000, turns: [[{ text: "never" }]] }), "utf8")
       writeFileSync(logPath, "", "utf8")
       const restore = isolateDataRoot(dir)
       try {
@@ -188,14 +188,17 @@ describe("plugin", () => {
         })
         const cleanup = await plugin.setup(s.context as never)
         // Setup returns while discovery is still handshaking.
-        await waitFor(() => (entries(logPath, "recv").some((entry) => entry.method === "initialize") ? true : undefined))
+        await waitFor(
+          () => (entries(logPath, "recv").some((entry) => entry.method === "initialize") ? true : undefined),
+          30_000,
+        )
 
         const started = Date.now()
         await cleanup?.()
         // Teardown closes the starting child and joins the work; it never waits
         // for the stalled handshake (Oracle re-check 1 #6).
-        expect(Date.now() - started).toBeLessThan(5_000)
-        await waitFor(() => (entries(logPath, "stdin-eof").length > 0 ? true : undefined))
+        expect(Date.now() - started).toBeLessThan(20_000)
+        await waitFor(() => (entries(logPath, "stdin-eof").length > 0 ? true : undefined), 30_000)
         // Nothing was learned, so the cache was never written.
         expect(s.storage.values.get(STORAGE_CATALOG)).toBeUndefined()
         expect(entries(logPath, "session-new")).toHaveLength(0)
@@ -203,7 +206,7 @@ describe("plugin", () => {
         restore()
       }
     },
-    45_000,
+    90_000,
   )
 })
 

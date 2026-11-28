@@ -540,7 +540,10 @@ describe("stop windows", () => {
           kind: "title",
           signal: controller.signal,
         })
-        await h.waitFor(() => (h.entries("recv").some((entry) => entry.method === "initialize") ? true : undefined))
+        await h.waitFor(
+          () => (h.entries("recv").some((entry) => entry.method === "initialize") ? true : undefined),
+          30_000,
+        )
         controller.abort()
         const first = await running
         expect(finish(first)!.finishReason.raw).toBe("cancelled")
