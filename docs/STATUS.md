@@ -52,3 +52,7 @@ don't leak to other sessions or ~/.vibe/config.toml. Models must NOT be hardcode
 ## Research A done (OpenCode v2.4.2 @ fc31a485, MIT)
 - Orchestrator spot-check: `packages/core/src/plugin/provider/claude-agent/index.ts` is itself a plugin built with `define` from `@opencode/plugin/effect/plugin` and registered via ctx hooks (provider, aisdk, session hooks, instructions, integration). So the native provider shape is reproducible by an external plugin; only `Environment.Service` (remote check) and the `PluginInternal.InternalPlugin` type are internal.
 - SDK: `@opencode/plugin@2.4.2` (NOT `@opencode-ai/plugin@1.15.13`, which is V1). Model = AI SDK LanguageModelV3 (`@ai-sdk/provider@3.0.8`). Request kinds via `ctx.session.hook("model.request")`.
+
+## Research E done (OMO Slim 2.2.18; Windows lifecycle)
+- OMO: no provider allowlist; `variant` copied verbatim and OpenCode core rejects unknown variant ids (`VariantUnavailableError`, core model-resolver.ts:168). => each model's `variants` must be exactly the thinking levels Vibe advertises for it (never invented); the test preset may only use those.
+- Plugins run in-process in OpenCode's Bun runtime and are re-imported on change => keep vibe-acp children in a module-level registry and kill them on dispose/reload; reuse OpenCode's Windows pattern (no shell, windowsHide, taskkill /T /F tree kill, stdin EOF => child exit).
