@@ -31,3 +31,22 @@ Observed [VERIFIED-RUNTIME]:
 - Usage wire format: `PromptResponse.usage` has no `cachedReadTokens` field when 0; `usage_update` fires several times per turn: early ones zero, final `{used:28237, size:400000, _meta:{steps:2, promptTokens:28234, completionTokens:3, cachedTokens:0, totalTokens:28237, lastTurnTotalTokens:28237}}`. `size` = 400000 = catalog `auto_compact_threshold` for this model (catalog `max_context_length` is 1,048,576) ⇒ `size` is the compaction budget, not the raw context window.
 - Cost finding: 28,234 prompt tokens for a trivial prompt = Vibe default system prompt + full native tool definitions. Restricting tools + neutral prompt (SPEC §5/§8) is also an allowance-efficiency requirement; measure after restriction.
 - `session_info_update` sets a title from the first prompt (Vibe-side; harmless, not forwarded).
+
+## P3 — Gate G3: host MCP tool longer than 60 s (2026-11-28 08:30 UTC, live, 1 prompt) — **FAILED (upstream limit)**
+Scripts: `poc/mcp_server.mjs` (stateless streamable-http MCP server, tool `slow(seconds)`), `poc/turn_mcp.py`
+(session/new with `mcpServers:[{type:"http",name:"opencode",url}]`, permission requests answered `allow_once`).
+Model `zai-glm-5-3-flash` thinking `low`. Raw logs: `poc/logs/p3-acp.log`, `poc/logs/p3-mcp-server.log` (no secrets).
+
+Timeline [VERIFIED-RUNTIME]:
+- t=18.2 s, 21.5 s: two `search_tool_functions` steps ("Searching for relevant tools") — each a full LLM request
+  (~28.3k prompt tokens each); MCP tools are not directly visible, the model must discover them first.
+- t=24.8 s: `tool_call mcp_opencode.slow {seconds:75}` → `session/request_permission` (mode accept-edits asks for MCP tools) → allow_once.
+- MCP server: `tools/call` received 08:30:26.021; **HTTP connection closed by Vibe at 08:31:26.008 (60.0 s)**; our handler finished at 75 s, result undeliverable. MCP SDK `extra.signal` did not fire (no abort propagation).
+- t=84.95 s: `tool_call_update status:failed`, error `{code:"tool_timeout", message:"mcp_opencode.slow ran for the program's whole time budget of 60000 ms and was cancelled.", retryable:false}`.
+- Model then explained it cannot receive the result ("every run_typescript program has a maximum time budget of 60 seconds"); no retry because the prompt forbade it.
+- Totals: 115,454 input / 531 output tokens, 55,296 cached-read; 130 s wall; 4 LLM requests for one tool call.
+
+Source cause [VERIFIED-SOURCE @ v3.1.4 e76235b2]:
+- All MCP tools are published to the model with `exposure="programmatic"` only (`harness/.../vibe/_host.py:5743-5790`, `_integration_tool_groups`) — the model can only call them from a `run_typescript` program.
+- Programs have a fixed budget `RustProgrammaticToolSettings(max_elapsed_ms=60_000, max_sleep_ms=30_000, …)` hardcoded in `vibe/app_server/_runtime.py:2223-2228`; not exposed in config/env/ACP. `tool_timeout_sec` cannot raise it (pi-mistral-bridge observed the same with `VIBE_MCP_SERVERS`).
+Consequence: ACP + MCP park-and-resume cannot hold a host tool call > 60 s **including the time OpenCode spends on permission prompts, tool execution and the step round-trip**. OMO subagent delegation (task), long builds/tests, and any human permission wait are affected. Cost: tool discovery adds ~2 LLM requests per first tool use.

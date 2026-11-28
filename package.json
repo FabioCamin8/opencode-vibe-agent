@@ -1,0 +1,17 @@
+{
+  "name": "opencode-vibe-agent",
+  "version": "0.0.1",
+  "private": true,
+  "description": "OpenCode V2 provider plugin backed by the official Mistral Vibe ACP runtime",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.12.0",
+    "@ai-sdk/provider": "3.0.8",
+    "@modelcontextprotocol/sdk": "1",
+    "@opencode/plugin": "2.4.2"
+  }
+}
