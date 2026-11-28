@@ -294,6 +294,12 @@ describe("reconciliation classification", () => {
     // Unresolved work survives a prune; only a clean boundary drops it.
     expect(table.get(second.id)?.state).toBe("emitted")
     expect(table.snapshot()[second.id]?.state).toBe("emitted")
+
+    // Retired generation bookkeeping is dropped once nothing refers to it, and
+    // a generation with unresolved work keeps its record.
+    table.setStatus("gen", "retired")
+    table.prune()
+    expect(table.snapshot()[second.id]?.state).toBe("emitted")
   })
 
   test("a quarantined generation keeps every emitted sibling eligible", () => {

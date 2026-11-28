@@ -432,6 +432,18 @@ export function make(options: MakeOptions = {}): Interface {
         }
         if (invocation.reported) invocations.delete(id)
       }
+      // A generation that is no longer live and has no record left is bookkeeping
+      // only: dropping it keeps the map bounded by unresolved work (Paladin M2).
+      for (const [id, generation] of [...generations]) {
+        if (generation.status === "live") continue
+        let referenced = false
+        for (const invocation of invocations.values()) {
+          if (invocation.generation !== id) continue
+          referenced = true
+          break
+        }
+        if (!referenced) generations.delete(id)
+      }
     },
     all() {
       return invocations.values()
