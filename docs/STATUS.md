@@ -293,17 +293,17 @@ the W6 packaged-host proof, and that proof is **pending**.
 
 **R2 (blocker) — the account answer belonged to the previous model. FIXED.** Order is now: `session/new` →
 `controls` (model, thinking, approval mode) → `identity/read` → `account/read` → `allowance` → marker → prompt
-(`src/acp/turn.ts:340-347`, identical for utility at `:421-427`). The gates are split into `identity()`
-(`src/acp/turn.ts:530`), `account()` (`:563`) and `allowance()` (`:614`), so the account read can only happen after
+(`src/acp/turn.ts:340-347`, identical for utility at `:425-428`). The gates are split into `identity()`
+(`src/acp/turn.ts:529`), `account()` (`:562`) and `allowance()` (`:613`), so the account read can only happen after
 the selection. The provider check is the account answer itself, read from the pinned source:
 - `.upstream/mistral-vibe/vibe/app_server/_account.py:402-404` — `if not self._agent_loop.config.is_active_model_mistral(): return tenant_update, AccountView(status=AccountStatus.UNAVAILABLE, plan=plan_view, api_key=api_key_view)`; and `:414-421` is the only place a `READY` view is built (`status=AccountStatus.READY`).
 - `.upstream/mistral-vibe/vibe/core/config/vibe_schema.py:1785-1789` — `def is_active_model_mistral(self) -> bool: try: return self.get_active_provider().backend == Backend.MISTRAL except ValueError: return False`.
 - `.upstream/mistral-vibe/vibe/core/config/vibe_schema.py:1688-1695` — `def get_provider_for_model(self, model: ModelConfig) -> ProviderConfig:` resolves `model.provider` against `self.providers` and raises when it is absent; `.upstream/mistral-vibe/vibe/core/types.py:42-44` names the two backends, `MISTRAL` and `GENERIC`.
 So `status == "ready"` *is* the proof that the selected model's provider backend is Vibe's Mistral inference
-backend, and the refusal message says so plus the three other meanings of `unavailable` (`src/acp/turn.ts:577-586`).
+backend, and the refusal message says so plus the three other meanings of `unavailable` (`src/acp/turn.ts:576-585`).
 Credential signal: there is **no positive user-token attestation** in the ACP-visible answer, and the code says so.
 `_credentials_port.py:10` lists the three credential kinds — `type PlatformCredentialKind = Literal["api_key", "oauth_access_token", "oidc_id_token"]` — but `AccountView` exposes only `api_key`, filled by
-`_account.py:470-478`: `async def _api_key(...)`: `"""The API key the account view previews; ``None`` for a user token."""`, then `if snapshot.kind != "api_key" or not value.startswith("Bearer "): return None`. `apiKey` present is therefore positive evidence of an API key, and `apiKey` absent is not evidence of a user token (a `Bearer`-less api_key snapshot is absent too); the plugin refuses every explicit API key and cannot certify the sign-in positively. That limit is in the doc comment (`src/acp/turn.ts:589-612`) and the README. Fixtures:
+`_account.py:470-478`: `async def _api_key(...)`: `"""The API key the account view previews; ``None`` for a user token."""`, then `if snapshot.kind != "api_key" or not value.startswith("Bearer "): return None`. `apiKey` present is therefore positive evidence of an API key, and `apiKey` absent is not evidence of a user token (a `Bearer`-less api_key snapshot is absent too); the plugin refuses every explicit API key and cannot certify the sign-in positively. That limit is in the doc comment (`src/acp/turn.ts:588-611`) and the README. Fixtures:
 `test/managed.test.ts` "the account is read for the final model, after the selection and before the prompt" (a
 per-model fake answer; a read before the selection returns the other model's `suspended` status and refuses a turn
 that is allowed — the stale-lookup case), "a refusal for the final model is not masked by the initial model's
@@ -314,8 +314,8 @@ allowance (Vibe enforces that itself), and that a chat-scoped API key reports th
 
 **R4 (major) — a completing assertion dropped overlapping fibers. FIXED.** `decide` now takes the turn's fiber set,
 adds before awaiting and deletes **only its own** fiber in `finally` (`src/acp/permission.ts:301-321`); the old
-`live.fibers.clear()` after each ask is gone (`src/acp/turn.ts:804`). One shared join interrupts and awaits
-every outstanding fiber (`src/acp/turn.ts:825-829`) and is called by the fence (`:839`) and by both turns' terminal
+`live.fibers.clear()` after each ask is gone (`src/acp/turn.ts:803`). One shared join interrupts and awaits
+every outstanding fiber (`src/acp/turn.ts:824-828`) and is called by the fence (`:838`) and by both turns' terminal
 `finally` (`:358` primary, `:435` utility), so a clean finish, a prompt failure, abort, `session.deleted`, dispose
 and an ACP close that surfaces as a failed prompt all run it. Test: `test/teardown.test.ts` "two overlapping
 assertions are both joined, and each deregisters itself" — two concurrent asks, the first completes while the
@@ -324,18 +324,18 @@ loses the second fiber and the count stays at 1). `test/permission.test.ts` "the
 fence interrupts it once" now also asserts the set is empty afterwards.
 
 **R5 (major) — utility sessions shared the primary permission callback. FIXED.** `open()` wires the callback per
-profile (`src/acp/turn.ts:514-516`): a utility session gets `rejectPermission` (`:875-877`), which answers
+profile (`src/acp/turn.ts:513-515`): a utility session gets `rejectPermission` (`:874-876`), which answers
 `"cancelled"` at entry without mapping, without an assertion and without reaching the host. Test:
 `test/turn.test.ts` "a utility session's file ask is refused at the callback, with no assertion" — the fake
 announces a valid `write_file` and asks; the answer is `{outcome: "cancelled"}` and `h.assertions` is empty.
 
-**R6 (major) — clean completion and discarded teardown. FIXED.** `cleanResponse()` (`src/acp/turn.ts:399-403`)
+**R6 (major) — clean completion and discarded teardown. FIXED.** `cleanResponse()` (`src/acp/turn.ts:399-402`)
 requires `stopReason === "end_turn"` (the one ACP reason that ends a turn on its own terms, `CLEAN_STOPS` at `:207`),
 no outstanding call, and no fence; the marker is cleared only when that, the confirmed teardown and the absence of a
 failure all hold (`:359-384`). The terminal `finish` event is emitted only after the teardown is confirmed, so an
-unconfirmed tree yields the error alone instead of a successful finish (`:379-382`). A utility turn now propagates
-an unconfirmed teardown as `TurnRefused` instead of dropping it (`:437-447`), and discovery does the same through
-`confirmedGone()` (`src/catalog.ts:113-123`, called at `:94`). Tests: `test/admission.test.ts` "a truncated turn
+unconfirmed tree yields the error alone instead of a successful finish (`:380-384`). A utility turn now propagates
+an unconfirmed teardown as `TurnRefused` instead of dropping it (`:439-444`), and discovery does the same through
+`confirmedGone()` (`src/catalog.ts:113-122`, called at `:94`). Tests: `test/admission.test.ts` "a truncated turn
 keeps the marker", "a refused turn keeps the marker", "an unfinished call keeps the marker even on end_turn", with
 "a clean turn leaves no marker" still the positive case; `test/teardown.test.ts` "a teardown that cannot prove the
 tree is gone fails the turn and keeps the marker" now also asserts no `finish` part is emitted; `test/catalog.test.ts`
