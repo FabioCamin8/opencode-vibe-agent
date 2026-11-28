@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.upstream/
+.firecrawl/
+*.log
+.env*
+coverage/
+tmp/
