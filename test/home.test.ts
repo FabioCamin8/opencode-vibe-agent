@@ -3,7 +3,16 @@
 
 import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -204,6 +213,56 @@ describe("containment", () => {
     expect(readFileSync(join(target, "precious.txt"), "utf8")).toBe("keep\n")
     // And a path outside the root is refused even if it looks like a home.
     expect(() => removeHome(root, join(target, "x"))).toThrow(UnsafeHomeError)
+  })
+
+  test("a redirected data root or an ancestor above it is refused", async () => {
+    // The root itself is a junction: everything below it would be written on
+    // the wrong side of the link (Oracle re-check 1 #4).
+    const real = tempDir()
+    const alias = join(tempDir(), "alias")
+    symlinkSync(real, alias, process.platform === "win32" ? "junction" : "dir")
+    await expect(prepare({ home: join(alias, "h1"), root: alias, remotes: [] })).rejects.toBeInstanceOf(
+      UnsafeHomeError,
+    )
+    expect(readdirSync(real)).toHaveLength(0)
+
+    // An ancestor of the root is redirected: the same refusal.
+    const parent = tempDir()
+    const parentAlias = join(tempDir(), "parent-alias")
+    symlinkSync(parent, parentAlias, process.platform === "win32" ? "junction" : "dir")
+    const root = join(parentAlias, "opencode-vibe-agent")
+    await expect(prepare({ home: join(root, "h2"), root, remotes: [] })).rejects.toBeInstanceOf(UnsafeHomeError)
+    expect(existsSync(root)).toBe(false)
+  })
+
+  test("a generated file is written through a fresh file in the same directory", async () => {
+    const { root, home } = owned("replace")
+    await prepare({ home, root, remotes: ["read"] })
+    // Nothing but the generated entries is left behind: no partial or temp file
+    // survived the rename.
+    expect(readdirSync(home).sort()).toEqual(["config.toml", "prompts"])
+    expect(readdirSync(join(home, "prompts"))).toEqual(["opencode.md"])
+  })
+
+  test("a link planted at a generated filename is refused before anything is written", async () => {
+    const { root, home } = owned("linked-output")
+    await prepare({ home, root, remotes: ["read"] })
+    const elsewhere = tempDir()
+    const config = join(home, "config.toml")
+    unlinkSync(config)
+    symlinkSync(elsewhere, config, process.platform === "win32" ? "junction" : "dir")
+    await expect(prepare({ home, root, remotes: ["read"] })).rejects.toBeInstanceOf(UnsafeHomeError)
+    // The redirect target never received the generated config.
+    expect(readdirSync(elsewhere)).toHaveLength(0)
+  })
+
+  test("deletion refuses a redirected root", () => {
+    const real = tempDir()
+    writeFileSync(join(real, "keep.txt"), "keep", "utf8")
+    const alias = join(tempDir(), "alias")
+    symlinkSync(real, alias, process.platform === "win32" ? "junction" : "dir")
+    expect(() => removeHome(alias, join(alias, "h1"))).toThrow(UnsafeHomeError)
+    expect(existsSync(join(real, "keep.txt"))).toBe(true)
   })
 
   test("a configured log path must be absolute and inside the plugin data root", () => {

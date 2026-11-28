@@ -144,8 +144,10 @@ function powershell(): string | undefined {
 function snapshot(): ProcessEntry[] | undefined {
   const shell = powershell()
   if (!shell) return undefined
+  // Only the three properties the tree needs: the default property set drags
+  // `CommandLine` and friends through CIM, which costs seconds per teardown.
   const script =
-    "Get-CimInstance Win32_Process | ForEach-Object { " +
+    "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate | ForEach-Object { " +
     '"$($_.ProcessId)|$($_.ParentProcessId)|$(if ($_.CreationDate) { $_.CreationDate.ToFileTimeUtc() } else { 0 })" }'
   const result = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-Command", script], {
     windowsHide: true,
