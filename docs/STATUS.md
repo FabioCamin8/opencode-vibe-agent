@@ -68,8 +68,13 @@ don't leak to other sessions or ~/.vibe/config.toml. Models must NOT be hardcode
 Affects mission requirements: long-running tool, OpenCode permission prompts, OMO delegation (task), park-and-resume in general.
 Implementation of the ACP+MCP provider is PAUSED beyond PoC until resolved. Steps taken per mission §11: reproduced live; source-confirmed (programmatic-only MCP exposure + hardcoded 60 s program budget). Next: independent challenge of diagnosis (gpt-6.2-sol medium + opus-5-5 medium) and feasibility research of the official app-server client-tools path (600 s, tools/cancel, callId correlation) — then owner decision.
 
+## Council review of B1 (claude-opus-5-5 medium) — DONE 2026-11-28
+- Verdict: B1 diagnosis correct. Recommends (a) document the 60 s host-tool limit now + (e) upstream issue; rejects (b) deferred-result emulation and (d) ACP fs/terminal re-routing; (c) app-server only if research F shows client tools can be `direct` or run outside the program budget.
+- Extra risks raised: host tool calls are effects inside `run_typescript` programs (parking mid-program, 60 s clock keeps running, replay on resume is hard); one process per session vs Vibe rate limits; double permission prompts (Vibe tool_modes must auto-approve bridge tools so OpenCode stays the only gate); SPEC §7 `tool_timeout_sec` claim is wrong (the program budget wins).
+- [VERIFIED-SOURCE, orchestrator] App-server client tools are programmatic too: `ClientToolDefinitionParams` has no model_access field (vibe/app_server/_connection_protocol.py:53-58); `_runtime.py` ~1240-1260 builds `ClientToolDefinition` without it and requires a declared Agent Plugin, with no changes allowed while sessions are active; dataclass default `model_access="programmatic"` (vibe/app_server/_client_provided_tools.py:81). => option (c) most likely hits the same 60 s budget.
+
 ## In flight (2026-11-28)
 - Research F (Vibe glm-5-3-flash, thinking max): app-server client-tools feasibility -> docs/research/F-vibe-app-server.md
-- Oracle review (codex gpt-6.2-sol medium) and Council review (claude-opus-5-5 medium): challenge B1 diagnosis, choose resolution, review SPEC.
+- Oracle review (codex gpt-6.2-sol medium): challenge B1 diagnosis, choose resolution, review SPEC.
 ## Next action
 Integrate F + both reviews; escalate B1 to owner with options and recommendation (mission §11). No further allowance-consuming PoC runs until direction is chosen.
