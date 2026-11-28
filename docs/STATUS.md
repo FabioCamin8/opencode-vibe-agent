@@ -376,8 +376,135 @@ split, and `docs/SPEC.md` §6, §4.3, §9.5, §9.6 and §9.9 were updated for R1
 - Live gates W1–W8 are still unrun. The W6 packaged-host proof is now the **first** Phase 3 gate and the condition
   the README attaches to interactive approval.
 
+## Fix round 3 after the re-check of fix round 2 (2026-11-29)
+
+An independent re-check of fix round 2 (`docs/reviews/2026-11-29-oracle-recheck-fix2.md`) returned **NO-GO for live
+inference** and "go with conditions" for the fake-agent packaged-host proof: one blocker (the credential gate refused
+the official sign-in by construction), three majors (the abort case's UI *and* pending-API evidence, ingress location
+equality and the internal/external boundary, the join and permission admission) and two minors (no assertion
+`source`, masked cleanup failures), plus one nit (PLAN conflated the fake-agent proof with the live Vibe gates). R3,
+R5, R7 and R8 counted as resolved, R1, R2, R4 and R6 as partial. All seven remaining items are closed below. No
+dependency, flag, option or mode was added, no permission-rule evaluator was written, and CLI OIDC stays refused.
+
+### The credential route, verified in the pinned source
+
+A subscription user in Vibe 3.1.4 authenticates with a Vibe-scoped API key, so "refuse any `apiKey`" refused the
+documented login by construction:
+
+- `vibe/app_server/_account.py:72-86` — `# Vibe keys read the chat plan; billing names the same plans.` and
+  `_KEY_SCOPES = {AccountPlanKind.API: "workspace", AccountPlanKind.CHAT: "vibe", AccountPlanKind.MISTRAL_CODE:
+  "codestral"}`, preceded by `/whoami answers the plan type from the key scope, so the mapping is one-to-one.`
+- `vibe/app_server/_account.py:377-381` — `api_key_view = (None if api_key is None else
+  AccountApiKeyView(preview=…, scope=_KEY_SCOPES[plan.kind], …))`; `:420` attaches `budget=_budget_view(reads)`.
+- `vibe/app_server/_account.py:456-467` — `_budget_view(…)` builds `payg_enabled=bool(payg)` from
+  `/v1/billing/budget`, and `models.py:126-127` states the consequence: `# Usage past 100% is billed instead of
+  paused.`
+- The wire names: `vibe/app_server/_model.py:10-15` sets `alias_generator=to_camel, serialize_by_alias=True`, and
+  `vibe/acp/agent.py:1342-1343` answers `account/read` with `account.model_dump(mode="json")`, so the view arrives as
+  `plan.kind`, `apiKey.scope` and `budget.paygEnabled`.
+
+**Storage.** `vibe/setup/auth/api_key_persistence.py:217-247`, `persist_api_key`: `set_api_key_in_keyring(env_key,
+api_key)` (`:233`); only when the keyring raises does it fall back to `_save_api_key_to_env_file` (`:236`), and on
+success it deletes any plaintext copy (`:245-247`). The write is `vibe/utils/keyring.py:374-380`,
+`_set_password(_KEYRING_SERVICE, env_key, api_key)`, with `_KEYRING_SERVICE = "ai.mistral.vibe"` (`:21`) — the OS
+keyring, per user, outside `VIBE_HOME`.
+
+**Reading under our launcher.** `resolve_api_key_with_origin` (`vibe/utils/api_keys.py:101-127`):
+`env_value = os.environ.get(env_key)`, then `keyring_value = None if env_value else get_api_key_from_keyring(env_key)`
+(`:121`), which reads `keyring.get_password(service, username)` (`vibe/utils/keyring.py:183`, through
+`get_api_key_from_keyring` at `:242`). The plugin scrubs `MISTRAL_API_KEY` from the child environment, so `env_value`
+is empty and the keyring answers — the same path a plain `vibe` run takes with no key exported. The dotenv fallback
+cannot intercept it: `vibe/acp/entrypoint.py:122-123` calls `load_dotenv_values()`, whose file is
+`GLOBAL_ENV_FILE = GlobalPath(lambda: VIBE_HOME.path / ".env")` (`vibe/core/paths/_vibe_home.py:17`), i.e. *our*
+generated home, which refuses a `.env`; `~/.vibe/.env` is never read. **Limitation, stated rather than worked
+around:** a host whose OS keyring is unavailable has no usable credential under this launcher, because the only
+fallback Vibe has is a `.env` in a home we pin. The README says so; the gate reports the missing credential instead of
+inventing a route.
+
+### Per finding
+
+**1 (blocker, live) — the gate refused the official subscription login. FIXED.** `allowance()`
+(`src/acp/turn.ts:651-682`) now refuses exactly: a plan kind that is not `chat`; an `apiKey` view whose scope is not
+`vibe` (a `workspace` or `codestral` key, or a view with no scope); and `budget.paygEnabled === true`, with the owner
+constraint in the message — *pay-as-you-go is enabled on this Mistral account; v0.1.0 refuses to run so usage can
+never spill into paid billing*. An absent `apiKey` (a user token) and an absent budget are admitted; `status !==
+"ready"` is still refused in `account()` before it. Tests (`test/managed.test.ts`): Vibe-scoped key on the chat plan
+admitted; workspace-scoped key refused; Mistral Code key refused; key view without a scope refused; PAYG refused;
+absent budget admitted; PAYG off admitted; the six earlier fixtures unchanged. README: the auth section documents the
+keyring route and states what the gate verifies (plan family `chat` including the free tier, key scope `vibe`, no
+PAYG) and what it does not (the remaining allowance), and no longer claims that API keys are always refused.
+
+**2 (major) — the abort case must be proven on the visible card *and* the pending API. ADDRESSED AS A GATE
+CONDITION.** `docs/PLAN.md` Phase 3 step 0 is the packaged-host W6 proof with the fake agent, and its criteria require
+that the prompt disappears from the UI **and** from the host's pending-approval API, that the assertion finalizer has
+run, that a late reply grants nothing and that no approval is saved. The proof has **not** run; the README still calls
+interactive approval unproven.
+
+**3 (major) — location and scope. FIXED.** Ingress requires canonical equality of the host location and the session's
+directory (realpath, case-folded on Windows: `sameLocation`, `src/plugin.ts:347-348`), in addition to the workspace-id
+equality it already had, and refuses a host that reports no directory (`src/plugin.ts:291-310`). The
+internal/external boundary is now the host's project root *or* the session directory, as native OpenCode does
+(`packages/core/src/file-access.ts:218-225`: cwd **or** worktree): `boundary` (`src/acp/permission.ts:179-186`),
+applied at `:304-311`, with the resource still relative to the session directory and a volume root skipped. The root
+travels on the binding (`TurnBinding.root`, `src/plugin.ts:331-345`); without one the location stays the whole
+boundary, which is the stricter direction and is documented as the difference from native for a nested cwd. Tests:
+`test/plugin.test.ts` "a session in another directory is refused, whatever the workspace says", "the same directory
+reached by another spelling is admitted", "the host's project root travels with the binding";
+`test/permission.test.ts` "the internal boundary" — nested-cwd sibling internal and external without the root, a file
+outside both still external, a volume root never a boundary.
+
+**4 (major) — join and permission admission. FIXED.** `joinFibers` (`src/acp/turn.ts:896-900`) closes admission in
+the same tick, creates the drain once (`drain`, `:903-907`) and returns that one promise, so every terminal caller
+awaits the same finalizers; `fence` (`:916-919`) is memoised against `stopping` (`:922-930`), so a second stop awaits
+the first instead of returning. Permission admission opens only after the policy checks and the durable marker
+(`:371-375`) and is closed for good by the first drain or fence (`:837`). Test: `test/teardown.test.ts` "an abort and
+a prompt failure share one join and wait for its delayed finalizer" — the fake gained `backgroundPermission` (an ask
+that is not awaited) and `failPrompt` (an error for the in-flight prompt), so the prompt fails *inside* the drain
+window; against the previous non-memoised join the turn settles with the finalizer not yet run, and the test fails.
+
+**5 (minor) — no assertion `source`. DOCUMENTED, NOT INVENTED.** `AssertInput.source` is `{type: "tool", messageID,
+id}` in `@opencode/plugin` 2.4.2, and nothing truthful fills it here: `LanguageModelV3CallOptions` carries the prompt,
+the sampling options, tools, headers and provider options — no message or tool-call id — and `model.request` carries
+`sessionID`, `agent`, `model`, `kind`, `baseURL` and `headers`. Vibe's `toolCallId` is not an OpenCode call, so naming
+it would point the host at a call that does not exist. Assertions stay session-grouped, with the reason at
+`src/acp/turn.ts:856-861` and a README limitation ("Approval feedback is grouped by session, not by message").
+
+**6 (minor) — masked cleanup failures. FIXED.** Discovery closes exactly once, on every exit, through `closed()`
+(`src/catalog.ts:128-142`): a throwing close, an unproven close and an absent teardown report are all errors, and the
+catalogue is returned only through that close (`:100-111`) — a `throw` in the `finally` overrides the return. The
+utility turn no longer keeps an unconfirmed teardown only when it has no failure of its own
+(`src/acp/turn.ts:467-478`), and the primary path does the same (`:388-400`). Both use `withCleanup`
+(`src/runtime/cleanup.ts:12-24`): the original failure keeps its type and message and carries the cleanup as its
+`cause`; an error that cannot carry a cause becomes an `AggregateError` that holds both. Tests:
+`test/catalog.test.ts` "a discovery failure keeps its own error and carries the cleanup failure";
+`test/teardown.test.ts` "a utility turn with its own failure keeps it and attaches the teardown", "a utility turn
+cannot return a result without a proven teardown", and "the cleanup record" (three cases).
+
+**7 (nit) — PLAN. FIXED.** `docs/PLAN.md` Phase 3 now has "Step 0: the W6 packaged-host proof — no Vibe, no
+inference" as its own step, ahead of every Vibe gate, with the criteria listed: allow/deny/ask for read and edit; both
+stages of an external-file authorisation; the distinct-location refusal and the project-root mapping; parallel
+prompts; abort while asking; a late reply granting nothing; no approval saved; no surviving child.
+
+### Verification
+
+- `bun test`: 188 pass, 3 platform skips, 0 fail (was 168 / 3). `bunx tsc --noEmit`: clean.
+- Metrics, same counting as the earlier rounds (every line of every `.ts` file, comments included):
+  | | after fix round 2 | after fix round 3 |
+  | --- | --- | --- |
+  | production | 3,689 LOC / 14 files | 3,912 LOC / 15 files |
+  | tests | 3,458 LOC / 17 files | 3,819 LOC / 17 files |
+  | runtime deps | 4 | 4 (`@agentclientprotocol/sdk`, `@ai-sdk/provider`, `@opencode/plugin`, `effect`) |
+  | dev deps | 2 | 2 (`@types/bun`, `@types/node`) |
+- `docs/SPEC.md` §9 item 9 was corrected to the gate that exists (a `vibe`-scoped key or a user token, no PAYG); it
+  encoded the same error as the code. Owner acknowledgement of that §9 wording is owed before the spec is cited as
+  binding again.
+- No dependency, flag, option or mode was added. Nothing was published or tagged, no `vibe-acp`, OpenCode or model was
+  run, `~/.vibe`, the T3 state and `~/.t3/ORCHESTRATION.md` were not touched, and no credential is in any file.
+- Live gates W1–W8 are still unrun. The fake-agent packaged-host proof is Phase 3 step 0 and the condition the README
+  attaches to interactive approval.
+
 ## Next action
-Run the W6 packaged-host proof as the first Phase 3 gate: a fake ACP agent inside a packaged OpenCode on Windows 11,
-no inference — stop while asking removes the UI request, parallel approvals are handled, a late reply reaches no
-Vibe process, no save is persisted, and the finalizer runs on every terminal path. Then the remaining W6/W7 items and
-W1–W5, W8. Nothing is published before owner acceptance.
+Run Phase 3 step 0 - the fake-agent packaged-host W6 proof, no Vibe and no inference - against the criteria above, then
+the remaining W6/W7 items on the pinned Vibe and W1-W5, W8. Live inference stays NO-GO until the credential route is
+confirmed on the owner's machine: one `vibe --setup` sign-in, then one turn whose `account/read` reports plan kind
+`chat`, a `vibe`-scoped key and no PAYG. Nothing is published before owner acceptance.
