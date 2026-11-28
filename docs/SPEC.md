@@ -96,13 +96,17 @@ permission = "never"
 permission = "always"
 ```
 The exact keys are checked against `vibe_schema.py` by the implementation and by gate G5; an unknown key that Vibe rejects or
-ignores is a gate failure, not a silent drop. **The primary native-shell control is catalogue exclusion** (`enabled_tools` excludes
-every shell source, so the Rust mode is `deny` before any allowlist resolver runs; Oracle review 4 #11, Paladin boundary checks).
+ignores is a gate failure, not a silent drop. **Native denial is a call-time refusal** (`enabled_tools` excludes every native
+source and each listed builtin has `permission = "never"`; Oracle review 4 #11, Paladin boundary checks). Gate G5 on 3.1.4
+showed that exclusion does not hide the Rust builtins: `bash`, `read_file`, `write_file`, `edit` and `skill` stay offered to the
+model, and to programs as `file_system.*`. Every call, direct or programmatic, was refused with
+`approvalSource: "never"` before any allowlist resolver or permission request ([G5 evidence](gates/G5.md)).
 A `[tools.bash] allowlist` is not written: Vibe's migration refills an explicit empty list and the default allowlist applies
 when the key is absent, so it is never relied on. `auto_compact_threshold` is best-effort (model thresholds and clamps win);
 we do not claim OpenCode always compacts first.
-- Filesystem builtins stay model-visible (#1552) and are refused at call time ("Tool call denied by permission policy.",
-  `permission_denied`). Vibe app tools and other catalogue tools are filtered out entirely.
+- Native builtins stay model-visible (#1552) and are refused at call time (observed on 3.1.4: "Tool execution denied by
+  approval policy", `tool_denied`, `retryable: false`, no `session/request_permission`). Vibe app tools and other catalogue
+  tools are filtered out entirely.
 - Project overrides: the session cwd is never trusted, so `<cwd>/.vibe/config.toml`, project prompts/skills/agents/tools and
   AGENTS.md are not loaded; `include_project_context = false` is additional. Organisation/admin-enforced Vibe settings sit above
   local config and are **not** overridden by us; G5 checks the effective behaviour and a conflicting effective policy is a refusal.

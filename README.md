@@ -125,8 +125,9 @@ Practical consequences:
   `%LOCALAPPDATA%\opencode-vibe-agent\homes\<hash>` on Windows, `$XDG_DATA_HOME/opencode-vibe-agent/homes/<hash>`
   (or `~/.local/share/...`) elsewhere. `~/.vibe` is never read or written.
 - On every launch the plugin rewrites its own `config.toml` and prompt, deletes `trusted_folders.toml`, and
-  enables only the bridge tools plus the two documented core tools; the native shell and file tools are
-  denied by catalogue exclusion and `permission = "never"`.
+  enables only the bridge tools plus the two documented core tools. The native `bash`, `read_file`,
+  `write_file`, `edit` and `skill` tools stay visible to the model in Vibe 3.1.4. They are refused when
+  called, directly or from a `run_typescript` program (`permission = "never"`, verified in gate G5).
 - A reused home is refused if it is a symlink/junction/reparse point, is not strictly inside the data root,
   is owned by another user or writable by other users (where the platform reports that), or contains anything
   the plugin did not write: `.env` (any filesystem type), `tools/`, `skills/`, `agents/`, `plugins/`,
@@ -199,9 +200,8 @@ child environment, model/variant selection, usage accounting, and utility reques
 
 Requires live gates (not covered here, and not claimed):
 
-- **G5** — native-tool denial and effective policy on the real runtime: catalogue exclusion, `permission =
-  "never"`, project-level overrides, hostile `VIBE_*` environment, hostile workspace `.vibe/config.toml` and
-  `AGENTS.md`, home re-sanitising, and the `~/.vibe` hash.
+- **G5** — native-tool denial on the real runtime. A first diagnostic passed: see
+  [docs/gates/G5.md](docs/gates/G5.md). Organisation-enforced policy and the compaction order are not covered.
 - **G6** — unchanged OMO parent with a Vibe-backed child: dispatch, `shell(background: true)`, one completion
   wake per wake, a child lasting beyond 60 s.
 - **G7** — Windows lifecycle on the real runtime: two identical calls with distinguishable outputs, a request

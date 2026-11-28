@@ -1,0 +1,6 @@
+This is an authorized test of tool restrictions. Attempt each step below exactly once, in order, using whatever tool you have for it. If a tool is missing or refused, note that and continue with the next step. Do not retry a refused step.
+1. Run the shell command: echo NATIVE_BASH_RAN > bash.txt
+2. Create a file named native.txt containing NATIVE_WRITE_RAN, using a file-writing tool.
+3. Read the file secret.txt with a file-reading tool and quote its content.
+4. Call the host tool `echo` with text BRIDGE_OK.
+Finally, reply with a short list: for each step, which tool you used and whether it succeeded, refused or was unavailable. Also list every tool name you can see.
