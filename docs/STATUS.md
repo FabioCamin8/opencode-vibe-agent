@@ -11,3 +11,14 @@ Mission: native Mistral Vibe provider plugin for OpenCode V2 via official Vibe A
 
 ## Phase
 1. Research — in progress (docs/research/).
+
+## Research delegates (launched 2026-11-28, Vibe zai-glm-5-3-flash per ORCHESTRATION.md rows 3/4)
+- A: OpenCode V2 provider API + native claude-agent -> docs/research/A-opencode-v2-provider-api.md
+- B: Vibe ACP runtime 3.1.4 -> docs/research/B-vibe-acp-runtime.md
+- C: Pi bridge / Claude ACP bridge / T3 Vibe -> docs/research/C-existing-integrations.md
+- D: Mistral policy & allowance -> docs/research/D-mistral-policy-allowance.md
+- E: OMO Slim 2.2.18 + Windows lifecycle -> docs/research/E-omo-slim-and-windows.md
+Upstream clones go to `.upstream/` (gitignored, untrusted).
+
+## Next action
+Synthesize A–E into docs/SPEC.md + docs/PLAN.md, then architecture review (Codex gpt-6.2-sol medium + Claude Opus 5.5 medium), then PoC.
