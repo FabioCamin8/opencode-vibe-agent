@@ -3,9 +3,11 @@
 // Registers provider `vibe-agent`, supplies its LanguageModelV3 through the
 // `aisdk` `sdk` hook, sets the request-kind header, flags tool errors for the
 // rebuilt history, disables OpenCode retries (as claude-agent does), and stops
-// every child on dispose.
+// every child it owns on dispose.
 
 import { Model, Plugin, Provider } from "@opencode/plugin"
+import { randomUUID } from "node:crypto"
+import { join } from "node:path"
 import {
   KIND_HEADER,
   PACKAGE_NAME,
@@ -18,8 +20,7 @@ import { VibeLanguageModel } from "./model/language-model.ts"
 import { Sessions } from "./acp/sessions.ts"
 import { discover, type CatalogModel } from "./catalog.ts"
 import { locate } from "./runtime/locate.ts"
-import { homesRoot } from "./runtime/home.ts"
-import { join } from "node:path"
+import { homesRoot, validateLogPath } from "./runtime/home.ts"
 import { make as makeRecords, type Storage } from "./sync/record.ts"
 import { makeLog } from "./log.ts"
 
@@ -33,21 +34,29 @@ interface CatalogCache {
 export default Plugin.define({
   id: "opencode.vibe-agent",
   async setup(ctx) {
-    const log = makeLog({ path: stringOption(ctx.options.logPath) })
+    // Diagnostics are off unless a log path is configured, and an unusable path
+    // fails loudly instead of writing somewhere the user did not mean.
+    const logPath = stringOption(ctx.options.logPath)
+    const log = makeLog(logPath === undefined ? {} : { path: validateLogPath(logPath) })
     const binary = locate({ binary: stringOption(ctx.options.binary) })
     if (!binary) {
-      log("warn", "vibe.binary.missing", { hint: "set the plugin option `binary` or VIBE_ACP_PATH" })
+      log("warn", "vibe.binary.missing", {
+        hint: "set the plugin option `binary` to an absolute path, or VIBE_ACP_PATH",
+      })
     }
     const args = argsOption(ctx.options.args)
     const records = makeRecords(ctx.storage as unknown as Storage)
+    const root = homesRoot(process.env)
+    const owner = `setup:${randomUUID()}`
     const sessions = new Sessions({
       binary,
       ...(args ? { args } : {}),
       env: process.env,
       cwd: ctx.location.directory,
-      homesRoot: homesRoot(process.env),
+      homesRoot: root,
       records,
       log,
+      owner,
     })
 
     const cached = await readCache(ctx.storage)
@@ -88,7 +97,9 @@ export default Plugin.define({
       "context",
       (event) => {
         // Preserve the error/abort status the AI SDK would flatten to text; the
-        // rebuilt history renders it as data (SPEC §7.6.4).
+        // rebuilt history renders it as data (SPEC §7.6.4). The provider's own
+        // metadata namespace is merged, never replaced (Oracle review 4,
+        // public-interface paragraph).
         for (const message of event.messages as unknown as Array<{
           role?: string
           content?: unknown
@@ -102,9 +113,11 @@ export default Plugin.define({
             if (part.type !== "tool-result") continue
             if (part.result?.type !== "error") continue
             const value = part.result.value as { error?: { type?: string } } | undefined
+            const existing = part.providerMetadata?.[PROVIDER_ID] ?? {}
             part.providerMetadata = {
               ...part.providerMetadata,
               [PROVIDER_ID]: {
+                ...existing,
                 toolError: true,
                 toolAborted: value?.error?.type === "aborted",
               },
@@ -143,16 +156,20 @@ export default Plugin.define({
       }
     })()
 
+    // A refresh that starts after teardown must not spawn a child.
+    let disposed = false
     const refresh = async () => {
-      if (!binary) return
+      if (!binary || disposed) return
       try {
         const discovered = await discover({
           binary,
           ...(args ? { args } : {}),
-          home: join(homesRoot(process.env), "discovery"),
+          home: join(root, "discovery"),
+          root,
           env: process.env,
           log,
         })
+        if (disposed) return
         if (discovered.length === 0) return
         if (JSON.stringify(discovered) === JSON.stringify(catalog)) return
         catalog = discovered
@@ -165,6 +182,7 @@ export default Plugin.define({
     if (!cached || Date.now() - cached.fetched > 6 * 60 * 60 * 1000) void refresh()
 
     return async () => {
+      disposed = true
       subscription.abort()
       await sessions.dispose()
     }
@@ -176,7 +194,8 @@ function modelInfo(model: CatalogModel): Model.Info {
   return {
     ...defaults,
     name: model.name,
-    // Vibe offers text prompts; attachments are not forwarded yet.
+    // Vibe offers text prompts; attachments are not forwarded and their content
+    // never reaches the model (SPEC §5, §8; README).
     capabilities: { ...defaults.capabilities, tools: true, input: ["text"], output: ["text"] },
     // ACP publishes no context window; `usage_update.size` is the compaction
     // budget (P2), not the raw window, so this stays OpenCode's default.

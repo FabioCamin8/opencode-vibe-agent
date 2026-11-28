@@ -3,30 +3,27 @@
 //
 // Fencing — closing admission, cancelling, retiring a route — happens
 // synchronously before the session lock is taken, so a stop can never wait on a
-// step that is waiting on the stop. Everything that decides execution runs
-// under the lock.
+// step that is waiting on the stop. Every generation is registered as current
+// before its first await, so a stop that arrives during startup fences that
+// generation instead of racing into the next one (Oracle review 4, Blocker 4/5).
+// Callbacks are bound to the generation they were created for; nothing looks up
+// "whatever is current" when a late event arrives.
 
 import { randomUUID } from "node:crypto"
 import { join } from "node:path"
 import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt } from "@ai-sdk/provider"
-import { AcpClient, type PermissionToolCall, type PromptResponse } from "./client.ts"
+import { AcpClient, type ConfigOption, type PromptResponse } from "./client.ts"
 import type { Log } from "../log.ts"
-import { CANCELLED_MESSAGE, TOOL_ROUTE_PREFIX } from "../config.ts"
+import { CANCELLED_MESSAGE } from "../config.ts"
 import type { SessionKind } from "../config.ts"
 import { hash, hashes, systemText } from "../sync/fingerprint.ts"
 import type { Entry as RecordEntry, Records } from "../sync/record.ts"
 import { decide } from "../sync/decide.ts"
-import { catchUp, reconciliation, render, systemBlock, type TextBlock } from "../model/prompt.ts"
-import { ZERO, delta, readUsage, type TurnEvent } from "../model/convert.ts"
-import { make as table, type Interface as Table, type Invocation, type Outcome } from "../bridge/invocations.ts"
+import { catchUp, checkpoint, reconciliation, render, systemBlock, type TextBlock } from "../model/prompt.ts"
+import { ZERO, delta, readUsage, type FinishReason, type TurnEvent, type UsageSnapshot } from "../model/convert.ts"
+import { make as table, type Interface as Table, type Invocation, type Outcome, type State } from "../bridge/invocations.ts"
 import { outcome as toOutcome } from "../bridge/result.ts"
-import {
-  publish,
-  routeOf,
-  start as startBridge,
-  type Bridge,
-  type PublishedTool,
-} from "../bridge/server.ts"
+import { start as startBridge, publish, type Bridge, type PublishedTool } from "../bridge/server.ts"
 import { childEnv, homeID, homePath, prepare, removeHome } from "../runtime/home.ts"
 import { stopAll } from "../runtime/process.ts"
 
@@ -51,9 +48,15 @@ export interface SessionsOptions {
   readonly log: Log
   /** How long a cancelled Vibe prompt may take before its process is stopped. */
   readonly drainTimeoutMs?: number
+  /** The setup that owns every child this instance spawns. */
+  readonly owner?: string
 }
 
 const DEFAULT_DRAIN_MS = 15_000
+/** Answer for a parked request whose generation ended without a user stop. */
+const RELEASED_MESSAGE = "This Vibe generation ended before the host answered."
+/** States that can still be resolved by a host result. */
+const OPEN: ReadonlySet<State> = new Set<State>(["received", "frozen", "emitted", "committed"])
 
 type Settled =
   | { readonly status: "done"; readonly response: PromptResponse }
@@ -65,30 +68,46 @@ interface Turn {
   pending: string[]
 }
 
-interface Live {
-  readonly id: string
-  readonly token: string
-  readonly bridge: Bridge
-  readonly client: AcpClient
-  readonly tools: readonly PublishedTool[]
-  readonly toolsHash: string
-  acpSessionID: string
-  status: "live" | "quarantined" | "retired"
+class Live {
+  bridge?: Bridge
+  client?: AcpClient
+  acpSessionID = ""
+  status: "live" | "quarantined" | "retired" = "live"
   /** Text and reasoning are forwarded only while this is true. */
-  text: boolean
-  cancelling: boolean
-  closed: boolean
+  text = false
+  cancelling = false
+  closed = false
+  config: readonly ConfigOption[] = []
   model?: string
   thinking?: string
-  usage: { input: number; cached: number; output: number; total: number }
+  /** Cumulative usage Vibe reported for this session. */
+  usage: UsageSnapshot = { ...ZERO }
+  /** Cumulative usage already reported to OpenCode. */
+  debited: UsageSnapshot = { ...ZERO }
   turn?: Turn
+
+  constructor(
+    readonly id: string,
+    readonly token: string,
+    readonly tools: readonly PublishedTool[],
+    readonly toolsHash: string,
+  ) {}
 }
 
 type Decision = { readonly kind: "fresh" | "changed" | "continue" | "catch-up"; readonly start: number }
+type Mode = "resident" | "loaded" | "new"
+
+interface Utility {
+  readonly home: string
+  readonly routes: Map<string, (update: Record<string, unknown>) => void>
+  client?: AcpClient
+  starting?: Promise<AcpClient>
+}
 
 export class Sessions {
   private readonly entries = new Map<string, Entry>()
-  private utility?: { client: AcpClient; home: string }
+  private utility?: Utility
+  private disposed = false
 
   constructor(private readonly options: SessionsOptions) {}
 
@@ -108,10 +127,15 @@ export class Sessions {
   async stop(sessionID: string, reason: string): Promise<void> {
     const entry = this.entries.get(sessionID)
     if (!entry) return
-    this.fence(entry, reason)
+    // The event belongs to the generation current when it was issued, never to
+    // whatever exists when the queued cleanup finally runs.
+    const target = entry.live?.id
+    this.fence(entry, reason, target)
     await entry.lock.run(async () => {
+      if (target !== undefined && entry.live && entry.live.id !== target) return
       await this.closeLive(entry, CANCELLED_MESSAGE)
       this.forgetRecovery(entry)
+      await this.persist(entry)
     })
   }
 
@@ -121,6 +145,7 @@ export class Sessions {
     status?: "live" | "quarantined" | "retired"
     parked: boolean
     pending: Array<{ id: string; tool: string; state: string }>
+    unsettled: boolean
   } | undefined {
     const entry = this.entries.get(sessionID)
     if (!entry) return undefined
@@ -130,45 +155,50 @@ export class Sessions {
       pending: entry.table
         .pendingReconciliation()
         .map((invocation) => ({ id: invocation.id, tool: invocation.tool, state: invocation.state })),
+      unsettled: entry.table.unsettled(),
     }
   }
 
   async remove(sessionID: string): Promise<void> {
     await this.stop(sessionID, "session deleted")
     const entry = this.entries.get(sessionID)
-    if (entry) {
-      this.entries.delete(sessionID)
-      try {
-        removeHome(entry.home)
-      } catch (error) {
-        this.log("warn", "home.remove.failed", { sessionID, error: String(error) })
-      }
+    this.entries.delete(sessionID)
+    // A deleted session that this setup never opened still has a home on disk.
+    const home = entry?.home ?? homePath(sessionID, this.options.homesRoot)
+    try {
+      removeHome(this.options.homesRoot, home)
+    } catch (error) {
+      this.log("warn", "home.remove.failed", { sessionID, error: String(error) })
     }
     await this.options.records.remove(sessionID)
   }
 
   async dispose(): Promise<void> {
-    for (const sessionID of [...this.entries.keys()]) {
-      const entry = this.entries.get(sessionID)!
-      // An orderly shutdown is not a user stop: an idle, clean session keeps
-      // its clean boundary so the next instance may `session/load` (SPEC §7.6).
+    // Fence before taking any lock: a step parked on a prompt holds the lock,
+    // and only the fence can make that prompt return.
+    this.disposed = true
+    for (const entry of this.entries.values()) {
+      entry.disposed = true
+      this.fence(entry, "dispose")
+    }
+    for (const [sessionID, entry] of [...this.entries]) {
       await entry.lock.run(async () => {
         await this.closeLive(entry, undefined)
         await this.persist(entry)
       })
       this.entries.delete(sessionID)
     }
-    await stopAll()
     const utility = this.utility
     this.utility = undefined
     if (utility) {
-      await utility.client.close().catch(() => {})
+      await utility.client?.close().catch(() => {})
       try {
-        removeHome(utility.home)
+        removeHome(this.options.homesRoot, utility.home)
       } catch {
         // Best effort.
       }
     }
+    await stopAll(this.options.owner)
   }
 
   private entry(sessionID: string): Entry {
@@ -180,183 +210,304 @@ export class Sessions {
     return entry
   }
 
+  /** True while a generation is the current, unfenced, un-closed one. */
+  private current(entry: Entry, live: Live): boolean {
+    return (
+      entry.live === live &&
+      live.status === "live" &&
+      !live.closed &&
+      !entry.disposed &&
+      !this.disposed
+    )
+  }
+
+  /** The generation is current and its ACP connection has not ended. */
+  private still(entry: Entry, live: Live): boolean {
+    return this.current(entry, live) && live.client !== undefined && !live.client.ended
+  }
+
   // ---------------------------------------------------------------- primary
 
   private async turn(entry: Entry, request: RunRequest): Promise<void> {
-    await this.ensureRecord(entry)
-    const collected = collect(request.prompt)
-    for (const [id, outcome] of collected.results) entry.table.settle(id, outcome)
+    const abort = aborted(request.signal)
+    try {
+      await this.ensureRecord(entry)
+      const stopped = entry.takeStopped()
+      if (request.signal.aborted || entry.disposed) {
+        this.fence(entry, "aborted signal")
+        await this.closeLive(entry, CANCELLED_MESSAGE)
+        this.forgetRecovery(entry)
+        await this.persist(entry)
+        this.finish(request, "other", "cancelled")
+        return
+      }
 
-    const stopped = entry.takeStopped()
-    if (request.signal.aborted) {
-      this.fence(entry, "aborted signal")
-      await this.closeLive(entry, CANCELLED_MESSAGE)
-      this.forgetRecovery(entry)
-      return
-    }
+      const collected = collect(request.prompt, entry.table)
+      // A user stop and an interrupted tool both dominate: results are never
+      // released into a program the user stopped (SPEC §7.8).
+      const rebuild = stopped || collected.aborted
+      if (!rebuild) for (const [id, outcome] of collected.results) entry.table.settle(id, outcome)
+      if (rebuild) {
+        this.fence(entry, stopped ? "user stop" : "tool aborted")
+        await this.closeLive(entry, CANCELLED_MESSAGE)
+        this.forgetRecovery(entry)
+      }
 
-    const live = entry.live
-    if (live && (live.status !== "live" || live.client.ended)) {
-      await this.closeLive(entry, undefined)
-    }
+      // A changed tool set restarts the process at a clean boundary (SPEC §7.1).
+      const toolsHash = toolsHashOf(request.tools)
+      const current = entry.live
+      if (current && (!this.still(entry, current) || current.toolsHash !== toolsHash)) {
+        await this.closeLive(entry, undefined)
+      }
 
-    if (!stopped) {
-      const pending = entry.table.pendingReconciliation()
-      if (pending.length > 0) return this.reconcile(entry, request, pending)
-    }
+      if (!rebuild) {
+        const pending = entry.table.pendingReconciliation()
+        if (pending.length > 0) return await this.reconcile(entry, request, pending, abort)
+      }
 
-    const current = entry.live
-    if (current?.turn?.parked) {
-      const missing = current.turn.pending.filter((id) => !collected.results.has(id))
-      if (missing.length > 0 || collected.aborted) {
+      // Reuse, reload and replacement are decided from the sync decision and the
+      // generation's identity before anything is fed to it: history edits, a
+      // changed system prompt and a changed tool set all replace, never extend,
+      // the stale transcript (Oracle review 4, Major 6).
+      const system = systemText(request.prompt)
+      const systemChanged = entry.record?.systemHash !== (system ? hash(system) : undefined)
+      const decision: Decision = rebuild ? { kind: "fresh", start: 0 } : decide(request.prompt, entry.record)
+      const reusable =
+        !rebuild &&
+        !systemChanged &&
+        decision.kind !== "fresh" &&
+        decision.kind !== "changed" &&
+        (entry.live?.toolsHash === undefined || entry.live.toolsHash === toolsHash)
+
+      const parked = entry.live
+      if (reusable && parked?.turn?.parked) {
+        const missing = parked.turn.pending.filter((id) => !collected.results.has(id))
+        if (missing.length === 0) {
+          if (entry.record) entry.record.groups = hashes(request.prompt)
+          await this.step(entry, parked, request, abort)
+          return
+        }
         this.log("warn", "turn.cannot-continue", { sessionID: entry.id, missing })
         await this.closeLive(entry, undefined)
-      } else {
-        // The parked program already has its results through the bridge.
-        if (entry.record) entry.record.groups = hashes(request.prompt)
-        await this.readStep(entry, current, request)
-        return this.persist(entry)
+        const pending = entry.table.pendingReconciliation()
+        if (pending.length > 0) return await this.reconcile(entry, request, pending, abort)
       }
-    }
 
-    // A user stop suppresses recovery and rebuilds from OpenCode history.
-    const decision: Decision = stopped ? { kind: "fresh", start: 0 } : decide(request.prompt, entry.record)
-    const opened = await this.open(
-      entry,
-      request,
-      !stopped && !collected.aborted && decision.kind !== "fresh" && decision.kind !== "changed",
-    )
-    const effective: Decision = opened.loaded ? decision : { kind: "fresh", start: 0 }
-    const blocks = this.blocks(entry, request, effective, undefined)
-    await this.startPrompt(opened.live, blocks)
-    this.recordPrompt(entry, request, opened.live)
-    await this.readStep(entry, opened.live, request)
-    await this.persist(entry)
+      const reuse = reusable
+      let session: Live | undefined
+      let mode: Mode = "new"
+      const resident = reuse ? entry.live : undefined
+      if (resident && resident.toolsHash === toolsHash) {
+        await this.applyControls(resident, request.model, request.thinking)
+        if (this.still(entry, resident)) {
+          session = resident
+          mode = "resident"
+        } else {
+          await this.closeLive(entry, undefined)
+        }
+      }
+      if (!session) {
+        if (entry.live) await this.closeLive(entry, undefined)
+        const opened = await this.open(
+          entry,
+          request,
+          reuse && this.cleanBoundary(entry, toolsHash, system || undefined),
+          false,
+        )
+        if (!opened) {
+          this.finish(request, "other", "cancelled")
+          return
+        }
+        session = opened.live
+        mode = opened.loaded ? "loaded" : "new"
+      }
+
+      const blocks = this.blocks(entry, request, decision, mode, [])
+      if (blocks.length === 0) {
+        this.finish(request, "stop", "nothing_to_send")
+        return
+      }
+      if (abort.signal.aborted) {
+        this.fence(entry, "aborted signal")
+        await this.closeLive(entry, CANCELLED_MESSAGE)
+        this.forgetRecovery(entry)
+        await this.persist(entry)
+        this.finish(request, "other", "cancelled")
+        return
+      }
+      // Persist the dirty transition before a prompt can reach Vibe, so a hard
+      // exit cannot leave a clean record pointing at an interrupted transcript.
+      await this.markDirty(entry)
+      if (!this.still(entry, session)) {
+        this.finish(request, "other", "cancelled")
+        return
+      }
+      this.startPrompt(session, blocks)
+      this.recordPrompt(entry, request, session)
+      await this.persist(entry)
+      await this.step(entry, session, request, abort)
+    } finally {
+      abort.dispose()
+    }
   }
 
   /** A fresh Vibe session built from OpenCode history, with host outcomes as data. */
-  private async reconcile(entry: Entry, request: RunRequest, pending: readonly Invocation[]): Promise<void> {
+  private async reconcile(
+    entry: Entry,
+    request: RunRequest,
+    pending: readonly Invocation[],
+    abort: AbortView,
+  ): Promise<void> {
     await this.closeLive(entry, undefined)
-    const opened = await this.open(entry, request, false)
-    const blocks = this.blocks(entry, request, { kind: "fresh", start: 0 }, pending)
-    await this.startPrompt(opened.live, blocks)
+    const opened = await this.open(entry, request, false, false)
+    if (!opened) {
+      this.finish(request, "other", "cancelled")
+      return
+    }
+    const collected = collect(request.prompt, entry.table)
+    const entries = pending.map((invocation) => {
+      // OpenCode's committed result is authoritative; the journal keeps no
+      // outputs of its own (Paladin M4).
+      const outcome = collected.results.get(invocation.id) ?? invocation.outcome
+      return {
+        id: invocation.id,
+        tool: invocation.tool,
+        ...(outcome ? { outcome } : {}),
+      }
+    })
+    const blocks = this.blocks(entry, request, { kind: "fresh", start: 0 }, "new", entries)
+    await this.markDirty(entry)
+    if (abort.signal.aborted || !this.still(entry, opened.live)) {
+      await this.closeLive(entry, CANCELLED_MESSAGE)
+      this.forgetRecovery(entry)
+      await this.persist(entry)
+      this.finish(request, "other", "cancelled")
+      return
+    }
+    this.startPrompt(opened.live, blocks)
     this.recordPrompt(entry, request, opened.live)
+    // Accounted for only now that they reached the rebuilt transcript.
+    entry.table.markReported(pending.map((invocation) => invocation.id))
     this.log("info", "generation.reconciled", {
       sessionID: entry.id,
       generation: opened.live.id,
       invocations: pending.map((invocation) => `${invocation.tool}:${invocation.state}`),
     })
-    await this.readStep(entry, opened.live, request)
     await this.persist(entry)
+    await this.step(entry, opened.live, request, abort)
   }
 
+  /**
+   * Builds one generation. The live record is published before the first await
+   * so a stop during startup fences it; `undefined` means it was fenced.
+   */
   private async open(
     entry: Entry,
     request: RunRequest,
-    loadAllowed: boolean,
-  ): Promise<{ live: Live; loaded: boolean }> {
-    const toolsHash = hash(
-      request.tools.map((tool) => ({ name: tool.name, description: tool.description, schema: tool.inputSchema })),
-    )
-    const existing = entry.live
-    if (existing && (existing.client.ended || existing.status !== "live")) {
-      await this.closeLive(entry, undefined)
-    }
-    const current = entry.live
-    if (current) {
-      if (current.toolsHash !== toolsHash) {
-        // Vibe ignores tools/list_changed and keys permissions by name, so a
-        // changed tool set restarts at a clean boundary (SPEC §7.1).
-        if (entry.table.live()) {
-          this.log("warn", "tools.changed.mid-turn", { sessionID: entry.id })
-        } else {
-          await this.closeLive(entry, undefined)
-          return this.open(entry, request, loadAllowed)
-        }
-      } else {
-        await this.applyControls(current, request.model, request.thinking)
-        return { live: current, loaded: true }
-      }
-    }
-
+    mayLoad: boolean,
+    afterFailedLoad: boolean,
+  ): Promise<{ live: Live; loaded: boolean } | undefined> {
+    const toolsHash = toolsHashOf(request.tools)
     const generation = randomUUID()
     const token = randomUUID()
     entry.table.addGeneration(generation, token)
-    const tools = publish(request.tools)
-    await prepare({ home: entry.home, remotes: tools.map((tool) => tool.remote), log: this.log })
-    const bridge = await startBridge({ generation, token, tools: request.tools, table: entry.table, log: this.log })
-    const client = await AcpClient.start({
-      binary: this.options.binary ?? "",
-      ...(this.options.args ? { args: this.options.args } : {}),
-      cwd: this.options.cwd,
-      env: childEnv(this.options.env, entry.home),
-      log: this.log,
-      onUpdate: (notification) => this.update(entry, notification),
-      permission: (toolCall) => this.permission(entry, toolCall),
-    })
-    const live: Live = {
-      id: generation,
-      token,
-      bridge,
-      client,
-      tools,
-      toolsHash,
-      acpSessionID: "",
-      status: "live",
-      text: false,
-      cancelling: false,
-      closed: false,
-      usage: { ...ZERO },
-      model: request.model,
-      thinking: request.thinking,
-    }
-    let loadedSession = false
+    this.log.register?.(token)
+    const published = publish(request.tools)
+    const live = new Live(generation, token, published, toolsHash)
+    entry.live = live
     try {
-      await client.initialize()
-      const server = AcpClient.mcpServer(bridge.url, bridge.headers)
-      let loaded: string | undefined
+      await prepare({
+        home: entry.home,
+        root: this.options.homesRoot,
+        remotes: published.map((tool) => tool.remote),
+        log: this.log,
+      })
+      if (!this.current(entry, live)) return await this.abandon(entry, live)
+      live.bridge = await startBridge({
+        generation,
+        token,
+        tools: request.tools,
+        table: entry.table,
+        log: this.log,
+      })
+      if (!this.current(entry, live)) return await this.abandon(entry, live)
+      live.client = await AcpClient.start({
+        binary: this.options.binary ?? "",
+        ...(this.options.args ? { args: this.options.args } : {}),
+        ...(this.options.owner === undefined ? {} : { owner: this.options.owner }),
+        cwd: this.options.cwd,
+        env: childEnv(this.options.env, entry.home),
+        log: this.log,
+        onUpdate: (notification) => this.update(entry, live, notification),
+        onRetry: (params) => this.retried(entry, live, params),
+      })
+    } catch (error) {
+      await this.abandon(entry, live)
+      throw error
+    }
+    try {
+      await live.client.initialize()
+      if (!this.still(entry, live)) return await this.abandon(entry, live)
+      const server = AcpClient.mcpServer(live.bridge!.url, live.bridge!.headers)
+      let acpSessionID: string | undefined
+      let loaded = false
       const record = entry.record
-      const cleanBoundary =
-        loadAllowed &&
-        Boolean(record?.clean) &&
-        record?.toolsHash === toolsHash &&
-        !entry.table.live() &&
-        entry.table.pendingReconciliation().length === 0
-      if (record && cleanBoundary) {
+      if (record && mayLoad && this.cleanBoundary(entry, toolsHash, systemText(request.prompt) || undefined)) {
         try {
-          const response = await client.loadSession({
+          const response = await live.client.loadSession({
             sessionId: record.vibeSessionID,
             cwd: this.options.cwd,
             mcpServers: [server],
           })
-          loaded = response.sessionId
-          loadedSession = true
-          this.log("info", "vibe.session.loaded", { sessionID: entry.id, vibeSessionID: loaded })
+          acpSessionID = response.sessionId
+          live.config = response.configOptions ?? []
+          loaded = true
+          this.log("info", "vibe.session.loaded", { sessionID: entry.id, vibeSessionID: acpSessionID })
         } catch (error) {
           this.log("warn", "vibe.session.load.failed", { sessionID: entry.id, error: String(error) })
+          // A failed load does not guarantee a clean client: retire it before
+          // rebuilding rather than reusing a half-initialized generation.
+          await this.abandon(entry, live)
+          if (afterFailedLoad) return undefined
+          return await this.open(entry, request, false, true)
         }
       }
-      if (!loaded) {
-        const response = await client.newSession({ cwd: this.options.cwd, mcpServers: [server] })
-        loaded = response.sessionId
-        this.log("info", "vibe.session.new", { sessionID: entry.id, vibeSessionID: loaded })
+      if (!acpSessionID) {
+        const response = await live.client.newSession({ cwd: this.options.cwd, mcpServers: [server] })
+        acpSessionID = response.sessionId
+        live.config = response.configOptions ?? []
+        this.log("info", "vibe.session.new", { sessionID: entry.id, vibeSessionID: acpSessionID })
       }
-      live.acpSessionID = loaded
+      live.acpSessionID = acpSessionID
       live.text = true
+      // Controls are applied to the options ACP actually reported, so the very
+      // first primary request runs with the requested model and level.
       await this.applyControls(live, request.model, request.thinking)
+      if (!this.still(entry, live)) return await this.abandon(entry, live)
+      return { live, loaded }
     } catch (error) {
-      live.closed = true
-      await bridge.close().catch(() => {})
-      await client.close().catch(() => {})
+      await this.abandon(entry, live)
       throw error
     }
-    entry.live = live
-    return { live, loaded: loadedSession }
   }
 
-  private async startPrompt(live: Live, blocks: readonly TextBlock[]): Promise<void> {
+  private async abandon(entry: Entry, live: Live): Promise<undefined> {
+    if (entry.live === live) entry.live = undefined
+    live.closed = true
+    live.text = false
+    live.status = "retired"
+    entry.table.setStatus(live.id, "retired")
+    entry.table.releaseGeneration(live.id, RELEASED_MESSAGE)
+    await live.bridge?.close().catch(() => {})
+    await live.client?.close().catch(() => {})
+    return undefined
+  }
+
+  private startPrompt(live: Live, blocks: readonly TextBlock[]): void {
+    const client = live.client
+    if (!client) return
     live.text = true
-    const settled = live.client
+    const settled = client
       .prompt(live.acpSessionID, blocks as unknown as Array<Record<string, unknown>>)
       .then(
         (response): Settled => ({ status: "done", response }),
@@ -368,9 +519,14 @@ export class Sessions {
     live.turn = { settled, parked: false, pending: [] }
   }
 
-  private async readStep(entry: Entry, live: Live, request: RunRequest): Promise<void> {
+  private async step(entry: Entry, live: Live, request: RunRequest, abort: AbortView): Promise<void> {
+    await this.readStep(entry, live, request, abort)
+    await this.persist(entry)
+  }
+
+  private async readStep(entry: Entry, live: Live, request: RunRequest, abort: AbortView): Promise<void> {
     const emit = (event: TurnEvent) => {
-      if (live.status !== "live" && event.type !== "finish") return
+      if (!this.still(entry, live) && event.type !== "finish") return
       try {
         request.emit(event)
       } catch (error) {
@@ -378,25 +534,29 @@ export class Sessions {
       }
     }
     entry.emit = emit
-    const usageBefore = { ...live.usage }
-    entry.usageBaseline = usageBefore
-
     try {
       if (entry.table.hasReceived(live.id)) return await this.freeze(entry, live, emit)
 
-      const abort = aborted(request.signal)
       const winner = await Promise.race([
-        this.waitForWork(entry, live, abort.promise).then((kind) => ({ kind })),
+        this.waitForWork(entry, live, abort.promise).then((kind) =>
+          kind === "cohort" ? { kind: "cohort" as const } : { kind: "closed" as const },
+        ),
         live.turn!.settled.then((settled) => ({ kind: "prompt" as const, settled })),
         abort.promise.then(() => ({ kind: "aborted" as const })),
-      ]).finally(() => abort.dispose())
+      ])
 
       if (winner.kind === "cohort") return await this.freeze(entry, live, emit)
       if (winner.kind === "closed") {
-        // Vibe lost the turn or the generation was fenced; its cancelled finish
-        // is suppressed (SPEC §7.6.3).
-        emit({ type: "finish", reason: "stop", raw: "generation_closed" })
-        return
+        if (live.status !== "live" || live.closed || entry.disposed) {
+          // Fenced or quarantined: Vibe's cancelled finish is suppressed
+          // (SPEC §7.6.3).
+          emit({ type: "finish", reason: "stop", raw: "generation_closed" })
+          return
+        }
+        // The child died on its own: SPEC §10 makes the step fail, rather than
+        // appearing as a successful stop.
+        entry.recordClean = false
+        throw new Error("vibe-agent: the Vibe process exited during the turn")
       }
       if (winner.kind === "aborted") {
         this.fence(entry, "aborted signal")
@@ -405,7 +565,6 @@ export class Sessions {
         emit({ type: "finish", reason: "stop", raw: "cancelled" })
         return
       }
-      if (winner.kind !== "prompt") return
 
       const settled = winner.settled
       if (settled.status === "error") {
@@ -414,12 +573,13 @@ export class Sessions {
       }
       const stopReason = settled.response.stopReason ?? "end_turn"
       entry.recordClean = stopReason === "end_turn"
-      // Vibe's `usage_update` is the authoritative per-step accounting; the
-      // prompt response is a fallback for a turn that reported none (SPEC §10).
       const reported = usageOf(settled.response)
-      if (reported && live.usage.total === 0) live.usage = reported
-      const usage = delta(usageBefore, live.usage)
-      if (usage.inputTokens.total || usage.outputTokens.total) emit({ type: "usage", usage })
+      if (reported && !progressed(live.usage, live.debited)) {
+        // Nothing arrived through `usage_update`: the response is the fallback,
+        // and it is cumulative like the notifications.
+        live.usage = reported
+      }
+      this.reportUsage(live, emit)
       emit({
         type: "finish",
         reason: stopReason === "max_tokens" ? "length" : stopReason === "end_turn" ? "stop" : "other",
@@ -427,7 +587,6 @@ export class Sessions {
       })
     } finally {
       entry.emit = undefined
-      entry.usageBaseline = undefined
     }
   }
 
@@ -437,33 +596,57 @@ export class Sessions {
       emit({ type: "finish", reason: "stop", raw: "empty_cohort" })
       return
     }
+    const ids = cohort.map((invocation) => invocation.id)
+    // Usage accrues before the step parks, so it is debited here rather than
+    // being carried into the next step (Oracle review 4, Major 9).
+    this.reportUsage(live, emit)
     // Durable dispatch intent before a tool-call part leaves for OpenCode.
     await this.persist(entry)
+    if (!this.still(entry, live)) {
+      // The generation was fenced while the intent was written: nothing was
+      // handed to the host, so nothing may be reported as executed and no
+      // `tool-calls` finish may claim a cohort.
+      entry.table.reject(ids)
+      emit({ type: "finish", reason: "stop", raw: "generation_closed" })
+      return
+    }
+    entry.table.dispatch(ids)
     emit({
       type: "tool-calls",
-      calls: cohort.map((invocation) => ({ id: invocation.id, tool: invocation.tool, input: invocation.input })),
+      calls: cohort.map((invocation) => ({
+        id: invocation.id,
+        tool: invocation.tool,
+        input: invocation.input,
+      })),
     })
     emit({ type: "finish", reason: "tool-calls", raw: "tool_calls" })
     if (live.turn) {
       live.turn.parked = true
-      live.turn.pending = cohort.map((invocation) => invocation.id)
+      live.turn.pending = ids
     }
-    this.log("info", "cohort.frozen", {
-      sessionID: entry.id,
-      generation: live.id,
-      ids: cohort.map((invocation) => invocation.id),
-    })
+    this.log("info", "cohort.frozen", { sessionID: entry.id, generation: live.id, ids })
   }
 
-  private async waitForWork(
-    entry: Entry,
-    live: Live,
-    abort: Promise<void>,
-  ): Promise<"cohort" | "closed"> {
+  /** Emits the delta since the last debited snapshot. */
+  private reportUsage(live: Live, emit: (event: TurnEvent) => void): void {
+    const usage = delta(live.debited, live.usage)
+    live.debited = { ...live.usage }
+    if ((usage.inputTokens.total ?? 0) + (usage.outputTokens.total ?? 0) > 0) {
+      emit({ type: "usage", usage })
+    }
+  }
+
+  private async waitForWork(entry: Entry, live: Live, abort: Promise<void>): Promise<"cohort" | "closed"> {
     for (;;) {
-      if (live.status !== "live" || live.client.ended) return "closed"
+      if (live.status !== "live" || live.closed || entry.disposed) return "closed"
       if (entry.table.hasReceived(live.id)) return "cohort"
-      await Promise.race([entry.table.whenReceived(live.id), entry.table.whenChanged(), abort])
+      if (live.client?.ended) return "closed"
+      const wait = entry.table.startWait()
+      try {
+        await Promise.race([wait.promise, abort])
+      } finally {
+        wait.cancel()
+      }
     }
   }
 
@@ -474,18 +657,21 @@ export class Sessions {
    * generation is woken by the status change, so the lock is never held by the
    * stopping side.
    */
-  private fence(entry: Entry, reason: string): void {
-    entry.stopped = true
+  private fence(entry: Entry, reason: string, target?: string): void {
     const live = entry.live
+    if (target !== undefined && live && live.id !== target) return
+    entry.stopped = true
     if (!live) return
     if (live.status === "live") {
       live.status = "retired"
       this.log("info", "generation.fenced", { sessionID: entry.id, generation: live.id, reason })
-      void live.client.cancel(live.acpSessionID)
+      entry.table.setStatus(live.id, "retired")
       live.cancelling = true
+      void live.client?.cancel(live.acpSessionID)
+    } else {
+      entry.table.setStatus(live.id, live.status)
     }
     live.text = false
-    entry.table.setStatus(live.id, "retired")
   }
 
   /** A lost request quarantines its whole generation (SPEC §7.6). */
@@ -503,9 +689,12 @@ export class Sessions {
       invocation: invocation.id,
       tool: invocation.tool,
     })
-    void live.client.cancel(live.acpSessionID)
     live.cancelling = true
+    void live.client?.cancel(live.acpSessionID)
     void entry.lock.run(async () => {
+      // The cleanup belongs to the generation that was quarantined; a
+      // replacement built meanwhile is never touched.
+      if (entry.live !== live) return
       await this.closeLive(entry, undefined)
       // Reconciliation is the next legitimate request's job; never feed late
       // results into the old program.
@@ -513,7 +702,11 @@ export class Sessions {
     })
   }
 
-  /** Cancel, drain, settle parked requests, retire the route, stop the process. */
+  /**
+   * Cancel, drain, settle or release parked requests, retire the route, stop
+   * the process. `settleWith` is a user stop; without it the generation ended
+   * for another reason and unresolved outcomes stay eligible for reconciliation.
+   */
   private async closeLive(entry: Entry, settleWith: string | undefined): Promise<void> {
     const live = entry.live
     if (!live || live.closed) return
@@ -523,27 +716,57 @@ export class Sessions {
       live.status = "retired"
       entry.table.setStatus(live.id, "retired")
     }
-    if (!live.cancelling) {
+    if (live.client && !live.cancelling && live.acpSessionID) {
       live.cancelling = true
       await live.client.cancel(live.acpSessionID).catch(() => {})
     }
-    if (live.turn) {
-      const drained = await Promise.race([
-        live.turn.settled.then(() => true),
-        delay(this.options.drainTimeoutMs ?? DEFAULT_DRAIN_MS).then(() => false),
-      ])
-      if (!drained) this.log("warn", "vibe.drain.timeout", { sessionID: entry.id, generation: live.id })
+    if (live.turn && !(await this.drain(live))) {
+      this.log("warn", "vibe.drain.timeout", { sessionID: entry.id, generation: live.id })
     }
-    entry.table.cancelGeneration(live.id, settleWith ?? CANCELLED_MESSAGE)
+    if (settleWith) entry.table.cancelGeneration(live.id, settleWith)
+    else entry.table.releaseGeneration(live.id, RELEASED_MESSAGE)
     entry.table.setStatus(live.id, "retired")
-    await live.bridge.close().catch(() => {})
-    await live.client.close().catch(() => {})
-    entry.live = undefined
+    await live.bridge?.close().catch(() => {})
+    await live.client?.close().catch(() => {})
+    if (entry.live === live) entry.live = undefined
+  }
+
+  /** Bounded drain; the timer is always cleared. */
+  private async drain(live: Live): Promise<boolean> {
+    const turn = live.turn
+    if (!turn) return true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const budget = new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), this.options.drainTimeoutMs ?? DEFAULT_DRAIN_MS)
+        timer.unref?.()
+      })
+      return await Promise.race([turn.settled.then(() => true as const), budget])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
+  /** Waits for a request that was already cancelled, bounded and without throwing. */
+  private async bounded(value: Promise<unknown>): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        value.catch(() => {}),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, this.options.drainTimeoutMs ?? DEFAULT_DRAIN_MS)
+          timer.unref?.()
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
   }
 
   private forgetRecovery(entry: Entry): void {
     // A user stop suppresses automatic recovery even after a Vibe loss.
     for (const invocation of entry.table.pendingReconciliation()) entry.table.markReported([invocation.id])
+    entry.recordClean = false
     if (entry.record) entry.record.clean = false
   }
 
@@ -551,14 +774,32 @@ export class Sessions {
 
   private async ensureRecord(entry: Entry): Promise<void> {
     if (entry.record) return
-    entry.record = await this.options.records.get(entry.id)
+    const record = await this.options.records.get(entry.id)
+    entry.record = record
+    if (entry.hydrated) return
+    entry.hydrated = true
+    // Saved dispatch intent must be validated before any host result is used,
+    // and it invalidates a clean boundary recorded by another process.
+    entry.table.seed(Object.values(record?.invocations ?? {}))
+    if (record && Object.keys(record.invocations ?? {}).length > 0) record.clean = false
+  }
+
+  private async markDirty(entry: Entry): Promise<void> {
+    const record = entry.record
+    if (!record) return
+    entry.recordClean = false
+    if (record.clean !== false) {
+      record.clean = false
+      await this.persist(entry)
+    }
   }
 
   private async persist(entry: Entry): Promise<void> {
     const record = entry.record
     if (!record) return
     record.invocations = entry.table.snapshot()
-    record.clean = entry.recordClean && entry.table.pendingReconciliation().length === 0 && !entry.table.live()
+    record.clean =
+      entry.recordClean && entry.table.pendingReconciliation().length === 0 && !entry.table.unsettled()
     const live = entry.live
     if (live) {
       record.generation = live.id
@@ -566,30 +807,45 @@ export class Sessions {
     }
     record.homeID = homeID(entry.id)
     await this.options.records.set(entry.id, record)
+    // Terminal records that no reconciliation needs are dropped only after a
+    // durable write, so the journal cannot grow for the whole session.
+    if (record.clean) {
+      entry.table.prune()
+      record.invocations = entry.table.snapshot()
+    }
+  }
+
+  private cleanBoundary(entry: Entry, toolsHash: string, system: string | undefined): boolean {
+    const record = entry.record
+    return (
+      Boolean(record?.clean) &&
+      record?.toolsHash === toolsHash &&
+      record?.systemHash === (system ? hash(system) : undefined) &&
+      !entry.table.unsettled() &&
+      entry.table.pendingReconciliation().length === 0
+    )
   }
 
   private blocks(
     entry: Entry,
     request: RunRequest,
     decision: Decision,
-    reconciliationSet: readonly Invocation[] | undefined,
+    mode: Mode,
+    reconciliationSet: readonly { id: string; tool: string; outcome?: Outcome }[],
   ): TextBlock[] {
     const blocks: TextBlock[] = []
     const system = systemText(request.prompt)
-    if (system && entry.record?.systemHash !== hash(system)) blocks.push(systemBlock(system))
-    if (reconciliationSet && reconciliationSet.length > 0) {
-      blocks.push(
-        reconciliation(
-          reconciliationSet.map((invocation) => ({
-            id: invocation.id,
-            tool: invocation.tool,
-            ...(invocation.outcome ? { outcome: invocation.outcome } : {}),
-          })),
-        ),
-      )
+    if (system && (mode === "new" || entry.record?.systemHash !== hash(system))) {
+      blocks.push(systemBlock(system))
     }
-    if (decision.kind === "fresh" || decision.kind === "changed") blocks.push(...render(request.prompt))
-    else blocks.push(...catchUp(request.prompt, decision.start))
+    if (reconciliationSet.length > 0) blocks.push(reconciliation(reconciliationSet))
+    if (mode === "new" || decision.kind === "fresh" || decision.kind === "changed") {
+      // A fresh transcript always carries the current instructions and the
+      // whole visible history as a tagged checkpoint (Oracle review 4, Major 6).
+      blocks.push(...checkpoint(request.prompt))
+    } else {
+      blocks.push(...catchUp(request.prompt, decision.start))
+    }
     return blocks
   }
 
@@ -614,27 +870,46 @@ export class Sessions {
   }
 
   private async applyControls(live: Live, model: string, thinking: string | undefined): Promise<void> {
-    // Applied at a turn boundary only; writes land in the session's own home.
-    if (live.model !== model) {
-      await live.client.setConfigOption(live.acpSessionID, "model", model).catch((error) => {
-        this.log("warn", "vibe.model.failed", { error: String(error) })
-      })
+    const client = live.client
+    if (!client || !live.acpSessionID) return
+    // Initialize from the options ACP actually reports, never from the request:
+    // the cache must not claim a setting that was never written.
+    if (live.model === undefined) live.model = optionValue(live.config, "model")
+    if (model && model !== live.model) {
+      const response = await this.setControl(live, "model", model)
       live.model = model
+      if (response.configOptions) live.config = response.configOptions
+      // The runtime resets the dependent option when the model changes.
+      live.thinking = optionValue(live.config, "thinking")
     }
-    if (thinking && live.thinking !== thinking) {
-      await live.client.setConfigOption(live.acpSessionID, "thinking", thinking).catch((error) => {
-        this.log("warn", "vibe.thinking.failed", { error: String(error) })
-      })
-      live.thinking = thinking
+    const target = thinking ?? optionValue(live.config, "thinking")
+    if (target && target !== live.thinking) {
+      const response = await this.setControl(live, "thinking", target)
+      live.thinking = target
+      if (response.configOptions) live.config = response.configOptions
+    }
+  }
+
+  private async setControl(
+    live: Live,
+    configId: string,
+    value: string,
+  ): Promise<{ configOptions?: ReadonlyArray<ConfigOption> | null }> {
+    const client = live.client!
+    try {
+      return await client.setConfigOption(live.acpSessionID, configId, value)
+    } catch (error) {
+      // A rejected selection is surfaced, never treated as applied (Major 7).
+      throw new Error(`vibe-agent: Vibe rejected the ${configId} option "${value}": ${message(error)}`)
     }
   }
 
   private update(
     entry: Entry,
+    live: Live,
     notification: { sessionId: string; update: Record<string, unknown> & { sessionUpdate?: string } },
   ): void {
-    const live = entry.live
-    if (!live || notification.sessionId !== live.acpSessionID) return
+    if (live.acpSessionID !== "" && notification.sessionId !== live.acpSessionID) return
     const update = notification.update
     switch (update.sessionUpdate) {
       case "agent_message_chunk": {
@@ -650,17 +925,15 @@ export class Sessions {
         return
       }
       case "usage_update": {
+        // Recorded only; the step reports its own delta when it finishes.
         const usage = readUsage(update)
-        if (!usage) return
-        live.usage = usage
-        if (entry.usageBaseline) {
-          entry.emit?.({ type: "usage", usage: delta(entry.usageBaseline, usage) })
-        }
+        if (usage) live.usage = merge(live.usage, usage)
         return
       }
       case "tool_call":
       case "tool_call_update":
         // Bookkeeping only: announcements never decide execution (SPEC §7.3).
+        // Arguments and content are not logged (Paladin M4).
         this.log("debug", "vibe.tool-call", {
           id: update.toolCallId,
           tool: (update._meta as { tool_name?: unknown } | undefined)?.tool_name,
@@ -672,21 +945,19 @@ export class Sessions {
     }
   }
 
-  private permission(entry: Entry, toolCall: PermissionToolCall): "allow_once" | "reject_once" {
-    const toolName = toolCall._meta?.tool_name
-    if (typeof toolName !== "string" || !toolName.startsWith(TOOL_ROUTE_PREFIX)) {
-      this.log("info", "vibe.permission.rejected", { toolCallId: toolCall.toolCallId, toolName })
-      return "reject_once"
-    }
-    const live = entry.live
-    const known = live?.tools.some((tool) => routeOf(tool.remote) === toolName) ?? false
-    return known ? "allow_once" : "reject_once"
+  /** `_session/retrying`: documented quota evidence, recorded verbatim. */
+  private retried(entry: Entry, live: Live, params: unknown): void {
+    this.log("warn", "vibe.retrying", {
+      sessionID: entry.id,
+      generation: live.id,
+      detail: params,
+      note: "Vibe retries internally; this adapter never replays a step",
+    })
   }
 
   // ---------------------------------------------------------------- utility
 
   private async runUtility(request: RunRequest): Promise<void> {
-    const client = await this.utilityClient()
     const emit = (event: TurnEvent) => {
       try {
         request.emit(event)
@@ -694,71 +965,133 @@ export class Sessions {
         // The stream is gone.
       }
     }
-    const signal = aborted(request.signal)
+    if (request.signal.aborted) {
+      emit({ type: "finish", reason: "other", raw: "cancelled" })
+      return
+    }
+    const abort = aborted(request.signal)
+    let sessionID: string | undefined
+    let routes: Map<string, (update: Record<string, unknown>) => void> | undefined
+    let client: AcpClient | undefined
+    let collected = ""
+    let stopped = false
     try {
+      const state = await this.utilityClient()
+      client = state.client
+      routes = state.routes
       const session = await client.newSession({ cwd: this.options.cwd, mcpServers: [] })
-      await client.setConfigOption(session.sessionId, "model", request.model).catch(() => {})
-      if (request.thinking) await client.setConfigOption(session.sessionId, "thinking", request.thinking).catch(() => {})
-      let collected = ""
-      const previous = this.utilityText
-      this.utilityText = (text) => {
-        collected += text
+      sessionID = session.sessionId
+      const routing = (update: Record<string, unknown>) => {
+        if (stopped || update.sessionUpdate !== "agent_message_chunk") return
+        const content = update.content as { type?: string; text?: string } | undefined
+        if (content?.type === "text" && content.text) collected += content.text
       }
-      try {
-        const response = await client.prompt(
-          session.sessionId,
-          utilityBlocks(request.prompt) as unknown as Array<Record<string, unknown>>,
-        )
-        if (request.signal.aborted) {
-          emit({ type: "finish", reason: "other", raw: "cancelled" })
-          return
-        }
-        if (collected) emit({ type: "text", text: collected })
-        const stopReason = response.stopReason ?? "end_turn"
-        emit({
-          type: "finish",
-          reason: stopReason === "max_tokens" ? "length" : stopReason === "end_turn" ? "stop" : "other",
-          raw: stopReason,
-        })
-      } finally {
-        this.utilityText = previous
+      // Per-request routing: overlapping title and compaction requests never
+      // share output (Oracle review 4, Major 8).
+      routes.set(sessionID, routing)
+      let config = session.configOptions ?? []
+      if (request.model && optionValue(config, "model") !== request.model) {
+        const response = await client.setConfigOption(sessionID, "model", request.model)
+        config = response.configOptions ?? config
       }
+      if (request.thinking) {
+        await client.setConfigOption(sessionID, "thinking", request.thinking)
+      }
+      const running = client.prompt(
+        sessionID,
+        utilityBlocks(request.prompt) as unknown as Array<Record<string, unknown>>,
+      )
+      running.catch(() => {})
+      const outcome = await Promise.race([
+        running.then((value) => ({ kind: "done" as const, value })),
+        abort.promise.then(() => ({ kind: "stopped" as const })),
+      ])
+      if (outcome.kind === "stopped") {
+        stopped = true
+        // A utility request is cancelled, not abandoned: send the cancel and
+        // wait for the request itself, bounded.
+        await client.cancel(sessionID).catch(() => {})
+        await this.bounded(running)
+        emit({ type: "finish", reason: "other", raw: "cancelled" })
+        return
+      }
+      if (request.signal.aborted) {
+        emit({ type: "finish", reason: "other", raw: "cancelled" })
+        return
+      }
+      if (collected) emit({ type: "text", text: collected })
+      const stopReason = outcome.value.stopReason ?? "end_turn"
+      emit({
+        type: "finish",
+        reason: stopReason === "max_tokens" ? "length" : stopReason === "end_turn" ? "stop" : "other",
+        raw: stopReason,
+      })
     } finally {
-      signal.dispose()
+      abort.dispose()
+      if (sessionID && routes) routes.delete(sessionID)
+      if (sessionID && client) await client.closeSession(sessionID).catch(() => {})
     }
   }
 
-  private utilityText?: (text: string) => void
-
-  private async utilityClient(): Promise<AcpClient> {
+  private async utilityClient(): Promise<{
+    client: AcpClient
+    routes: Map<string, (update: Record<string, unknown>) => void>
+  }> {
+    if (this.disposed) throw new Error("vibe-agent: the plugin is shutting down")
     const home = join(this.options.homesRoot, "utility")
-    if (this.utility && !this.utility.client.ended) return this.utility.client
-    if (this.utility) {
-      await this.utility.client.close().catch(() => {})
-      this.utility = undefined
+    this.utility ??= { home, routes: new Map() }
+    const state = this.utility
+    if (state.client && !state.client.ended) return { client: state.client, routes: state.routes }
+    if (state.starting) return { client: await state.starting, routes: state.routes }
+    // Single-flight startup: concurrent first requests never each start a
+    // process of their own.
+    const starting = (async () => {
+      if (state.client) {
+        await state.client.close().catch(() => {})
+        state.client = undefined
+      }
+      await prepare({ home, root: this.options.homesRoot, remotes: [], log: this.log })
+      const client = await AcpClient.start({
+        binary: this.options.binary ?? "",
+        ...(this.options.args ? { args: this.options.args } : {}),
+        ...(this.options.owner === undefined ? {} : { owner: this.options.owner }),
+        cwd: this.options.cwd,
+        env: childEnv(this.options.env, home),
+        log: this.log,
+        onUpdate: (notification) => state.routes.get(notification.sessionId)?.(notification.update),
+      })
+      try {
+        await client.initialize()
+      } catch (error) {
+        await client.close().catch(() => {})
+        throw error
+      }
+      state.client = client
+      return client
+    })()
+    state.starting = starting
+    try {
+      return { client: await starting, routes: state.routes }
+    } finally {
+      if (state.starting === starting) state.starting = undefined
     }
-    await prepare({ home, remotes: [], log: this.log })
-    const client = await AcpClient.start({
-      binary: this.options.binary ?? "",
-      ...(this.options.args ? { args: this.options.args } : {}),
-      cwd: this.options.cwd,
-      env: childEnv(this.options.env, home),
-      log: this.log,
-      onUpdate: (notification) => {
-        const update = notification.update as Record<string, unknown>
-        if (update.sessionUpdate !== "agent_message_chunk") return
-        const content = update.content as { type?: string; text?: string } | undefined
-        if (content?.type === "text" && content.text) this.utilityText?.(content.text)
-      },
-      permission: () => "reject_once",
-    })
-    await client.initialize()
-    this.utility = { client, home }
-    return client
+  }
+
+  /** Test and diagnostics view of the utility process. */
+  get utilityRunning(): boolean {
+    return Boolean(this.utility?.client && !this.utility.client.ended)
+  }
+
+  private finish(request: RunRequest, reason: FinishReason, raw: string): void {
+    try {
+      request.emit({ type: "finish", reason, raw })
+    } catch {
+      // The stream is gone.
+    }
   }
 }
 
-function collect(prompt: LanguageModelV3Prompt): { results: Map<string, Outcome>; aborted: boolean } {
+function collect(prompt: LanguageModelV3Prompt, table: Table): { results: Map<string, Outcome>; aborted: boolean } {
   const results = new Map<string, Outcome>()
   let aborted = false
   for (const message of prompt) {
@@ -766,49 +1099,87 @@ function collect(prompt: LanguageModelV3Prompt): { results: Map<string, Outcome>
     for (const part of message.content) {
       if (part.type !== "tool-result") continue
       const flags = (part.providerOptions?.["vibe-agent"] ?? {}) as { toolError?: boolean; toolAborted?: boolean }
-      if (flags.toolAborted === true) aborted = true
       if (results.has(part.toolCallId)) continue
       results.set(part.toolCallId, toOutcome(part.output, flags.toolError === true))
+      // Only an interruption of work that is still open dominates; an abort
+      // earlier in the conversation is history (Oracle review 4, Blocker 4).
+      const state = table.get(part.toolCallId)?.state
+      if (flags.toolAborted === true && state !== undefined && OPEN.has(state)) aborted = true
     }
   }
   return { results, aborted }
 }
 
-function usageOf(response: PromptResponse) {
+function toolsHashOf(tools: readonly LanguageModelV3FunctionTool[]): string {
+  return hash(tools.map((tool) => ({ name: tool.name, description: tool.description, schema: tool.inputSchema })))
+}
+
+function usageOf(response: PromptResponse): UsageSnapshot | undefined {
   const usage = response.usage as
     | { inputTokens?: number; outputTokens?: number; totalTokens?: number; cachedReadTokens?: number }
     | undefined
   if (!usage) return undefined
   return {
-    input: usage.inputTokens ?? 0,
-    output: usage.outputTokens ?? 0,
-    cached: usage.cachedReadTokens ?? 0,
-    total: usage.totalTokens ?? (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0),
+    ...(typeof usage.inputTokens === "number" ? { input: usage.inputTokens } : {}),
+    ...(typeof usage.outputTokens === "number" ? { output: usage.outputTokens } : {}),
+    ...(typeof usage.cachedReadTokens === "number" ? { cached: usage.cachedReadTokens } : {}),
+    ...(typeof usage.totalTokens === "number" ? { total: usage.totalTokens } : {}),
   }
+}
+
+/** True when more cumulative usage arrived than was already reported. */
+function progressed(usage: UsageSnapshot, debited: UsageSnapshot): boolean {
+  return (usage.input ?? 0) > (debited.input ?? 0) || (usage.output ?? 0) > (debited.output ?? 0)
+}
+
+/** Field-wise update: a notification that omits a field keeps the old value. */
+function merge(base: UsageSnapshot, next: UsageSnapshot): UsageSnapshot {
+  const pick = (a: number | undefined, b: number | undefined): number | undefined => b ?? a
+  const input = pick(base.input, next.input)
+  const cached = pick(base.cached, next.cached)
+  const output = pick(base.output, next.output)
+  const total = pick(base.total, next.total)
+  return {
+    ...(input === undefined ? {} : { input }),
+    ...(cached === undefined ? {} : { cached }),
+    ...(output === undefined ? {} : { output }),
+    ...(total === undefined ? {} : { total }),
+  }
+}
+
+function optionValue(options: readonly ConfigOption[], id: string): string | undefined {
+  const found = options.find((option) => option.id === id)
+  return typeof found?.currentValue === "string" && found.currentValue.length > 0 ? found.currentValue : undefined
 }
 
 function utilityBlocks(prompt: LanguageModelV3Prompt): TextBlock[] {
   const system = systemText(prompt)
-  const blocks: TextBlock[] = system ? [systemBlock(system)] : []
+  const blocks: TextBlock[] = []
+  if (system) blocks.push(systemBlock(system))
   blocks.push(...render(prompt))
   return blocks
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms)
-    timer.unref?.()
-  })
+function message(error: unknown): string {
+  const value = error as { message?: string }
+  return typeof value?.message === "string" ? value.message : String(error)
 }
 
-function aborted(signal: AbortSignal): { promise: Promise<void>; dispose(): void } {
-  if (signal.aborted) return { promise: Promise.resolve(), dispose() {} }
+interface AbortView {
+  readonly signal: AbortSignal
+  readonly promise: Promise<void>
+  dispose(): void
+}
+
+function aborted(signal: AbortSignal): AbortView {
+  if (signal.aborted) return { signal, promise: Promise.resolve(), dispose() {} }
   let listener: (() => void) | undefined
   const promise = new Promise<void>((resolve) => {
     listener = () => resolve()
     signal.addEventListener("abort", listener, { once: true })
   })
   return {
+    signal,
     promise,
     dispose() {
       if (listener) signal.removeEventListener("abort", listener)
@@ -834,9 +1205,10 @@ class Entry {
   record?: RecordEntry
   live?: Live
   stopped = false
+  disposed = false
+  hydrated = false
   recordClean = false
   emit?: (event: TurnEvent) => void
-  usageBaseline?: { input: number; cached: number; output: number; total: number }
 
   constructor(
     readonly id: string,

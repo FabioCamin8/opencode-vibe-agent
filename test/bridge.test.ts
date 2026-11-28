@@ -4,8 +4,8 @@
 
 import { describe, expect, test } from "bun:test"
 import { make } from "../src/bridge/invocations.ts"
-import { callTool, status } from "./lib/bridge.ts"
-import { drive, finish, harness, text, tool, toolCalls, userPrompt } from "./lib/harness.ts"
+import { callTool, raw, status } from "./lib/bridge.ts"
+import { drive, finish, harness, text, tool, toolCalls, userPrompt, withToolResult } from "./lib/harness.ts"
 
 describe("invocation table", () => {
   const outcome = { text: "ok", isError: false }
@@ -44,14 +44,18 @@ describe("invocation table", () => {
     const second = table.receive({ generation: "gen", tool: "read", input: {} })
     const [one, two] = table.freeze("gen")
     expect([one!.id, two!.id]).toEqual([first.id, second.id])
+    // The cohort reaches the host only after its durable intent was written.
+    expect([one!.state, two!.state]).toEqual(["frozen", "frozen"])
+    table.dispatch([one!.id, two!.id])
+    expect([one!.state, two!.state]).toEqual(["emitted", "emitted"])
 
     expect(table.settle("unknown-id", outcome)).toBe("ignored")
-    expect(table.settle(first.id, { text: "first", isError: false })).toBe("delivered")
+    expect(table.settle(first.id, { text: "first", isError: false })).toBe("responded")
     expect(table.settle(first.id, { text: "again", isError: false })).toBe("ignored")
     expect((await first.result).content[0]?.text).toBe("first")
 
     // The second invocation is independent work, never deduped by name+args.
-    expect(table.settle(second.id, { text: "second", isError: false })).toBe("delivered")
+    expect(table.settle(second.id, { text: "second", isError: false })).toBe("responded")
     expect((await second.result).content[0]?.text).toBe("second")
   })
 
@@ -66,9 +70,18 @@ describe("invocation table", () => {
     const emitted = table.receive({ generation: "gen", tool: "read", input: {} })
     const [cohort] = table.freeze("gen")
     expect(cohort!.id).toBe(emitted.id)
+    // Frozen but never handed to the host still means "never ran".
     emitted.lost()
-    expect(lost).toEqual([emitted.id])
-    expect([...table.all()].find((invocation) => invocation.id === emitted.id)?.state).toBe("abandoned")
+    expect([...table.all()].find((invocation) => invocation.id === emitted.id)?.state).toBe("rejected")
+    expect(lost).toEqual([])
+
+    const second = table.receive({ generation: "gen", tool: "read", input: {} })
+    const [next] = table.freeze("gen")
+    expect(next!.id).toBe(second.id)
+    table.dispatch([next!.id])
+    second.lost()
+    expect(lost).toEqual([next!.id])
+    expect([...table.all()].find((invocation) => invocation.id === next!.id)?.state).toBe("abandoned")
   })
 
   test("cancelling a generation settles every parked request", async () => {
@@ -95,7 +108,6 @@ describe("invocation table", () => {
           id: "vibe:old:1",
           generation: "old",
           toolName: "read",
-          input: {},
           state: "emitted",
           intentAt: 0,
         },
@@ -104,7 +116,8 @@ describe("invocation table", () => {
     const [seeded] = [...table.all()]
     expect(seeded?.state).toBe("unknown")
     expect(table.pendingReconciliation().map((invocation) => invocation.id)).toEqual(["vibe:old:1"])
-    expect(table.reconcileSet("old").map((invocation) => invocation.state)).toEqual(["unknown"])
+    expect(table.get("vibe:old:1")?.state).toBe("unknown")
+    expect(table.snapshot()["vibe:old:1"]?.state).toBe("unknown")
   })
 })
 
@@ -204,5 +217,130 @@ describe("bridge endpoint", () => {
       }
     },
     30_000,
+  )
+  test(
+    "a request from a foreign Host or a browser Origin is refused",
+    async () => {
+      const h = harness({ turns: [[{ call: { remote: "read", args: { value: "a" }, as: "first" } }], [{ text: "after" }]] })
+      try {
+        await drive(h, { sessionID: "s1", prompt: userPrompt("go"), tools: [tool("read")] })
+        const bridge = h.bridge()!
+        const url = new URL(bridge.url)
+        const body = JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: 1,
+            clientCapabilities: {},
+            clientInfo: { name: "test-host", version: "0.0.0" },
+          },
+        })
+        const headers = (extra: Record<string, string>) => ({
+          host: url.host,
+          authorization: `Bearer ${bridge.token}`,
+          ...extra,
+        })
+
+        // The authority this listener was started for is the only one accepted.
+        const rebound = await raw({ url: bridge.url, headers: headers({ host: "evil.example" }), body })
+        expect(rebound.status).toBe(421)
+        // A browser origin is never a Vibe client, and CORS is not auth.
+        const browser = await raw({
+          url: bridge.url,
+          headers: headers({ origin: "http://evil.example" }),
+          body,
+        })
+        expect(browser.status).toBe(403)
+        // Exactly one bearer credential: a second one is not parsed as a token.
+        const doubled = await raw({
+          url: bridge.url,
+          headers: headers({ authorization: `Bearer ${bridge.token} Bearer ${bridge.token}` }),
+          body,
+        })
+        expect(doubled.status).toBe(401)
+        const wrong = await raw({ url: bridge.url, headers: headers({ authorization: "Bearer nope" }), body })
+        expect(wrong.status).toBe(401)
+        expect(h.entries("call")).toHaveLength(1)
+      } finally {
+        await h.dispose()
+      }
+    },
+    30_000,
+  )
+
+  test(
+    "a JSON-RPC batch is refused instead of half-accounted for",
+    async () => {
+      const h = harness({ turns: [[{ call: { remote: "read", args: { value: "a" }, as: "first" } }], [{ text: "after" }]] })
+      try {
+        await drive(h, { sessionID: "s1", prompt: userPrompt("go"), tools: [tool("read")] })
+        const bridge = h.bridge()!
+        const batch = JSON.stringify([
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "read", arguments: { value: "a" } },
+          },
+          {
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "read", arguments: { value: "b" } },
+          },
+        ])
+        const refused = await raw({
+          url: bridge.url,
+          headers: { host: new URL(bridge.url).host, authorization: `Bearer ${bridge.token}` },
+          body: batch,
+        })
+        expect(refused.status).toBe(400)
+        expect(refused.text).toContain("batches")
+        // Neither call was executed.
+        expect(h.entries("call")).toHaveLength(1)
+      } finally {
+        await h.dispose()
+      }
+    },
+    30_000,
+  )
+
+  test(
+    "a parked request survives past Bun's ten-second idle deadline",
+    async () => {
+      const h = harness({
+        turns: [[{ call: { remote: "read", args: { value: "a" }, as: "first" } }, { text: "after" }]],
+      })
+      try {
+        const tools = [tool("read")]
+        const first = await drive(h, { sessionID: "s1", prompt: userPrompt("go"), tools })
+        const calls = toolCalls(first)
+        expect(calls).toHaveLength(1)
+
+        // No bytes are written while OpenCode is still deciding. A default Bun
+        // idle deadline would cut the request here (Oracle review 4, Blocker 1).
+        await new Promise((resolve) => setTimeout(resolve, 11_000))
+        expect(h.events.filter((event) => event.event === "bridge.request.lost")).toHaveLength(0)
+        expect(h.entries("lost")).toHaveLength(0)
+
+        const second = await drive(h, {
+          sessionID: "s1",
+          prompt: withToolResult(userPrompt("go"), {
+            toolCallId: calls[0]!.toolCallId,
+            toolName: "read",
+            text: "the result",
+          }),
+          tools,
+        })
+        expect(text(second)).toBe("after")
+        const result = h.entries("result")[0]!
+        expect(result.isError).toBe(false)
+        expect(JSON.stringify(result.result)).toContain("the result")
+      } finally {
+        await h.dispose()
+      }
+    },
+    45_000,
   )
 })

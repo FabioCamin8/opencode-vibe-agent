@@ -1,6 +1,6 @@
 // The durable per-session record (SPEC §8).
 //
-// Stored in `ctx.storage` under `sessions/<opencode sessionID>`. `Clean` is the
+// Stored in `ctx.storage` under `sessions/<opencode sessionID`. `Clean` is the
 // positive evidence SPEC §7.6 requires before `session/load` may be used.
 
 import type { PersistedInvocation } from "../bridge/invocations.ts"
@@ -32,7 +32,30 @@ export function key(sessionID: string): string {
 
 function isRecord(value: unknown): value is Entry {
   const entry = value as Entry
-  return typeof entry === "object" && entry !== null && typeof entry.vibeSessionID === "string"
+  return typeof value === "object" && entry !== null && typeof entry.vibeSessionID === "string"
+}
+
+/** Keeps only well-formed journal lines; a malformed one is dropped, not guessed. */
+function invocations(value: unknown): Record<string, PersistedInvocation> {
+  const out: Record<string, PersistedInvocation> = {}
+  if (typeof value !== "object" || value === null) return out
+  for (const [id, raw] of Object.entries(value as Record<string, unknown>)) {
+    const invocation = raw as PersistedInvocation
+    if (typeof invocation !== "object" || invocation === null) continue
+    if (typeof invocation.id !== "string" || invocation.id !== id) continue
+    if (typeof invocation.generation !== "string") continue
+    if (typeof invocation.toolName !== "string") continue
+    if (typeof invocation.state !== "string") continue
+    if (typeof invocation.intentAt !== "number") continue
+    out[id] = {
+      id,
+      generation: invocation.generation,
+      toolName: invocation.toolName,
+      state: invocation.state,
+      intentAt: invocation.intentAt,
+    }
+  }
+  return out
 }
 
 export function make(storage: Storage) {
@@ -48,8 +71,7 @@ export function make(storage: Storage) {
         ...(typeof saved.systemHash === "string" ? { systemHash: saved.systemHash } : {}),
         ...(typeof saved.toolsHash === "string" ? { toolsHash: saved.toolsHash } : {}),
         ...(typeof saved.clean === "boolean" ? { clean: saved.clean } : {}),
-        invocations:
-          saved.invocations && typeof saved.invocations === "object" ? saved.invocations : ({} as Entry["invocations"]),
+        invocations: invocations(saved.invocations),
       }
     },
     async set(sessionID: string, entry: Entry): Promise<void> {

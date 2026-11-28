@@ -48,6 +48,13 @@ export interface HarnessOptions {
   readonly env?: NodeJS.ProcessEnv
   readonly drainTimeoutMs?: number
   readonly binary?: string
+  /** Shared storage, so a second instance can see a previous one's record. */
+  readonly storage?: MemoryStorage
+  /**
+   * Reuse an existing fake environment (script, log and per-process counter) so
+   * a second plugin instance spawns the *next* scripted process.
+   */
+  readonly dir?: string
 }
 
 export interface Harness {
@@ -71,16 +78,18 @@ export interface Harness {
 }
 
 export function harness(script: unknown, options: HarnessOptions = {}): Harness {
-  const dir = mkdtempSync(join(tmpdir(), "vibe-agent-test-"))
+  const dir = options.dir ?? mkdtempSync(join(tmpdir(), "vibe-agent-test-"))
   const scriptPath = join(dir, "script.json")
   const logPath = join(dir, "fake.jsonl")
-  writeFileSync(scriptPath, JSON.stringify(script), "utf8")
-  writeFileSync(logPath, "", "utf8")
+  if (options.dir === undefined) {
+    writeFileSync(scriptPath, JSON.stringify(script), "utf8")
+    writeFileSync(logPath, "", "utf8")
+  }
   const homes = join(dir, "homes")
   const cwd = join(dir, "cwd")
   mkdirSync(cwd, { recursive: true })
   mkdirSync(join(dir, "user"), { recursive: true })
-  const storage = new MemoryStorage()
+  const storage = options.storage ?? new MemoryStorage()
   const events: Array<{ level: string; event: string; data?: Record<string, unknown> }> = []
   const env: NodeJS.ProcessEnv = {
     ...(options.env ?? process.env),

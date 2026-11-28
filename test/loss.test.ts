@@ -58,7 +58,7 @@ describe("loss and recovery", () => {
         const fresh = h.prompts().at(-1) ?? ""
         expect(fresh).toContain("<vibe-reconciliation>")
         // The abandoned call is named with the outcome OpenCode committed.
-        expect(fresh).toContain("completed: B done")
+        expect(fresh).toContain("the host reports completion: B done")
         // The sibling that already reached the old program is history, not a
         // second reconciliation entry, and its outcome is still visible.
         expect(fresh).toContain('"value":"A done"')
@@ -135,7 +135,8 @@ describe("loss and recovery", () => {
         expect(text(second)).toBe("after crash")
         const prompt = h.prompts().at(-1) ?? ""
         // No committed result existed, so the outcome is unknown, not a retry.
-        expect(prompt).toContain("outcome unknown — not repeated automatically")
+        expect(prompt).toContain("the host has no recorded outcome")
+        expect(prompt).toContain("not repeated automatically")
         expect(h.entries("call")).toHaveLength(1)
       } finally {
         await h.dispose()
@@ -159,9 +160,12 @@ describe("loss and recovery", () => {
         const record = (await h.storage.get(key("s1"))) as Entry
         const invocations = Object.values(record.invocations)
         expect(invocations).toHaveLength(1)
-        // `emitted` is the crash-after-intent state: a restarted plugin reads it
-        // back as `unknown`, never as work to reissue (SPEC §7.2).
+        // `frozen` is the crash-after-intent state and `emitted` is the same
+        // record after the tool-call part left for OpenCode: a restarted plugin
+        // reads either back as `unknown`, never as work to reissue (SPEC §7.2).
+        // The journal keeps no arguments or outputs (Paladin M4).
         expect(invocations[0]!.state).toBe("emitted")
+        expect(Object.keys(invocations[0]!).sort()).toEqual(["generation", "id", "intentAt", "state", "toolName"])
         expect(invocations[0]!.toolName).toBe("read")
         expect(record.clean).toBe(false)
       } finally {

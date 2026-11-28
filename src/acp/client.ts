@@ -3,11 +3,16 @@
 // The honest client identity is `opencode-vibe-agent`, and the client advertises
 // no fs, no terminal and no elicitation capability: Vibe can only reach the host
 // through the bridge MCP server.
+//
+// Every `session/request_permission` is refused. Bridged tools are pre-approved
+// by the generated config, so any request means the effective policy differs
+// from the generated one and nothing may be authorized from here (SPEC §5,
+// Paladin M1). OpenCode keeps the real authorization decision.
 
 import type { ChildProcess } from "node:child_process"
 import { client as acpClient, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk"
 import { CLIENT_INFO, MCP_SERVER } from "../config.ts"
-import type { Log } from "../log.ts"
+import { redact, type Log } from "../log.ts"
 import { spawn, stop } from "../runtime/process.ts"
 
 export interface HttpHeader {
@@ -20,23 +25,17 @@ export interface SessionUpdateNotification {
   readonly update: Record<string, unknown> & { sessionUpdate?: string }
 }
 
-export interface PermissionToolCall {
-  readonly toolCallId?: string
-  readonly title?: string
-  readonly _meta?: { tool_name?: unknown } & Record<string, unknown>
-}
-
-export type PermissionDecision = "allow_once" | "reject_once"
-
 export interface AcpClientInput {
   readonly binary: string
   readonly args?: readonly string[]
   readonly cwd: string
   readonly env: Record<string, string>
   readonly log: Log
+  /** The setup that owns the child; teardown is per setup. */
+  readonly owner?: string
   readonly onUpdate: (notification: SessionUpdateNotification) => void
-  /** Decides the answer for each `session/request_permission`. */
-  readonly permission: (toolCall: PermissionToolCall) => PermissionDecision
+  /** Vibe's `_session/retrying` (quota/rate-limit evidence), surfaced verbatim. */
+  readonly onRetry?: (params: unknown) => void
 }
 
 export class AuthError extends Error {
@@ -48,7 +47,6 @@ export class AuthError extends Error {
 
 export class AcpClient {
   private closing = false
-  private readonly pending = new Set<string>()
 
   private constructor(
     private readonly input: AcpClientInput,
@@ -70,10 +68,14 @@ export class AcpClient {
       ...(input.args ? { args: input.args } : {}),
       cwd: input.cwd,
       env: input.env,
+      ...(input.owner === undefined ? {} : { owner: input.owner }),
     })
     child.stdin?.on("error", () => {})
+    // Child diagnostics are opaque text. They are capped and redacted so a
+    // credential or context the child prints is not copied into plugin storage
+    // (Paladin M4).
     child.stderr?.on("data", (chunk: Buffer) => {
-      input.log("warn", "vibe.stderr", { text: chunk.toString("utf8").trimEnd() })
+      input.log("warn", "vibe.stderr", { text: redact(chunk.toString("utf8"), 2_000).trimEnd() })
     })
 
     const readable = new ReadableStream<Uint8Array>({
@@ -106,23 +108,35 @@ export class AcpClient {
 
     const app = acpClient({ name: "opencode-vibe-agent" })
       .onRequest("session/request_permission", ({ params }) => {
-        const toolCall = (params.toolCall ?? {}) as PermissionToolCall
-        const decision = input.permission(toolCall)
+        const toolCall = (params.toolCall ?? {}) as {
+          toolCallId?: string
+          title?: string
+          _meta?: { tool_name?: unknown }
+        }
         const options = params.options ?? []
-        const byId = (id: string) => options.find((option) => option.optionId === id)
-        const byKind = (kind: string) => options.find((option) => option.kind === kind)
-        const chosen = decision === "allow_once" ? (byId("allow_once") ?? byKind("allow_once")) : (byId("reject_once") ?? byKind("reject_once"))
-        input.log("info", "vibe.permission", {
+        const chosen =
+          options.find((option) => option.optionId === "reject_once") ??
+          options.find((option) => option.kind === "reject_once")
+        input.log("warn", "vibe.permission.rejected", {
           toolCallId: toolCall.toolCallId,
           toolName: toolCall._meta?.tool_name,
-          decision,
+          title: toolCall.title,
+          sessionId: params.sessionId,
           answered: chosen?.optionId,
         })
+        // Only an exact reject-once option, or a cancel. Nothing else is ever
+        // selected for Vibe (SPEC §5).
         if (!chosen) return { outcome: { outcome: "cancelled" as const } }
         return { outcome: { outcome: "selected" as const, optionId: chosen.optionId } }
       })
       .onNotification("session/update", ({ params }) => {
         input.onUpdate(params as unknown as SessionUpdateNotification)
+      })
+      .onNotification("*", ({ method, params }) => {
+        // ACP has no typed binding for Vibe's private notifications. They never
+        // decide execution; they are recorded so quota/retry evidence survives.
+        if (method === "session/update") return
+        input.onRetry?.({ method, params })
       })
 
     const connection = app.connect(ndJsonStream(writable, readable))
@@ -178,10 +192,21 @@ export class AcpClient {
   }
 
   async cancel(sessionId: string): Promise<void> {
+    if (!sessionId) return
     try {
       await this.connection.agent.notify("session/cancel", { sessionId })
     } catch (error) {
       this.input.log("warn", "vibe.cancel.failed", { error: String(error) })
+    }
+  }
+
+  /** Releases a throwaway session so a long plugin lifetime does not accumulate them. */
+  async closeSession(sessionId: string): Promise<void> {
+    if (!sessionId) return
+    try {
+      await this.connection.agent.request("session/close", { sessionId })
+    } catch (error) {
+      this.input.log("debug", "vibe.session.close.failed", { sessionId, error: String(error) })
     }
   }
 
@@ -201,12 +226,9 @@ export class AcpClient {
 
   private async request<Response = unknown, Params = unknown>(method: string, params: Params): Promise<Response> {
     try {
-      this.pending.add(method)
       return await this.agent.request<Response, Params>(method, params)
     } catch (error) {
       throw translate(method, error)
-    } finally {
-      this.pending.delete(method)
     }
   }
 
@@ -243,14 +265,14 @@ export interface ConfigOption {
 
 function translate(method: string, error: unknown): Error {
   const value = error as { code?: number; message?: string; data?: unknown }
-  const message = value?.message ?? String(error)
-  if (value?.code === -32000 && /missing api key/i.test(message)) {
+  const text = value?.message ?? String(error)
+  if (value?.code === -32000 && /missing api key/i.test(text)) {
     return new AuthError(
-      `Mistral Vibe is not signed in (${message}). Run the official Vibe login once, then retry: ` +
+      `Mistral Vibe is not signed in (${text}). Run the official Vibe login once, then retry: ` +
         `\`vibe\` and use /login, or \`vibe-acp --setup\`.`,
     )
   }
-  const wrapped = new Error(`vibe-acp ${method} failed: ${message}`)
+  const wrapped = new Error(`vibe-acp ${method} failed: ${text}`)
   if (value?.code !== undefined) Object.assign(wrapped, { code: value.code, data: value.data })
   return wrapped
 }

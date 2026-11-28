@@ -4,6 +4,15 @@
 // Identity is delivery-based: the bridge assigns the id when Vibe's HTTP
 // `tools/call` arrives, and that id is the `toolCallId` OpenCode sees. ACP
 // `tool_call` announcements are bookkeeping only and never decide execution.
+//
+// Three facts are tracked separately, because none implies the next
+// (Oracle review 4, Blocker 3):
+//   dispatch  — what the host was told to run (`received` → `frozen` →
+//               `emitted`; `rejected`/`cancelled` are side exits)
+//   outcome   — what the host reported (`committed`)
+//   transport — whether a response reached Vibe (`answered`/`delivered`)
+// A response handed to the transport does not prove that Vibe read it, so the
+// state never claims acknowledgement.
 
 import { randomUUID } from "node:crypto"
 
@@ -25,9 +34,15 @@ export interface Generation {
   status: GenerationStatus
 }
 
-/** SPEC §7.4 states, plus `rejected` and `unknown`. */
+/**
+ * SPEC §7.4 states plus `rejected`, `unknown` and the internal `frozen`:
+ * `frozen` is a durable dispatch intent whose `tool-call` part has not been
+ * handed to the host yet. A crash there is indistinguishable from one after
+ * emission, so it is restored as `unknown` and never reissued.
+ */
 export type State =
   | "received"
+  | "frozen"
   | "emitted"
   | "committed"
   | "delivered"
@@ -40,25 +55,30 @@ export interface Invocation {
   readonly id: string
   readonly generation: string
   readonly tool: string
+  /** In memory only: the durable journal never stores arguments (Paladin M4). */
   readonly input: unknown
   readonly intentAt: number
   state: State
   outcome?: Outcome
-  /** An MCP response was written. */
-  delivered: boolean
-  /** Already named in a reconciliation block. */
+  /** The result promise was resolved, so the SDK may write a response. */
+  responded: boolean
+  /** The transport finished writing the response for this request. */
+  answered: boolean
+  /** Already named in host history or in a reconciliation block. */
   reported: boolean
 }
 
-/** Durable form of one invocation (SPEC §8 record line). */
+/**
+ * The durable form of one invocation. Identity, tool and state only: arguments
+ * and outputs live in OpenCode's canonical history, never in plugin storage
+ * (Paladin M4, Oracle review 4 §7.3).
+ */
 export interface PersistedInvocation {
   readonly id: string
   readonly generation: string
   readonly toolName: string
-  readonly input: unknown
   readonly state: State
   readonly intentAt: number
-  readonly outcome?: Outcome
 }
 
 export interface Call {
@@ -66,11 +86,19 @@ export interface Call {
   readonly result: Promise<McpResult>
   /** The HTTP request closed before a response was written. */
   lost(): void
+  /** The transport finished writing the response for this request. */
+  answered(): void
+}
+
+export type Settlement = "responded" | "recorded" | "ignored"
+
+/** A cancellable wake-up. One owner per wait (Oracle review 4, Minor 13). */
+export interface Wait {
+  readonly promise: Promise<void>
+  cancel(): void
 }
 
 export interface Notify {
-  /** A new invocation arrived for a live generation. */
-  readonly received: (generation: string) => void
   /** An emitted invocation's HTTP request closed before delivery. */
   readonly lost: (invocation: Invocation) => void
 }
@@ -86,55 +114,78 @@ export interface Interface {
   setStatus(id: string, status: GenerationStatus): void
   generation(id: string): Generation | undefined
   isLive(id: string): boolean
-  /** Resolves when an invocation is received (optionally for one generation). */
-  whenReceived(generation?: string): Promise<void>
-  /** Resolves on the next state change of any generation. */
-  whenChanged(): Promise<void>
+  /** Hydrates the durable journal; call once, before any host result is used. */
+  seed(saved: readonly PersistedInvocation[]): void
+  /** Resolves on the next receipt or generation status change. */
+  startWait(): Wait
   hasReceived(generation?: string): boolean
   receive(input: { generation: string; tool: string; input: unknown }): Call
-  /** Freeze the cohort: every `received` invocation becomes `emitted`. */
+  /** Freeze the cohort: every `received` invocation becomes a durable intent. */
   freeze(generation: string): Invocation[]
-  settle(id: string, outcome: Outcome): "delivered" | "recorded" | "ignored"
+  /** The cohort's `tool-call` parts were handed to the host. */
+  dispatch(ids: readonly string[]): void
+  /** A frozen cohort never reached the host. */
+  reject(ids: readonly string[]): void
+  settle(id: string, outcome: Outcome): Settlement
+  /** A user stop: every unresolved request becomes terminal. */
   cancelGeneration(generation: string, message: string): void
-  /** Host-emitted invocations of a generation, for reconciliation (§7.6.4). */
-  reconcileSet(generation: string): Invocation[]
+  /**
+   * A generation ended for another reason (quarantine, replacement, dispose):
+   * parked requests are answered so the transport can finish, but the host
+   * outcome is still unknown and stays eligible for reconciliation.
+   */
+  releaseGeneration(generation: string, message: string): void
   pendingReconciliation(): Invocation[]
   markReported(ids: readonly string[]): void
-  live(): boolean
+  /** Work whose host outcome is not final. */
+  unsettled(): boolean
+  /** Durable unresolved state, for the record. */
   snapshot(): Record<string, PersistedInvocation>
+  /** Drops fully accounted records after a durable clean boundary. */
+  prune(): void
   all(): Iterable<Invocation>
+  get(id: string): Invocation | undefined
 }
 
 const TERMINAL = new Set<State>(["delivered", "cancelled", "rejected"])
+/** States a host result may still resolve. */
+const RESOLVABLE = new Set<State>(["emitted", "abandoned", "unknown", "committed"])
+/** States worth keeping for reconciliation after a restart. */
+const DURABLE = new Set<State>(["frozen", "emitted", "committed", "abandoned", "unknown"])
 
 export function make(options: MakeOptions = {}): Interface {
   const now = options.now ?? Date.now
   const notify = options.notify ?? {}
   const generations = new Map<string, Generation>()
   const invocations = new Map<string, Invocation>()
-  const waiters: Array<() => void> = []
+  const waiters = new Set<() => void>()
 
   function wake() {
-    for (const waiter of waiters.splice(0)) waiter()
+    for (const waiter of [...waiters]) waiter()
+    waiters.clear()
   }
 
-  for (const seed of options.seed ?? []) {
+  function restore(seed: PersistedInvocation) {
     // A seeded invocation belongs to a generation this process no longer owns:
-    // it can never be executed again and only feeds reconciliation.
+    // it can never be executed again and only feeds reconciliation. Any
+    // non-terminal durable state is restored as `unknown` because the host
+    // outcome was never durably recorded.
     invocations.set(seed.id, {
       id: seed.id,
       generation: seed.generation,
       tool: seed.toolName,
-      input: seed.input,
-      intentAt: seed.intentAt,
-      state: seed.state === "emitted" ? "unknown" : seed.state,
-      outcome: seed.outcome,
-      delivered: false,
+      input: undefined,
+      intentAt: typeof seed.intentAt === "number" ? seed.intentAt : 0,
+      state: TERMINAL.has(seed.state) ? seed.state : "unknown",
+      responded: false,
+      answered: false,
       reported: false,
     })
   }
 
-  function perform(id: string) {
+  for (const seed of options.seed ?? []) restore(seed)
+
+  function get(id: string) {
     return invocations.get(id)
   }
 
@@ -143,12 +194,23 @@ export function make(options: MakeOptions = {}): Interface {
   }
 
   function hasReceived(generation?: string) {
-    for (const inv of invocations.values()) {
-      if (inv.state !== "received") continue
-      if (generation !== undefined && inv.generation !== generation) continue
+    for (const invocation of invocations.values()) {
+      if (invocation.state !== "received") continue
+      if (generation !== undefined && invocation.generation !== generation) continue
       return true
     }
     return false
+  }
+
+  /**
+   * Hands one result to the transport. This is not delivery: Bun can still fail
+   * to write the response, which is why `answered` is set separately.
+   */
+  function answer(invocation: Invocation, result: McpResult) {
+    if (invocation.responded) return
+    const slot = (invocation as Invocation & { slot?: { respond: (value: McpResult) => void } }).slot
+    invocation.responded = true
+    slot?.respond(result)
   }
 
   return {
@@ -166,12 +228,24 @@ export function make(options: MakeOptions = {}): Interface {
       return generations.get(id)
     },
     isLive,
-    whenReceived(generation) {
-      if (hasReceived(generation)) return Promise.resolve()
-      return new Promise<void>((resolve) => waiters.push(resolve))
+    seed(saved) {
+      for (const seed of saved) {
+        if (invocations.has(seed.id)) continue
+        restore(seed)
+      }
     },
-    whenChanged() {
-      return new Promise<void>((resolve) => waiters.push(resolve))
+    startWait() {
+      let resolve: (() => void) | undefined
+      const promise = new Promise<void>((done) => {
+        resolve = done
+        waiters.add(done)
+      })
+      return {
+        promise,
+        cancel() {
+          if (resolve) waiters.delete(resolve)
+        },
+      }
     },
     hasReceived,
     receive({ generation, tool, input }) {
@@ -187,8 +261,13 @@ export function make(options: MakeOptions = {}): Interface {
             isError: true,
           }),
           lost() {},
+          answered() {},
         }
       }
+      let respond: (result: McpResult) => void = () => {}
+      const result = new Promise<McpResult>((resolve) => {
+        respond = resolve
+      })
       const invocation: Invocation = {
         id,
         generation,
@@ -196,142 +275,167 @@ export function make(options: MakeOptions = {}): Interface {
         input,
         intentAt: now(),
         state: "received",
-        delivered: false,
+        responded: false,
+        answered: false,
         reported: false,
       }
+      ;(invocation as Invocation & { slot?: { respond: (value: McpResult) => void } }).slot = { respond }
       invocations.set(id, invocation)
-      let respond: (result: McpResult) => void = () => {}
-      const result = new Promise<McpResult>((resolve) => {
-        respond = resolve
-      })
-      const pending = { respond, done: false }
-      ;(invocation as Invocation & { pending?: typeof pending }).pending = pending
-      notify.received?.(generation)
       wake()
       return {
         id,
         result,
         lost() {
-          const current = perform(id)
-          if (!current || current.delivered) return
-          const slot = (current as Invocation & { pending?: typeof pending }).pending
-          if (current.state === "received") {
-            // Never emitted: OpenCode never ran it (SPEC §7.6.1).
+          const current = get(id)
+          // A written response is the only proof Vibe received anything.
+          if (!current || current.answered) return
+          if (current.state === "received" || current.state === "frozen") {
+            // Never handed to the host: OpenCode never ran it (SPEC §7.6.1).
             current.state = "rejected"
-          } else if (current.state === "emitted") {
+            answer(current, {
+              content: [{ type: "text", text: "The agent closed this tool call before the host ran it." }],
+              isError: true,
+            })
+            return
+          }
+          if (current.state === "emitted") {
             // A lost request is never proof the operation did not run.
             current.state = "abandoned"
             notify.lost?.(current)
+            return
           }
-          if (slot) {
-            slot.done = true
-            slot.respond({
-              content: [{ type: "text", text: "The agent closed this tool call before the host answered." }],
-              isError: true,
-            })
+          if (current.state === "committed") {
+            // The host finished it, but Vibe never saw the answer.
+            notify.lost?.(current)
           }
+        },
+        answered() {
+          const current = get(id)
+          if (!current) return
+          current.answered = true
+          if (current.state === "committed") current.state = "delivered"
         },
       }
     },
     freeze(generation) {
       const cohort: Invocation[] = []
-      for (const inv of invocations.values()) {
-        if (inv.generation !== generation) continue
-        if (inv.state !== "received") continue
-        inv.state = "emitted"
-        cohort.push(inv)
+      for (const invocation of invocations.values()) {
+        if (invocation.generation !== generation) continue
+        if (invocation.state !== "received") continue
+        invocation.state = "frozen"
+        cohort.push(invocation)
       }
       return cohort
     },
+    dispatch(ids) {
+      for (const id of ids) {
+        const invocation = get(id)
+        if (invocation?.state === "frozen") invocation.state = "emitted"
+      }
+    },
+    reject(ids) {
+      for (const id of ids) {
+        const invocation = get(id)
+        if (invocation?.state !== "frozen") continue
+        invocation.state = "rejected"
+        answer(invocation, {
+          content: [{ type: "text", text: "The agent closed this tool call before the host ran it." }],
+          isError: true,
+        })
+      }
+    },
     settle(id, outcome) {
-      const inv = perform(id)
-      if (!inv) return "ignored"
-      if (TERMINAL.has(inv.state) || inv.state === "committed") return "ignored"
-      if (inv.state !== "emitted" && inv.state !== "abandoned" && inv.state !== "unknown") return "ignored"
-      inv.outcome = outcome
-      inv.state = "committed"
-      const slot = (inv as Invocation & { pending?: { respond: (r: McpResult) => void; done: boolean } }).pending
+      const invocation = get(id)
+      if (!invocation) return "ignored"
+      if (TERMINAL.has(invocation.state)) return "ignored"
+      if (!RESOLVABLE.has(invocation.state)) return "ignored"
+      if (invocation.state === "committed") return "ignored"
+      invocation.outcome = outcome
+      invocation.state = "committed"
       // Results for a quarantined or retired generation go only to
       // reconciliation, never into the old Vibe program (SPEC §7.7).
-      if (!slot || slot.done || !isLive(inv.generation)) return "recorded"
-      slot.done = true
-      inv.state = "delivered"
-      inv.delivered = true
-      slot.respond({
+      if (!isLive(invocation.generation)) return "recorded"
+      answer(invocation, {
         content: [{ type: "text", text: outcome.text }],
         isError: outcome.isError,
       })
-      return "delivered"
+      // `committed` until the transport confirms the write, so a disconnect in
+      // that window keeps the invocation in the reconciliation set.
+      return "responded"
     },
     cancelGeneration(generation, message) {
-      for (const inv of invocations.values()) {
-        if (inv.generation !== generation) continue
-        if (inv.state !== "received" && inv.state !== "emitted") continue
-        const slot = (inv as Invocation & { pending?: { respond: (r: McpResult) => void; done: boolean } }).pending
-        inv.state = "cancelled"
-        if (slot && !slot.done) {
-          slot.done = true
-          slot.respond({ content: [{ type: "text", text: message }], isError: true })
-        }
+      for (const invocation of invocations.values()) {
+        if (invocation.generation !== generation) continue
+        if (TERMINAL.has(invocation.state)) continue
+        invocation.state = "cancelled"
+        answer(invocation, { content: [{ type: "text", text: message }], isError: true })
       }
     },
-    reconcileSet(generation) {
-      const set: Invocation[] = []
-      for (const inv of invocations.values()) {
-        if (inv.generation !== generation) continue
-        if (inv.state === "emitted" || inv.state === "committed" || inv.state === "delivered") set.push(inv)
-        else if (inv.state === "abandoned" || inv.state === "unknown") set.push(inv)
+    releaseGeneration(generation, message) {
+      for (const invocation of invocations.values()) {
+        if (invocation.generation !== generation) continue
+        if (invocation.state === "received" || invocation.state === "frozen") {
+          // The host was never told to run it.
+          invocation.state = "rejected"
+        }
+        answer(invocation, { content: [{ type: "text", text: message }], isError: true })
       }
-      return set
     },
     pendingReconciliation() {
       const pending: Invocation[] = []
-      for (const inv of invocations.values()) {
-        if (inv.reported) continue
-        const generation = generations.get(inv.generation)
-        if (generation?.status === "live") continue
-        if (inv.state === "emitted" || inv.state === "committed" || inv.state === "abandoned" || inv.state === "unknown") {
-          pending.push(inv)
+      for (const invocation of invocations.values()) {
+        if (invocation.reported) continue
+        if (generations.get(invocation.generation)?.status === "live") continue
+        if (
+          invocation.state === "emitted" ||
+          invocation.state === "committed" ||
+          invocation.state === "abandoned" ||
+          invocation.state === "unknown"
+        ) {
+          pending.push(invocation)
         }
       }
       return pending
     },
     markReported(ids) {
       for (const id of ids) {
-        const inv = perform(id)
-        if (inv) inv.reported = true
+        const invocation = get(id)
+        if (invocation) invocation.reported = true
       }
     },
-    live() {
-      return [...invocations.values()].some((inv) => inv.state === "received" || inv.state === "emitted")
+    unsettled() {
+      for (const invocation of invocations.values()) {
+        if (TERMINAL.has(invocation.state)) continue
+        return true
+      }
+      return false
     },
     snapshot() {
       const out: Record<string, PersistedInvocation> = {}
-      for (const inv of invocations.values()) {
-        // Only work OpenCode may have executed is durable; `received` never
-        // reached the host and `cancelled`/`rejected` need no record.
-        if (
-          inv.state !== "emitted" &&
-          inv.state !== "committed" &&
-          inv.state !== "abandoned" &&
-          inv.state !== "unknown"
-        ) {
-          continue
-        }
-        out[inv.id] = {
-          id: inv.id,
-          generation: inv.generation,
-          toolName: inv.tool,
-          input: inv.input,
-          state: inv.state,
-          intentAt: inv.intentAt,
-          ...(inv.outcome ? { outcome: inv.outcome } : {}),
+      for (const invocation of invocations.values()) {
+        if (!DURABLE.has(invocation.state)) continue
+        out[invocation.id] = {
+          id: invocation.id,
+          generation: invocation.generation,
+          toolName: invocation.tool,
+          state: invocation.state,
+          intentAt: invocation.intentAt,
         }
       }
       return out
     },
+    prune() {
+      for (const [id, invocation] of [...invocations]) {
+        if (invocation.state === "rejected" || invocation.state === "cancelled" || invocation.state === "delivered") {
+          invocations.delete(id)
+          continue
+        }
+        if (invocation.reported) invocations.delete(id)
+      }
+    },
     all() {
       return invocations.values()
     },
+    get,
   }
 }

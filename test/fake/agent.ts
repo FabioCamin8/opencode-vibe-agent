@@ -37,7 +37,13 @@ interface Step {
   settle?: { id: string; status?: string; text?: string; error?: string }
   usage?: Record<string, unknown>
   call?: { remote: string; args?: unknown; as?: string; loseAfterMs?: number }
-  permission?: { id?: string; tool?: string; title?: string }
+  permission?: {
+    id?: string
+    tool?: string
+    title?: string
+    /** Overrides the advertised options, e.g. to omit every reject option. */
+    options?: Array<{ optionId: string; name?: string; kind?: string }>
+  }
   raw?: { method: string; params?: unknown; as?: string }
   parallel?: Step[]
   stop?: string
@@ -308,7 +314,7 @@ async function runSteps(steps: readonly Step[], sessionId: string): Promise<stri
           title: step.permission.title ?? step.permission.tool ?? "unknown",
           _meta: { tool_name: step.permission.tool ?? "mcp_opencode.unknown" },
         },
-        options: [
+        options: step.permission.options ?? [
           { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
           { optionId: "allow_always", name: "Allow for session", kind: "allow_always" },
           { optionId: "reject_once", name: "Deny", kind: "reject_once" },
@@ -420,6 +426,12 @@ async function handleLine(line: string) {
       const stopReason = await runSteps(shiftTurn(), sessionId)
       log({ ev: "prompt-done", stopReason })
       send({ id, result: { stopReason, usage: { inputTokens: 11, outputTokens: 3, totalTokens: 14 } } })
+      return
+    }
+    case "session/close": {
+      // ACP close of a throwaway utility session.
+      log({ ev: "session-close", sessionId: String(params.sessionId) })
+      send({ id, result: {} })
       return
     }
     case "session/cancel": {

@@ -22,7 +22,9 @@ export interface CatalogModel {
 export interface DiscoverInput {
   readonly binary: string
   readonly args?: readonly string[]
+  /** The plugin-owned discovery home; `root` is the data root it must sit in. */
   readonly home: string
+  readonly root: string
   readonly cwd?: string
   readonly env: NodeJS.ProcessEnv
   readonly log: Log
@@ -30,7 +32,7 @@ export interface DiscoverInput {
 
 export async function discover(input: DiscoverInput): Promise<CatalogModel[]> {
   const cwd = input.cwd ?? mkdtempSync(join(tmpdir(), "vibe-agent-discovery-"))
-  await prepare({ home: input.home, remotes: [], log: input.log })
+  await prepare({ home: input.home, root: input.root, remotes: [], log: input.log })
   const client = await AcpClient.start({
     binary: input.binary,
     ...(input.args ? { args: input.args } : {}),
@@ -38,7 +40,6 @@ export async function discover(input: DiscoverInput): Promise<CatalogModel[]> {
     env: childEnv(input.env, input.home),
     log: input.log,
     onUpdate: () => {},
-    permission: () => "reject_once",
   })
   try {
     await client.initialize()

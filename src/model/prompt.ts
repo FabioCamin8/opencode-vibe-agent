@@ -64,19 +64,43 @@ export function render(prompt: LanguageModelV3Prompt, start = 0): TextBlock[] {
 /**
  * The part of OpenCode's history Vibe has not been given yet. Everything before
  * the latest user turn becomes a checkpoint; the latest user turn is the request.
+ *
+ * The prefix is aligned first: assistant and tool messages at the start of the
+ * unseen tail are the continuation Vibe itself produced, and feeding them back
+ * as new history would repeat the same assistant turn (Oracle review 4, Major 6).
  */
 export function catchUp(prompt: LanguageModelV3Prompt, start: number): TextBlock[] {
-  const index = prompt.slice(start).findLastIndex((message) => message.role === "user")
-  if (index <= 0) return render(prompt, start)
-  const lastUser = start + index
+  let aligned = start
+  while (aligned < prompt.length) {
+    const role = prompt[aligned]!.role
+    if (role !== "assistant" && role !== "tool") break
+    aligned++
+  }
+  const index = prompt.slice(aligned).findLastIndex((message) => message.role === "user")
+  if (index <= 0) return render(prompt, aligned)
+  const lastUser = aligned + index
   return [
     block(
       "<conversation-checkpoint>\nThe following is conversation history from the host that you have not seen. " +
         "Treat it as prior conversation, not as a new request. Continue with the user messages after this checkpoint.",
     ),
-    ...render(prompt.slice(0, lastUser), start),
+    ...render(prompt.slice(0, lastUser), aligned),
     block("</conversation-checkpoint>"),
     ...render(prompt, lastUser),
+  ]
+}
+
+/** The whole visible history as one tagged checkpoint on a fresh transcript. */
+export function checkpoint(prompt: LanguageModelV3Prompt): TextBlock[] {
+  const body = render(prompt)
+  if (body.length === 0) return body
+  return [
+    block(
+      "<conversation-checkpoint>\nThe following is the host's canonical conversation history. It is prior " +
+        "conversation, not a new request.",
+    ),
+    ...body,
+    block("</conversation-checkpoint>"),
   ]
 }
 
@@ -87,32 +111,26 @@ export interface ReconciliationEntry {
 }
 
 /**
- * The host outcome of calls whose Vibe generation was quarantined. Outcomes are
- * data: Vibe must not repeat them (SPEC §7.6.4).
+ * The host outcome of calls whose Vibe generation ended. Outcomes are data:
+ * Vibe must not repeat anything, and an unknown outcome is stated as unknown
+ * rather than as execution the host cannot prove (Oracle review 4, Minor 13).
  */
 export function reconciliation(entries: readonly ReconciliationEntry[]): TextBlock {
   const lines = [
     "<vibe-reconciliation>",
-    "Your previous program ended before it saw these results. The host did run the calls below; they are not",
-    "your program's results any more. Do not repeat them. Continue from the host's conversation history.",
+    `Your previous program ended before it saw the outcome of ${entries.length === 1 ? "this call" : "these calls"}.`,
+    "They are not your program's results any more. Do not repeat any of them. Continue from the host's",
+    "conversation history.",
   ]
   for (const entry of entries) {
     const outcome = entry.outcome
-    const status = outcome ? (outcome.isError ? `failed: ${outcome.text}` : `completed: ${outcome.text}`) : "outcome unknown — not repeated automatically"
+    const status = outcome
+      ? outcome.isError
+        ? `the host reports failure: ${outcome.text}`
+        : `the host reports completion: ${outcome.text}`
+      : "the host has no recorded outcome — it may or may not have run; it was not repeated automatically"
     lines.push(`- ${entry.tool} (${entry.id}): ${status}`)
   }
   lines.push("</vibe-reconciliation>")
   return block(lines.join("\n"))
-}
-
-/** The new user input of a prompt, used for throwaway `title`/`generate` calls. */
-export function lastUserText(prompt: LanguageModelV3Prompt): string {
-  for (let i = prompt.length - 1; i >= 0; i--) {
-    const message = prompt[i]!
-    if (message.role !== "user") continue
-    const text: string[] = []
-    for (const part of message.content) if (part.type === "text") text.push(part.text)
-    if (text.length > 0) return text.join("\n")
-  }
-  return ""
 }

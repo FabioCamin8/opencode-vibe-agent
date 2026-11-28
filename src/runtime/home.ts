@@ -1,15 +1,17 @@
 // Plugin-owned Vibe homes (SPEC §5, §11).
 //
 // Nothing here reads or writes `~/.vibe`: every path is derived from the
-// platform's local-data directory and the OpenCode session id. On every launch
-// the config and prompt are rewritten, `trusted_folders.toml` is deleted, and a
-// home holding files we did not write is refused.
+// platform's local-data directory and the OpenCode session id. The home is
+// containment-checked on every launch and on deletion: the data root must be
+// absolute, the owned path must be strictly inside it, no component of the path
+// may be a symlink, junction or other reparse point, and the home may not hold
+// configuration we did not write (Paladin H1/H2).
 
 import { createHash } from "node:crypto"
-import { existsSync, rmSync, statSync } from "node:fs"
-import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { lstatSync, readdirSync, realpathSync, rmSync, rmdirSync, unlinkSync } from "node:fs"
+import { mkdir, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
-import { join, sep } from "node:path"
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import {
   AUTO_COMPACT_THRESHOLD,
   DENIED_NATIVE_TOOLS,
@@ -26,8 +28,11 @@ export const TRUSTED_FILE = "trusted_folders.toml"
  * The entries SPEC §5 refuses in a reused home. This is deliberately this exact
  * list and not "anything unknown": Vibe creates its own caches here, and a
  * fail-closed check on those would make the provider unusable after one run.
+ * `.env` is checked for any filesystem type because Vibe's environment layer
+ * loads it before the config layers this plugin controls (Paladin H1).
  */
 const REFUSED = ["tools", "skills", "agents", "plugins", "hooks.toml", "AGENTS.md"]
+const DOTENV = ".env"
 
 export function homesRoot(
   env: NodeJS.ProcessEnv = process.env,
@@ -79,8 +84,12 @@ export interface ConfigInput {
 
 /**
  * The generated `config.toml`. Every key is verified against
- * `.upstream/mistral-vibe/vibe/core/config/vibe_schema.py`; see the report for
- * `allowlist` and for Vibe's own `find`/read-only allowlist migration.
+ * `.upstream/mistral-vibe/vibe/core/config/vibe_schema.py`.
+ *
+ * There is deliberately no `[tools.bash] allowlist`: Vibe's migration refills an
+ * explicit empty list and its default allowlist applies when the key is absent,
+ * so a written list is never a control. Native shell denial rests on catalogue
+ * exclusion plus `permission = "never"` (SPEC §5, Oracle review 4 #11).
  */
 export function configToml(input: ConfigInput): string {
   const lines: string[] = [
@@ -92,13 +101,12 @@ export function configToml(input: ConfigInput): string {
     "enable_auto_approve = false",
     "bypass_tool_permissions = false",
     `system_prompt_id = "${SYSTEM_PROMPT_ID}"`,
+    // Best effort: a model's own threshold and Vibe's clamps win.
     `auto_compact_threshold = ${AUTO_COMPACT_THRESHOLD}`,
     "",
   ]
   for (const name of DENIED_NATIVE_TOOLS) {
-    lines.push(`[tools.${name}]`, `permission = "never"`)
-    if (name === "bash") lines.push("allowlist = []")
-    lines.push("")
+    lines.push(`[tools.${name}]`, `permission = "never"`, "")
   }
   const seen = new Set<string>()
   for (const remote of input.remotes) {
@@ -112,11 +120,20 @@ export function configToml(input: ConfigInput): string {
 
 export interface PrepareInput {
   readonly home: string
+  /** The absolute data root the home must live strictly inside. */
+  readonly root: string
   readonly remotes: readonly string[]
   readonly log?: (level: "warn" | "info", event: string, data?: Record<string, unknown>) => void
 }
 
-export class ForeignHomeError extends Error {
+export class HomeError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "HomeError"
+  }
+}
+
+export class ForeignHomeError extends HomeError {
   constructor(home: string, entry: string) {
     super(
       `Vibe home ${home} contains ${entry}, which this plugin did not write. ` +
@@ -126,10 +143,103 @@ export class ForeignHomeError extends Error {
   }
 }
 
+export class UnsafeHomeError extends HomeError {
+  constructor(home: string, reason: string) {
+    super(`Refusing Vibe home ${home}: ${reason}.`)
+    this.name = "UnsafeHomeError"
+  }
+}
+
+function exists(path: string): boolean {
+  try {
+    lstatSync(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function isLink(path: string): boolean {
+  const stats = lstatSync(path)
+  if (stats.isSymbolicLink()) return true
+  // Windows junctions are reparse points; Node reports them as symbolic links
+  // on current versions, but older ones expose only `isJunction`.
+  const junction = (stats as { isJunction?: () => boolean }).isJunction
+  return typeof junction === "function" ? junction.call(stats) : false
+}
+
+/** Case-insensitive on Windows, exact elsewhere. */
+function samePath(left: string, right: string): boolean {
+  const a = resolve(left)
+  const b = resolve(right)
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b
+}
+
+function inside(root: string, path: string): boolean {
+  const rel = relative(resolve(root), resolve(path))
+  return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel)
+}
+
+/**
+ * The owned path and every launch-sensitive entry must be real directories and
+ * files, not links: a redirected home would be written by us and read by Vibe
+ * (Paladin H2).
+ */
+function assertNoLinks(path: string, stopAt: string) {
+  const parts = relative(resolve(stopAt), resolve(path)).split(sep).filter(Boolean)
+  let current = resolve(stopAt)
+  for (const part of parts) {
+    current = join(current, part)
+    if (!exists(current)) continue
+    if (isLink(current)) throw new UnsafeHomeError(path, `${current} is a link or reparse point`)
+    let real: string
+    try {
+      real = realpathSync.native(current)
+    } catch {
+      real = realpathSync(current)
+    }
+    if (!samePath(real, current)) throw new UnsafeHomeError(path, `${current} resolves to ${real}`)
+  }
+}
+
+/** `.env` counts in every filesystem type: Vibe loads it before our config. */
+function assertNoDotenv(home: string) {
+  const path = join(home, DOTENV)
+  if (exists(path)) throw new ForeignHomeError(home, `${DOTENV} (any type)`)
+}
+
 function assertOwned(home: string) {
   for (const entry of REFUSED) {
-    if (existsSync(join(home, entry))) throw new ForeignHomeError(home, entry)
+    if (exists(join(home, entry))) throw new ForeignHomeError(home, entry)
   }
+  assertNoDotenv(home)
+  // Prompt files are ours alone; a foreign one would be loaded in our name.
+  const prompts = join(home, dirname(PROMPT_FILE))
+  if (exists(prompts)) {
+    const stats = lstatSync(prompts)
+    if (!stats.isDirectory() || isLink(prompts)) {
+      throw new UnsafeHomeError(home, `${prompts} is not a plain directory`)
+    }
+    for (const entry of readdirSync(prompts)) {
+      if (entry !== "opencode.md") throw new ForeignHomeError(home, `${join(dirname(PROMPT_FILE), entry)}`)
+    }
+  }
+  if (isUserVibeHome(home)) {
+    throw new UnsafeHomeError(home, "it is inside the user's own Vibe home")
+  }
+}
+
+function assertContainment(root: string, home: string) {
+  if (!isAbsolute(root)) throw new UnsafeHomeError(home, `the data root ${root} is not absolute`)
+  if (!isAbsolute(home)) throw new UnsafeHomeError(home, "the home path is not absolute")
+  if (!inside(root, home)) throw new UnsafeHomeError(home, `it is not a child of the data root ${root}`)
+  assertNoLinks(home, root)
+}
+
+async function writeOwned(path: string, contents: string) {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+  await writeFile(path, contents, { encoding: "utf8", mode: 0o600, flag: "w" })
+  if (isLink(path)) throw new UnsafeHomeError(path, "the written file became a link")
 }
 
 /**
@@ -137,40 +247,68 @@ function assertOwned(home: string) {
  * refuses a home that holds anything foreign (SPEC §5).
  */
 export async function prepare(input: PrepareInput): Promise<void> {
-  await mkdir(join(input.home, "prompts"), { recursive: true })
-  if (existsSync(input.home)) assertOwned(input.home)
-  rmSync(join(input.home, TRUSTED_FILE), { force: true })
-  await writeFile(join(input.home, CONFIG_FILE), configToml({ remotes: input.remotes }), "utf8")
-  await writeFile(join(input.home, PROMPT_FILE), systemPrompt(), "utf8")
+  assertContainment(input.root, input.home)
+  if (exists(input.home)) {
+    const stats = lstatSync(input.home)
+    if (!stats.isDirectory()) throw new UnsafeHomeError(input.home, "it is not a directory")
+  }
+  await mkdir(input.home, { recursive: true, mode: 0o700 })
+  // Re-checked after creation: the directory must still be ours and unlinked.
+  assertNoLinks(input.home, input.root)
+  assertOwned(input.home)
+  const trusted = join(input.home, TRUSTED_FILE)
+  if (exists(trusted)) rmSync(trusted, { force: true })
+  await writeOwned(join(input.home, CONFIG_FILE), configToml({ remotes: input.remotes }))
+  await writeOwned(join(input.home, PROMPT_FILE), systemPrompt())
   input.log?.("info", "home.prepared", { home: input.home })
 }
 
-/** Reads the config we last wrote; used by tests and diagnostics only. */
-export async function readConfig(home: string): Promise<string> {
-  return readFile(join(home, CONFIG_FILE), "utf8")
-}
-
-export function homeExists(home: string): boolean {
-  try {
-    return statSync(home).isDirectory()
-  } catch {
-    return false
+/**
+ * Deletion uses the same containment rules. A linked home is unlinked, never
+ * followed; anything redirected above it is refused (Paladin H2).
+ */
+export function removeHome(root: string, home: string): void {
+  if (!isAbsolute(root)) throw new UnsafeHomeError(home, `the data root ${root} is not absolute`)
+  if (!isAbsolute(home)) throw new UnsafeHomeError(home, "the home path is not absolute")
+  if (!inside(root, home)) throw new UnsafeHomeError(home, `it is not a child of the data root ${root}`)
+  if (!exists(home)) return
+  if (isLink(home)) {
+    // Remove the link itself. A recursive remove would follow a junction on
+    // Windows instead of unlinking it.
+    try {
+      unlinkSync(home)
+    } catch {
+      rmdirSync(home)
+    }
+    return
   }
-}
-
-export function removeHome(home: string): void {
+  assertNoLinks(home, root)
+  if (isUserVibeHome(home)) throw new UnsafeHomeError(home, "it is inside the user's own Vibe home")
   rmSync(home, { recursive: true, force: true })
 }
 
 /**
- * The child environment: inherited minus **every** `VIBE_*` variable, plus the
- * plugin's own `VIBE_HOME`. Windows environment names are case-insensitive.
+ * Interpreters and loaders read behavior from the environment. They are dropped
+ * so a value inherited from the launching shell cannot change what `vibe-acp`
+ * loads (Paladin H3). `UV_*` is dropped as a group: the documented uv variables
+ * either redirect the interpreter, the tool directory or the index.
+ */
+const DROPPED = ["NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH"]
+const DROPPED_PREFIXES = ["VIBE_", "PYTHON", "DYLD_", "UV_"]
+
+/**
+ * The child environment: inherited minus every `VIBE_*` variable, plus the
+ * plugin's own `VIBE_HOME`. The rest of the user environment is kept because
+ * Vibe's keyring integration needs it. Windows environment names are
+ * case-insensitive.
  */
 export function childEnv(base: NodeJS.ProcessEnv, home: string): Record<string, string> {
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(base)) {
     if (value === undefined) continue
-    if (key.toUpperCase().startsWith("VIBE_")) continue
+    const upper = key.toUpperCase()
+    if (DROPPED_PREFIXES.some((prefix) => upper.startsWith(prefix))) continue
+    if (DROPPED.includes(upper)) continue
     env[key] = value
   }
   env.VIBE_HOME = home
@@ -180,5 +318,15 @@ export function childEnv(base: NodeJS.ProcessEnv, home: string): Record<string, 
 /** `~/.vibe` must never be produced by `homePath` (checked in tests and gates). */
 export function isUserVibeHome(path: string, home: string = homedir()): boolean {
   const userHome = join(home, ".vibe")
-  return path === userHome || path.startsWith(userHome + sep)
+  return samePath(path, userHome) || inside(userHome, path)
+}
+
+/**
+ * The optional diagnostic log path must be absolute and must never point into
+ * the user's own Vibe home (Oracle review 4, public-interface paragraph).
+ */
+export function validateLogPath(path: string): string {
+  if (!isAbsolute(path)) throw new HomeError(`The logPath option must be absolute: ${path}`)
+  if (isUserVibeHome(path)) throw new HomeError(`The logPath option may not be inside ~/.vibe: ${path}`)
+  return path
 }

@@ -91,43 +91,51 @@ export function make(): (event: TurnEvent) => LanguageModelV3StreamPart[] {
 }
 
 export interface UsageSnapshot {
-  readonly input: number
-  readonly cached: number
-  readonly output: number
-  readonly total: number
+  /** Undefined means Vibe did not report the field; it never becomes zero. */
+  readonly input?: number
+  readonly cached?: number
+  readonly output?: number
+  readonly total?: number
 }
 
-export const ZERO: UsageSnapshot = { input: 0, cached: 0, output: 0, total: 0 }
+export const ZERO: UsageSnapshot = {}
 
 /** Vibe reports session-cumulative usage; a step reports the difference. */
 export function delta(before: UsageSnapshot, after: UsageSnapshot): LanguageModelV3Usage {
-  const input = Math.max(0, after.input - before.input)
-  const cached = Math.max(0, after.cached - before.cached)
-  const output = Math.max(0, after.output - before.output)
+  const diff = (from: number | undefined, to: number | undefined): number | undefined => {
+    if (to === undefined) return undefined
+    if (from === undefined) return to
+    return Math.max(0, to - from)
+  }
+  const input = diff(before.input, after.input)
+  const cached = diff(before.cached, after.cached)
   return {
     inputTokens: {
       total: input,
-      noCache: Math.max(0, input - cached),
+      noCache: input === undefined || cached === undefined ? undefined : Math.max(0, input - cached),
       cacheRead: cached,
       cacheWrite: undefined,
     },
-    outputTokens: { total: output, text: output, reasoning: undefined },
+    // Vibe reports one output count. Labelling all of it `text` would be a
+    // claim about a split it never made, so only the total is reported.
+    outputTokens: { total: diff(before.output, after.output), text: undefined, reasoning: undefined },
   }
 }
 
-/** Reads `usage_update` (top level + `_meta`) and `PromptResponse.usage`. */
+/**
+ * Reads `usage_update` (top level + `_meta`) and `PromptResponse.usage`.
+ * Unknown fields stay undefined (Oracle review 4, Major 9).
+ */
 export function readUsage(update: Record<string, unknown>): UsageSnapshot | undefined {
   const meta = (update._meta ?? {}) as Record<string, unknown>
   const number = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : undefined)
   const prompt = number(meta.promptTokens) ?? number(update.used)
   const completion = number(meta.completionTokens)
-  const cached = number(meta.cachedTokens)
-  const total = number(meta.totalTokens)
   if (prompt === undefined && completion === undefined) return undefined
   return {
-    input: prompt ?? 0,
-    cached: cached ?? 0,
-    output: completion ?? 0,
-    total: total ?? (prompt ?? 0) + (completion ?? 0),
+    ...(prompt === undefined ? {} : { input: prompt }),
+    ...(number(meta.cachedTokens) === undefined ? {} : { cached: number(meta.cachedTokens) }),
+    ...(completion === undefined ? {} : { output: completion }),
+    ...(number(meta.totalTokens) === undefined ? {} : { total: number(meta.totalTokens) }),
   }
 }

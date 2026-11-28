@@ -3,9 +3,9 @@
 // Order: option → VIBE_ACP_PATH → PATH → ~/.t3/tools/mistral-vibe/<newest>/<platform>
 // → uv tool dir. Everything is injectable so tests stay on the local filesystem.
 
-import { existsSync, readdirSync, statSync } from "node:fs"
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { isAbsolute, join } from "node:path"
 
 export interface LocateOptions {
   /** Absolute path from the plugin's own options. */
@@ -17,11 +17,19 @@ export interface LocateOptions {
 
 const EXE = process.platform === "win32" ? "vibe-acp.exe" : "vibe-acp"
 
-function isFile(path: string): boolean {
+/**
+ * A candidate is only usable if it resolves to a canonical absolute path: an
+ * automatic choice must not depend on the working directory or on a link an
+ * unprivileged writer can replace (Paladin H3).
+ */
+function canonical(path: string): string | undefined {
+  if (!isAbsolute(path)) return undefined
   try {
-    return statSync(path).isFile()
+    if (!statSync(path).isFile()) return undefined
+    const real = realpathSync(path)
+    return isAbsolute(real) ? real : undefined
   } catch {
-    return false
+    return undefined
   }
 }
 
@@ -29,10 +37,12 @@ function fromPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | u
   const pathValue = env.PATH ?? env.Path ?? env.path ?? ""
   const separator = platform === "win32" ? ";" : ":"
   for (const directory of pathValue.split(separator)) {
-    if (!directory) continue
+    // A relative PATH entry is resolved against this process's cwd, not the
+    // child's: it is never trusted for an automatic choice.
+    if (!directory || !isAbsolute(directory)) continue
     for (const name of platform === "win32" ? [EXE, "vibe-acp"] : ["vibe-acp"]) {
-      const candidate = join(directory, name)
-      if (isFile(candidate)) return candidate
+      const candidate = canonical(join(directory, name))
+      if (candidate) return candidate
     }
   }
   return undefined
@@ -62,8 +72,8 @@ function fromT3Tools(home: string, platform: NodeJS.Platform): string | undefine
     // Newest install first; the platform directory name is not ours to predict.
     for (const candidatePlatform of platforms) {
       for (const name of platform === "win32" ? [EXE, "vibe-acp"] : ["vibe-acp"]) {
-        const candidate = join(versionDir, candidatePlatform, name)
-        if (isFile(candidate)) return candidate
+        const candidate = canonical(join(versionDir, candidatePlatform, name))
+        if (candidate) return candidate
       }
     }
   }
@@ -78,9 +88,10 @@ function fromUv(home: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform)
     env.UV_TOOL_DIR ? join(env.UV_TOOL_DIR, "mistral-vibe") : undefined,
   ].filter((value): value is string => typeof value === "string" && value.length > 0)
   for (const directory of directories) {
+    if (!isAbsolute(directory)) continue
     for (const name of names) {
-      const candidate = join(directory, name)
-      if (isFile(candidate)) return candidate
+      const candidate = canonical(join(directory, name))
+      if (candidate) return candidate
     }
   }
   return undefined
@@ -104,11 +115,10 @@ export function locate(options: LocateOptions = {}): string | undefined {
   const platform = options.platform ?? process.platform
   const home = options.home ?? homedir()
 
-  if (options.binary) {
-    if (isFile(options.binary)) return options.binary
-    return undefined
-  }
+  // An explicit absolute path is the operator's own choice; a relative one is
+  // refused because it would resolve against an unrelated working directory.
+  if (options.binary) return canonical(options.binary)
   const configured = env.VIBE_ACP_PATH
-  if (configured && isFile(configured)) return configured
+  if (configured) return canonical(configured)
   return fromPath(env, platform) ?? fromT3Tools(home, platform) ?? fromUv(home, env, platform)
 }

@@ -6,7 +6,14 @@
 //   MCP remote     `read` (identifier-safe, published raw, unique per generation)
 //   Vibe display   `opencode_read` (config `[tools.opencode_read]`)
 //   Vibe route     `mcp_opencode.read` (`_meta.tool_name`)
+//
+// Admission is checked before the body is read: route, exactly one bearer
+// credential (constant-time), loopback `Host`, no browser `Origin`, then the
+// generation's own state. A request with no bytes out yet must not be cut by a
+// server-side deadline, so Bun's idle timeout is disabled explicitly and the
+// real disconnect signal is the fence (Oracle review 4, Blocker 1; Paladin L1).
 
+import { timingSafeEqual } from "node:crypto"
 import type { LanguageModelV3FunctionTool } from "@ai-sdk/provider"
 import { Server } from "@modelcontextprotocol/sdk/server/index.js"
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js"
@@ -15,7 +22,7 @@ import {
   ListToolsRequestSchema,
   type CallToolResult,
 } from "@modelcontextprotocol/sdk/types.js"
-import { GONE_TOOL_MESSAGE, TOOL_PREFIX, TOOL_ROUTE_PREFIX, mcpToolName, toolDisplayName } from "../config.ts"
+import { GONE_TOOL_MESSAGE, mcpToolName, toolDisplayName } from "../config.ts"
 import type { Log } from "../log.ts"
 import type { Call, Interface as Table } from "./invocations.ts"
 
@@ -26,6 +33,9 @@ export interface PublishedTool {
   readonly description?: string
   readonly inputSchema: unknown
 }
+
+/** Largest accepted JSON-RPC body. A security ceiling, not a concurrency cap. */
+export const MAX_BODY_BYTES = 16 * 1024 * 1024
 
 /**
  * Allocates one collision-free remote name per OpenCode tool. A sanitized form
@@ -79,16 +89,24 @@ declare const Bun:
       serve(options: {
         port: number
         hostname: string
+        idleTimeout?: number
         fetch: (request: Request) => Promise<Response> | Response
       }): BunServer
     }
   | undefined
 
+/** Exactly one `Bearer <credential>`, compared in constant time. */
 function authorized(request: Request, token: string): boolean {
   const header = request.headers.get("authorization")
   if (header === null) return false
-  const [scheme, value] = header.split(" ")
-  return scheme?.toLowerCase() === "bearer" && value === token
+  const parts = header.split(" ")
+  if (parts.length !== 2) return false
+  const [scheme, value] = parts as [string, string]
+  if (scheme.toLowerCase() !== "bearer") return false
+  const presented = Buffer.from(value, "utf8")
+  const expected = Buffer.from(token, "utf8")
+  if (presented.length !== expected.length) return false
+  return timingSafeEqual(presented, expected)
 }
 
 function json(status: number, body: unknown): Response {
@@ -103,28 +121,54 @@ export async function start(options: BridgeOptions): Promise<Bridge> {
   const byRemote = new Map(published.map((tool) => [tool.remote, tool]))
   const route = `/${options.generation}/mcp`
   let closing = false
+  let authority = ""
   if (Bun === undefined) throw new Error("vibe-agent: the bridge needs the Bun runtime")
 
   async function handle(request: Request): Promise<Response> {
-    const path = new URL(request.url).pathname
+    const url = new URL(request.url)
     // The generation route and token are the fence: anything else is refused
     // before a tool name or argument is looked at (SPEC §7.2).
-    if (path !== route) return json(404, { error: "no such bridge route" })
+    if (url.pathname !== route) return json(404, { error: "no such bridge route" })
+    // A rebound hostname can reach a loopback listener; only the authority this
+    // listener was started for is accepted (Paladin L1).
+    if (authority !== "" && request.headers.get("host") !== authority) {
+      return json(421, { error: "unexpected Host" })
+    }
+    // A browser origin is never a Vibe client, and CORS is not authentication.
+    if (request.headers.get("origin") !== null) return json(403, { error: "origin not allowed" })
     if (!authorized(request, options.token)) return json(401, { error: "unauthorized" })
     if (closing || !options.table.isLive(options.generation)) {
       return json(401, { error: "this Vibe generation is no longer accepting tool calls" })
     }
     if (request.method !== "POST") return json(405, { error: "method not allowed" })
 
+    const declared = Number(request.headers.get("content-length") ?? "0")
+    if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+      return json(413, { error: "request body too large" })
+    }
+    let text: string
+    try {
+      text = await request.text()
+    } catch {
+      return json(400, { error: "unreadable body" })
+    }
+    if (text.length > MAX_BODY_BYTES) return json(413, { error: "request body too large" })
     let body: unknown
     try {
-      body = await request.json()
+      body = JSON.parse(text) as unknown
     } catch {
       body = undefined
     }
+    // A batch would need per-call loss tracking the transport does not give us,
+    // so it is refused rather than half-accounted for (Paladin M2).
+    if (Array.isArray(body)) return json(400, { error: "JSON-RPC batches are not supported" })
 
+    // A signal that was already aborted before this handler ran is a loss with
+    // no request to answer: nothing may be executed for it.
+    let aborted = request.signal.aborted
     let call: Call | undefined
     let answered = false
+
     const server = new Server({ name: "opencode", version: "1.0.0" }, { capabilities: { tools: {} } })
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: published.map((tool) => ({
@@ -142,6 +186,10 @@ export async function start(options: BridgeOptions): Promise<Bridge> {
       if (!tool) {
         options.log("warn", "bridge.tool.unknown", { generation: options.generation, name })
         return { content: [{ type: "text", text: GONE_TOOL_MESSAGE }], isError: true }
+      }
+      if (aborted) {
+        options.log("warn", "bridge.call.refused", { generation: options.generation, tool: tool.opencode })
+        return { content: [{ type: "text", text: "The agent closed this tool call before the host ran it." }], isError: true }
       }
       const received = options.table.receive({
         generation: options.generation,
@@ -164,6 +212,7 @@ export async function start(options: BridgeOptions): Promise<Bridge> {
     // A client that abandons the request aborts its signal; that is the only
     // reliable disconnect signal in the Bun runtime (SPEC §7.6).
     request.signal.addEventListener("abort", () => {
+      aborted = true
       if (!call || answered) return
       options.log("warn", "bridge.request.lost", { generation: options.generation, id: call.id })
       call.lost()
@@ -171,13 +220,15 @@ export async function start(options: BridgeOptions): Promise<Bridge> {
     await server.connect(transport)
     const response = await transport.handleRequest(request, { parsedBody: body })
     answered = true
+    call?.answered()
     void transport.close().catch(() => {})
     void server.close().catch(() => {})
     return response
   }
 
-  const http = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: handle })
+  const http = Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, fetch: handle })
   const port = http.port
+  authority = `127.0.0.1:${port}`
 
   return {
     url: `http://127.0.0.1:${port}${route}`,
@@ -190,15 +241,3 @@ export async function start(options: BridgeOptions): Promise<Bridge> {
     },
   }
 }
-
-/** Vibe's display name for a remote tool, used for `[tools.<display>]`. */
-export function displayOf(remote: string): string {
-  return toolDisplayName(remote)
-}
-
-/** Vibe's route for a remote tool, seen in `_meta.tool_name`. */
-export function routeOf(remote: string): string {
-  return `${TOOL_ROUTE_PREFIX}${remote}`
-}
-
-export { TOOL_PREFIX }
