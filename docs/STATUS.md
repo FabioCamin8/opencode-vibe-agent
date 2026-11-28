@@ -508,3 +508,23 @@ Run Phase 3 step 0 - the fake-agent packaged-host W6 proof, no Vibe and no infer
 the remaining W6/W7 items on the pinned Vibe and W1-W5, W8. Live inference stays NO-GO until the credential route is
 confirmed on the owner's machine: one `vibe --setup` sign-in, then one turn whose `account/read` reports plan kind
 `chat`, a `vibe`-scoped key and no PAYG. Nothing is published before owner acceptance.
+
+## Owner decisions, 2026-11-29 (scope correction; supersedes the file-only worker scope)
+1. Billing: the owner disables pay-as-you-go in the Mistral account settings. The existing fail-closed PAYG check stays;
+   no additional billing infrastructure.
+2. Authentication: the corrected SPEC §9.9 rule is approved. Official Vibe subscription credentials, including
+   Vibe-scoped keys, are accepted; ordinary API keys and unsupported scopes are refused. Authentication stays entirely
+   inside the official Vibe runtime.
+3. Architecture: the file-only worker (SPEC v0.4) drifted from the approved direction. v0.1.0 is a lightweight
+   practical ACP adapter comparable to T3 Code's Vibe integration, retaining native shell, file operations, search,
+   agent context and instructions, skills, MCP configuration, and persistent sessions and caching where supported.
+   Skills and MCP are configured by the user through official Vibe mechanisms; no bridges, sync, imports or config
+   manager. No automatic overwriting of user-managed optional settings.
+4. Permissions: reassess adopting Vibe's native permission model; full OpenCode parity is not required, but nothing may
+   silently bypass OpenCode restrictions or be presented as enforcing rules it does not enforce. Material tradeoffs go
+   to the owner.
+5. Sessions: prefer persistent ACP sessions; no advanced recovery, transcript sync, fork or crash recovery in v0.1.0.
+6. Hardening of the file-only design is paused. Fix round 4 was cancelled mid-run; its partial work is in
+   `git stash` "fix-round-4-partial" (PAYG fail-closed, machines flag, step-0 prep) for reuse.
+7. Next: research Y (T3 Code / pi-vibe-acp comparison, removal inventory), SPEC v0.5 and acceptance, GPT-6.2 Sol
+   Medium review of the revised architecture, then implementation.
