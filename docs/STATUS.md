@@ -82,5 +82,10 @@ Implementation of the ACP+MCP provider is PAUSED beyond PoC until resolved. Step
 - All three independent sources (Council, Oracle, F) converge: B1 has no compliant in-scope workaround in Vibe 3.1.4.
 
 ## Escalated to owner (2026-11-28): B1 decision pending
+## Owner-requested architecture investigation (2026-11-28) — DONE, awaiting owner decision
+- Research G (T3 ACP), H (OMO background + OpenCode runtime), I (native tools + upstream), PoC N1–N3, docs/ARCHITECTURE-OPTIONS.md.
+- Oracle review 2 (gpt-6.2-sol medium) -> docs/reviews/2026-11-28-oracle-architecture-options.md: recommends **A (MCP-only) with documented limits**; B disqualified at the proposed permission fidelity (OpenCode `shell` per-command parsing cannot be reproduced without a second policy interpretation); C violates ownership.
+- Key fact: OpenCode V2 `subagent` is always background + wake, so delegation is unaffected by B1 in every option.
+- Production implementation remains PAUSED pending owner decision. Upstream issue draft v2 not published.
 ## Next action
 Await owner decision on B1. No further allowance-consuming PoC runs until direction is chosen.
