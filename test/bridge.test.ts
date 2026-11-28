@@ -348,6 +348,32 @@ describe("bridge endpoint", () => {
   )
 
   test(
+    "an oversized body is refused before it is read",
+    async () => {
+      const h = harness({ turns: [[{ call: { remote: "read", args: { value: "a" }, as: "first" } }]] })
+      try {
+        await drive(h, { sessionID: "s1", prompt: userPrompt("go"), tools: [tool("read")] })
+        const bridge = h.bridge()!
+        // The declared length alone is already over the ceiling.
+        const refused = await raw({
+          url: bridge.url,
+          headers: { host: new URL(bridge.url).host, authorization: `Bearer ${bridge.token}` },
+          body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"value":"${"a".repeat(16 * 1024 * 1024)}"}}}`,
+        })
+        // Refused before parsing: either the documented 413, or a reset while
+        // the oversized body was still streaming. Both are a refusal, and no
+        // call may be recorded for it.
+        expect([413, 0]).toContain(refused.status)
+        // Only the cohort call from the prompt ran.
+        expect(h.entries("call")).toHaveLength(1)
+      } finally {
+        await h.dispose()
+      }
+    },
+    30_000,
+  )
+
+  test(
     "a parked request survives past Bun's ten-second idle deadline",
     async () => {
       const h = harness({

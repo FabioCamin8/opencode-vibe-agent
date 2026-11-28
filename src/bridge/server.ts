@@ -144,6 +144,9 @@ export async function start(options: BridgeOptions): Promise<Bridge> {
 
     const declared = Number(request.headers.get("content-length") ?? "0")
     if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+      // Discard the rest of an oversized body so the peer receives the refusal
+      // instead of a reset connection.
+      await request.body?.cancel().catch(() => {})
       return json(413, { error: "request body too large" })
     }
     let text: string
