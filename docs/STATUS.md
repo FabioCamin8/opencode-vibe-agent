@@ -87,5 +87,13 @@ Implementation of the ACP+MCP provider is PAUSED beyond PoC until resolved. Step
 - Oracle review 2 (gpt-6.2-sol medium) -> docs/reviews/2026-11-28-oracle-architecture-options.md: recommends **A (MCP-only) with documented limits**; B disqualified at the proposed permission fidelity (OpenCode `shell` per-command parsing cannot be reproduced without a second policy interpretation); C violates ownership.
 - Key fact: OpenCode V2 `subagent` is always background + wake, so delegation is unaffected by B1 in every option.
 - Production implementation remains PAUSED pending owner decision. Upstream issue draft v2 not published.
+
+## Owner decision (2026-11-28): architecture A approved
+- MCP-only; OpenCode is the authoritative execution, permission and session-lifecycle owner. No hybrid, no T3-style native execution, no OMO change, no separate delegation mechanism.
+- All four release conditions of Oracle review 2 are mandatory (SPEC §17): native execution denied at call time incl. project overrides; OpenCode's committed result authoritative after a Vibe timeout; a timeout is never proof of non-execution; invocation identity separates repeated calls from transport replay (never dedupe by name+args); ambiguous recovery fails closed; cancellation and late approvals keep OpenCode semantics.
+- Document the cumulative 60 s limit and the required use of OpenCode's managed background shell for long commands.
+- Upstream issue published (owner-approved after 3 corrections): https://github.com/mistralai/mistral-vibe/issues/1692
+- Testing: deterministic/mocked wherever sufficient; live Vibe only for final integration gates. Preserve global Vibe config, T3 sessions, unrelated worktrees. Stop for external acceptance before release.
+
 ## Next action
-Await owner decision on B1. No further allowance-consuming PoC runs until direction is chosen.
+Research J (Vibe bridge facts: denial, project overrides, approval, call identity, ordering, cancellation, resume, prompt) and K (OpenCode claude-agent park/resume, doStream contract, tests) running; then SPEC v0.2 -> implementation -> Oracle review.
