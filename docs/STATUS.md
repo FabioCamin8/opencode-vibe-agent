@@ -365,7 +365,7 @@ split, and `docs/SPEC.md` §6, §4.3, §9.5, §9.6 and §9.9 were updated for R1
 - Metrics, same counting as the earlier rounds (every line of every `.ts` file, comments included):
   | | after fix round 1 | after fix round 2 |
   | --- | --- | --- |
-  | production | 3,539 LOC / 14 files | 3,690 LOC / 14 files |
+  | production | 3,539 LOC / 14 files | 3,689 LOC / 14 files |
   | tests | 3,148 LOC / 17 files | 3,458 LOC / 17 files |
   | runtime deps | 4 | 4 (`@agentclientprotocol/sdk`, `@ai-sdk/provider`, `@opencode/plugin`, `effect`) |
   | dev deps | 2 | 2 (`@types/bun`, `@types/node`) |

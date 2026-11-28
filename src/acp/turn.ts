@@ -334,7 +334,7 @@ export class Turns {
     let response: PromptResponse | undefined
     let clean = false
     try {
-      client = await this.open(live, input, { utility: false, cwd: live.binding.location })
+      client = await this.open(live, { utility: false, cwd: live.binding.location })
       const session = await client.newSession(live.binding.location)
       live.acp = session.sessionId
       // The final model, thinking level and approval mode are selected *first*:
@@ -417,7 +417,7 @@ export class Turns {
       let failure: unknown
       let response: PromptResponse | undefined
       try {
-        client = await this.open(live, input, { utility: true, cwd: this.utilityDirectory() })
+        client = await this.open(live, { utility: true, cwd: this.utilityDirectory() })
         const session = await client.newSession(this.utilityDirectory())
         live.acp = session.sessionId
         // Same order as a primary turn: the selection first, then the allowance,
@@ -484,7 +484,6 @@ export class Turns {
    */
   private async open(
     live: Live,
-    input: RunInput,
     options: { readonly utility: boolean; readonly cwd: string },
   ): Promise<AcpClient> {
     const launcher = this.options.launcher
