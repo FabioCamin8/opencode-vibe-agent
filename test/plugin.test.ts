@@ -2,12 +2,16 @@
 // the kind header, the error flag, retries off, and cleanup on dispose.
 //
 // The catalog cache is seeded so no discovery (and therefore no Vibe process)
-// runs: this suite is pure hook wiring.
+// runs: those suites are pure hook wiring. The one discovery test seeds nothing
+// and drives a real scripted fake instead.
 
 import { describe, expect, test } from "bun:test"
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import plugin from "../src/plugin.ts"
 import { KIND_HEADER, PACKAGE_NAME, PROVIDER_ID, PROVIDER_PACKAGE, STORAGE_CATALOG } from "../src/config.ts"
-import { MemoryStorage } from "./lib/harness.ts"
+import { AGENT, MemoryStorage } from "./lib/harness.ts"
 
 interface Hook {
   readonly name: string
@@ -23,20 +27,28 @@ interface Stub {
   readonly storage: MemoryStorage
 }
 
-function stub(): Stub {
+interface StubInput {
+  /** Seed a fresh catalog cache, so setup starts no discovery. Default true. */
+  readonly cached?: boolean
+  readonly options?: Record<string, unknown>
+}
+
+function stub(input: StubInput = {}): Stub {
   const storage = new MemoryStorage()
-  storage.values.set(STORAGE_CATALOG, {
-    models: [
-      { id: "devstral-small", name: "Devstral Small", thinking: ["low", "high"] },
-      { id: "mistral-large", name: "Mistral Large", thinking: [] },
-    ],
-    fetched: Date.now(),
-  })
+  if (input.cached !== false) {
+    storage.values.set(STORAGE_CATALOG, {
+      models: [
+        { id: "devstral-small", name: "Devstral Small", thinking: ["low", "high"] },
+        { id: "mistral-large", name: "Mistral Large", thinking: [] },
+      ],
+      fetched: Date.now(),
+    })
+  }
   const hooks: Hook[] = []
   const added: Stub["added"] = []
   const state = { reloads: 0 }
   const context: Record<string, unknown> = {
-    options: {},
+    options: { ...(input.options ?? {}) },
     location: { directory: process.cwd() },
     storage,
     provider: {
@@ -159,4 +171,78 @@ describe("plugin", () => {
     await cleanup?.()
     await cleanup?.()
   })
+
+  test(
+    "dispose joins a discovery child that is still starting",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "vibe-plugin-discovery-"))
+      const scriptPath = join(dir, "script.json")
+      const logPath = join(dir, "fake.jsonl")
+      writeFileSync(scriptPath, JSON.stringify({ stallInitializeMs: 8_000, turns: [[{ text: "never" }]] }), "utf8")
+      writeFileSync(logPath, "", "utf8")
+      const restore = isolateDataRoot(dir)
+      try {
+        const s = stub({
+          cached: false,
+          options: { binary: process.execPath, args: [AGENT, scriptPath, logPath, dir] },
+        })
+        const cleanup = await plugin.setup(s.context as never)
+        // Setup returns while discovery is still handshaking.
+        await waitFor(() => (entries(logPath, "recv").some((entry) => entry.method === "initialize") ? true : undefined))
+
+        const started = Date.now()
+        await cleanup?.()
+        // Teardown closes the starting child and joins the work; it never waits
+        // for the stalled handshake (Oracle re-check 1 #6).
+        expect(Date.now() - started).toBeLessThan(5_000)
+        await waitFor(() => (entries(logPath, "stdin-eof").length > 0 ? true : undefined))
+        // Nothing was learned, so the cache was never written.
+        expect(s.storage.values.get(STORAGE_CATALOG)).toBeUndefined()
+        expect(entries(logPath, "session-new")).toHaveLength(0)
+      } finally {
+        restore()
+      }
+    },
+    45_000,
+  )
 })
+
+/**
+ * Points the plugin's data root at `dir` for the duration of a test; the plugin
+ * derives it from the environment on every call.
+ */
+function isolateDataRoot(dir: string): () => void {
+  const names = ["LOCALAPPDATA", "XDG_DATA_HOME", "HOME", "USERPROFILE"] as const
+  const saved = new Map(names.map((name) => [name, process.env[name]]))
+  for (const name of names) process.env[name] = dir
+  return () => {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+  }
+}
+
+function entries(path: string, event: string): Array<Record<string, unknown>> {
+  let text = ""
+  try {
+    text = readFileSync(path, "utf8")
+  } catch {
+    return []
+  }
+  return text
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .filter((entry) => entry.ev === event)
+}
+
+async function waitFor<T>(probe: () => T | undefined, timeoutMs = 10_000): Promise<T> {
+  const start = Date.now()
+  for (;;) {
+    const value = probe()
+    if (value !== undefined) return value
+    if (Date.now() - start > timeoutMs) throw new Error("waitFor timed out")
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}

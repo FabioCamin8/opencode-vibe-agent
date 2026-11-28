@@ -468,6 +468,49 @@ describe("stop windows", () => {
   )
 
   test(
+    "a stop during a utility handshake closes the starting child and spawns a new one later",
+    async () => {
+      const h = harness({
+        processes: [
+          { stallInitializeMs: 8_000, turns: [[{ text: "never" }]] },
+          { turns: [[{ text: "a title" }]] },
+        ],
+      })
+      try {
+        const controller = new AbortController()
+        const running = drive(h, {
+          sessionID: "s1",
+          prompt: userPrompt("name this session"),
+          kind: "title",
+          signal: controller.signal,
+        })
+        await h.waitFor(() => (h.entries("recv").some((entry) => entry.method === "initialize") ? true : undefined))
+        controller.abort()
+        const first = await running
+        expect(finish(first)!.finishReason.raw).toBe("cancelled")
+        // The starting child is stopped rather than awaited: it never reached a
+        // session, and its stdin closed while it was still handshaking.
+        await h.waitFor(() => (h.entries("stdin-eof").length > 0 ? true : undefined))
+        expect(h.entries("session-new")).toHaveLength(0)
+
+        // A stopped startup is not a poisoned one: the next utility request is
+        // a fresh process.
+        const second = await drive(h, {
+          sessionID: "s1",
+          prompt: userPrompt("name this session"),
+          kind: "title",
+        })
+        expect(text(second)).toBe("a title")
+        expect(finish(second)!.finishReason.unified).toBe("stop")
+        expect(h.entries("session-new")).toHaveLength(1)
+      } finally {
+        await h.dispose()
+      }
+    },
+    45_000,
+  )
+
+  test(
     "a stop during the dirty write prompts nothing",
     async () => {
       const storage = new Gated()
