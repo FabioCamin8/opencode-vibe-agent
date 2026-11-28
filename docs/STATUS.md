@@ -39,3 +39,12 @@ Synthesize A–E into docs/SPEC.md + docs/PLAN.md, then architecture review (Cod
 - Owner statement (2026-11-28): the account is a "new" account that already has the post-2026-12-01 attribution rules (usage outside Mistral products already counts toward the API allowance). So this account represents every account after 2026-12-01.
 - Evidence (owner-reported, not yet independently observed by us): T3 Code (a third-party ACP client hosting vibe-acp) keeps working while api_budget is exhausted => ACP-hosted Vibe traffic from a third-party client bills vibe_budget under the new rules.
 - Verification design: api_budget is at 100%, so any request through our plugin that succeeds must be billed to vibe_budget (otherwise 402/2303). Valid now, no need to wait for 2026-12-01. Still to observe ourselves: (a) vibe_budget utilization delta via the official billing view around a minimal PoC request; (b) that this still holds when Vibe's native tools are disabled and all tools come from OpenCode via MCP (the residual policy question).
+
+## Owner authorization: live OpenCode/OMO testing (2026-11-28)
+See docs/CONFIG-CHANGES.md (baseline hashes, change log, rollback). Acceptance targets added by owner: dedicated OMO
+test preset using DeepSeek V4.1 Flash and GLM 5.3 Flash via the new provider across roles and only-supported
+reasoning efforts; both as subagents and as orchestrators in dedicated test sessions; mixed-model and concurrent
+delegation (different models/efforts and same model different efforts); session + worktree isolation; background
+delegation; switching Vibe <-> non-Vibe agents; real implementation tasks. Must prove requests go through OUR provider
++ official vibe-acp (not the `mistral/` API provider with same model names). Must prove per-session model/effort changes
+don't leak to other sessions or ~/.vibe/config.toml. Models must NOT be hardcoded in the plugin.
