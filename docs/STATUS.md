@@ -48,3 +48,7 @@ delegation (different models/efforts and same model different efforts); session 
 delegation; switching Vibe <-> non-Vibe agents; real implementation tasks. Must prove requests go through OUR provider
 + official vibe-acp (not the `mistral/` API provider with same model names). Must prove per-session model/effort changes
 don't leak to other sessions or ~/.vibe/config.toml. Models must NOT be hardcoded in the plugin.
+
+## Research A done (OpenCode v2.4.2 @ fc31a485, MIT)
+- Orchestrator spot-check: `packages/core/src/plugin/provider/claude-agent/index.ts` is itself a plugin built with `define` from `@opencode/plugin/effect/plugin` and registered via ctx hooks (provider, aisdk, session hooks, instructions, integration). So the native provider shape is reproducible by an external plugin; only `Environment.Service` (remote check) and the `PluginInternal.InternalPlugin` type are internal.
+- SDK: `@opencode/plugin@2.4.2` (NOT `@opencode-ai/plugin@1.15.13`, which is V1). Model = AI SDK LanguageModelV3 (`@ai-sdk/provider@3.0.8`). Request kinds via `ctx.session.hook("model.request")`.
