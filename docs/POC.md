@@ -21,3 +21,13 @@ Observed [VERIFIED-RUNTIME]:
 - Process exits 0 on stdin close; no stderr.
 
 Design consequences: discovery = session/new + one set_config_option to trigger catalog load, then iterate advertised models (SPEC §6 holds, with the "trigger load" step added). Isolation design (SPEC §5) holds at protocol level.
+
+## P2 — one inference turn under plugin-owned VIBE_HOME (2026-11-28 08:26 UTC, live, 1 request)
+Script: `poc/turn.py`, model `zai-glm-5-3-flash`, thinking `low`, prompt "Reply with exactly the two letters OK…", default (unrestricted) generated home.
+Observed [VERIFIED-RUNTIME]:
+- `PromptResponse {stopReason:"end_turn", usage:{inputTokens:28234, outputTokens:3, totalTokens:28237}}` in 3.3 s; `agent_message_chunk "OK"`.
+- **Auth G1 passed**: official runtime authenticated via keyring under a non-default VIBE_HOME; nothing read or copied by us.
+- **Billing G2 (indirect)**: owner's account has api_budget exhausted and post-2026-12-01 attribution rules, and the request succeeded ⇒ it was not charged to the API allowance. Direct billing-view delta not observed by us (needs owner's console; a 28k-token request is likely below displayed precision). Status: PASSED-INDIRECT, owner confirmation welcome.
+- Usage wire format: `PromptResponse.usage` has no `cachedReadTokens` field when 0; `usage_update` fires several times per turn: early ones zero, final `{used:28237, size:400000, _meta:{steps:2, promptTokens:28234, completionTokens:3, cachedTokens:0, totalTokens:28237, lastTurnTotalTokens:28237}}`. `size` = 400000 = catalog `auto_compact_threshold` for this model (catalog `max_context_length` is 1,048,576) ⇒ `size` is the compaction budget, not the raw context window.
+- Cost finding: 28,234 prompt tokens for a trivial prompt = Vibe default system prompt + full native tool definitions. Restricting tools + neutral prompt (SPEC §5/§8) is also an allowance-efficiency requirement; measure after restriction.
+- `session_info_update` sets a title from the first prompt (Vibe-side; harmless, not forwarded).

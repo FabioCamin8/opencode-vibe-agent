@@ -594,4 +594,52 @@ evidence).
 | opencode-claude-code-acpbridge | `@agentclientprotocol/sdk` ^0.14.1 (`ClientSideConnection`) | none (hand-written MCP over TCP + stdio runtime) |
 | t3code | in-house **`effect-acp`** workspace package (Effect-based ACP client, protocolVersion 2 in tests) | none npm (own MCP-over-ACP bridge + MCP session infra in provider-core) |
 
-Status of repo 3 analysis: DONE. Next: reuse table.
+Status of repo 3 analysis: DONE.
+
+## 4. Reuse table
+
+| Component | Source file (repo) | License | Verdict | Reason |
+|---|---|---|---|---|
+| Vibe `VIBE_*` env contract, isVibe detection, ext-notification/rate-limit handling | pi: src/vibe-protocol.ts; t3: provider-acp-registry/src/server/adapter.ts (registerMistralVibeAcpExtensions) | Apache-2.0 / t3 proprietary-ish (see below) | **adapt** | Both encode the same env + version-pinned wire facts. Rebuild as our own single `vibe-protocol.ts` module with version pins; add `_session/retrying` (t3) alongside pi's `_config/changed`. |
+| ACP client over stdio (spawn, initialize, honest clientInfo, error taxonomy) | pi: src/acp-client.ts | Apache-2.0 | **adapt** | Solid, version-pinned, well-tested; but written for the 2.9.1 SDK API — we must target whatever SDK our OpenCode V2 uses (acpbridge pins 0.14.x). |
+| Loopback MCP bridge (streamable-HTTP, bearer, deferred tools/call, park/resume, batching) | pi: src/mcp-bridge.ts | Apache-2.0 | **adapt** | Exactly our transport (vibe accepts only streamable-HTTP over ACP). Reuse the design: stateless-per-call server, park/resume, batching. Replace arg-hash dedup with a toolCallId-threaded or park-only dedup (§1.6). |
+| Pre-emptive 55 s tool timeout | pi: src/mcp-bridge.ts | Apache-2.0 | **do not reuse blindly** | Consequence of Vibe's 60 s wall, not a feature. Keep the 60 s wall in the risk register; re-verify per version; design async patterns for long tools instead of failing them. |
+| Turn-flow state machine (continueToolResults / delta / rebuild) + session map | pi: src/session-map.ts | Apache-2.0 | **adapt** | Clean pure module; maps Pi session semantics, but the flow logic is directly applicable to OpenCode's sessionless full-prompt model (cf. acpbridge's fingerprint approach — compare and pick one). |
+| LanguageModelV3 orchestrator (OpenCode V2 adapter: doStream, one-finish-per-step, continuation recognition, queued items, usage-as-context-size) | acpbridge: src/provider/model.ts, factory.ts | MIT | **adapt** | This is the piece pi-mistral-bridge lacks (it targets Pi, not OpenCode). 2655 lines contain much Claude-specific logic — extract the generic ACP-adapter core. |
+| OpenCode V2 plugin skeleton (Plugin.define, provider.transform, agent.transform, session.hook, permission.hook, tool.hook) | acpbridge: src/plugin/index.ts | MIT | **reuse directly (as pattern)** | The only known working OpenCode V2 plugin+provider registration of an ACP agent. Verified with OpenCode 2.1.1. |
+| Model discovery (short-lived ACP connection, cached catalog) | acpbridge: src/plugin/discover.ts + catalog.ts; pi: src/models.ts | MIT / Apache-2.0 | **adapt** | Vibe's model list lives in the `session/new` `model` config option (pi's extractModelOptions), not Claude-style discovery; metadata must come from `usage_update.size` / our own catalog. |
+| Session registry OpenCode sessionID → ACP session (TTL, eviction, resume) | acpbridge: src/plugin/sessions.ts | MIT | **adapt** | Shape generalizes; resume mechanism differs (`session/load` for vibe — advertised but untested). |
+| Hand-written MCP-over-TCP host + stdio runtime | acpbridge: src/acp/mcp-host.ts, mcp-runtime.ts | MIT | **mcp-host: do not reuse; mcp-runtime: do not reuse** | vibe-acp only accepts streamable-HTTP MCP servers over ACP; we serve HTTP directly (pi's approach). The deferred-call/park idea is shared with pi's bridge. |
+| Claude-Code config (CLAUDE_CONFIG_DIR, settingsSources, billing presets, permission bridge via `question`) | acpbridge: src/acp/claude-config.ts, bridge-rules.ts | MIT | **do not reuse** | Entirely Claude-specific; Vibe permissions go through `session/request_permission` optionIds. |
+| Process-tree termination (Windows taskkill /T /F, POSIX ownership ledger, no detached on win32, Linux cgroup wrapper) | t3: provider-acp/src/server/AcpSessionRuntime.ts:812-1560 | MIT (T3 Tools Inc.) | **adapt (reimplement from the documented techniques)** | The techniques are exactly what we need for Windows vibe-acp cleanup; reimplement in our own code rather than copying t3 source (Effect coupling, 12k-line adapter around it). |
+| Windows `.cmd` launcher generation for node CLIs (ELECTRON_RUN_AS_NODE quoting) | t3: provider-acp/src/server/adapter.ts:1161-1186 | MIT | **adapt (pattern only)** | Documents the packaged-Windows-desktop quoting trap; we are a plain npm plugin, so likely unnecessary — note only. |
+| effect-acp client / MCP-over-ACP bridge | t3: packages/effect-acp, provider-acp/src/server/mcpOverAcpBridge.ts | MIT | **do not reuse** | Effect-coupled, huge, and MCP-over-ACP is not what vibe-acp consumes. |
+| Native vibe-app-server client (JSON-RPC stdio, session/turn/callbacks) | t3: PR #31881 packages/vibe-app-server (unmerged) | unknown until merged | **do not reuse now; monitor** | Non-ACP path; valuable as a protocol reference and as evidence of ACP's gaps (steering restarts, plan usage, stdio MCP failures). Check merge status before design freeze. |
+
+License note: all three repos are permissively licensed — pi-mistral-bridge
+Apache-2.0, opencode-claude-code-acpbridge MIT, t3code MIT (T3 Tools Inc.).
+Attribution + license preservation applies; t3code source is additionally
+Effect-coupled and embedded in a 12k-line adapter, so we adapt its techniques
+rather than copying its code.
+
+## 5. Open questions / runtime checks carried forward
+
+1. Which `@agentclientprotocol/sdk` version line does our OpenCode V2 target —
+   0.14.x (`ClientSideConnection`) or 2.x (`client().connect()`)? The two
+   upstream repos pin different lines. [NEEDS-RUNTIME-CHECK]
+2. 60 s per-turn MCP tool wall on our vibe-acp 3.1.4 — confirm, and check
+   whether it applies to a single (non-parallel) call. [NEEDS-RUNTIME-CHECK]
+3. `session/cancel` with a pending permission request — pi-bridge saw a
+   hang on 3.1.4; t3code's ACP path has no special handling. Re-test.
+4. `session/load`/fork on vibe-acp (advertised `loadSession` +
+   `sessionCapabilities {list, fork, close}`) — untested by both upstreams.
+5. Exact ext-notification method names per version (`_session/retrying` vs
+   `session/retrying` vs `_config/changed`).
+6. Whether `session/set_config_option {configId:"model"|"thinking"}` really
+   persists into `~/.vibe/config.toml` (pi: source-only; t3code calls it
+   freely for every session — if it persists, t3code users' default model is
+   silently overwritten, which would confirm the pi reading).
+7. PR #31881 merge status before design freeze (native app-server path may
+   change Mistral's own ACP investment level).
+
+Analysis complete: all three repos documented.
