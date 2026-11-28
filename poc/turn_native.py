@@ -2,9 +2,11 @@
 fs + terminal capabilities, and does a native shell call survive > 60 s?
 Implements ACP client methods fs/read_text_file, fs/write_text_file, terminal/* (real execution in <cwd>), logs every
 call, auto-answers session/request_permission with allow_once. No MCP servers.
-Usage: python -I turn_native.py <exe> <home> <cwd> <model> <thinking> <log> <prompt_file>"""
+Usage: python -I turn_native.py <exe> <home> <cwd> <model> <thinking> <log> <prompt_file> [mode] [cancel_after_s]"""
 import json, os, subprocess, sys, threading, time, queue, uuid
 exe, home, cwd, model, thinking, log, pf = sys.argv[1:8]
+mode = sys.argv[8] if len(sys.argv) > 8 and sys.argv[8] != "-" else None
+cancel_after = float(sys.argv[9]) if len(sys.argv) > 9 else None
 prompt = open(pf, encoding="utf-8").read()
 os.makedirs(home, exist_ok=True); os.makedirs(cwd, exist_ok=True)
 env = {k: v for k, v in os.environ.items() if not k.upper().startswith("VIBE_")}; env["VIBE_HOME"] = home
@@ -77,6 +79,9 @@ init = call("initialize", {"protocolVersion": 1,
 sid = call("session/new", {"cwd": cwd, "mcpServers": []})["result"]["sessionId"]
 call("session/set_config_option", {"sessionId": sid, "configId": "model", "value": model})
 call("session/set_config_option", {"sessionId": sid, "configId": "thinking", "value": thinking})
+if mode: call("session/set_config_option", {"sessionId": sid, "configId": "mode", "value": mode})
+if cancel_after:
+    threading.Timer(cancel_after, lambda: send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}})).start()
 r = call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]})
 print("RESULT %.1fs" % (time.time() - T0), json.dumps(r)[:800])
 time.sleep(3); p.stdin.close()

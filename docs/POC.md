@@ -59,3 +59,18 @@ Script `poc/turn_native.py`, log `poc/logs/n1-acp.log`. Fresh plugin-style VIBE_
 - [VERIFIED-RUNTIME] tool_call updates provide title, kind (execute/edit/read), rawInput, diff content (path + newText) and completion content, which is enough to render them as provider-executed tools.
 - Cost: one turn with 3 native calls = 113,806 input tokens (52,992 cached), 82 output tokens, across 4 model requests.
 - Side observation: `~/.vibe/config.toml` mtime changed at 12:44:49, during this run. The probe process had VIBE_HOME set to the scratch home, and all its writes are there (config.toml 12:43:45). The global file already differed from the 2026-11-28 baseline hash before the run. The likely writer is T3's own Vibe delegates, which were running concurrently (T3 persists set_config_option to ~/.vibe). Attribution is not proven. A repeat check with no T3 Vibe delegates running is required before claiming isolation again.
+
+## N2 — native tool permission coverage in `ask` mode (2026-11-28, live, zai-glm-5-3-flash low)
+Same script with `mode=ask` set via set_config_option. Log `poc/logs/n2-acp.log`.
+- [VERIFIED-RUNTIME] `read_file` of a path OUTSIDE the workdir → `session/request_permission` with `_meta.required_permissions[{scope:"outside_directory", invocation_pattern:<path>, session_pattern:"vibe-path:exact:..."}]` and options allow_once / allow_session_exact / allow_permanent_exact / reject.
+- [VERIFIED-RUNTIME] `write_file` and `edit` → asked (allow_once / allow_always / allow_always_permanent / reject_once, with no pattern metadata). tool_call content carries a diff (path, oldText, newText).
+- [VERIFIED-RUNTIME] `read_file` INSIDE the workdir → **not asked** even in `ask` mode.
+- [VERIFIED-RUNTIME] bash `echo one && echo two` → **not asked** in `ask` mode. Vibe's default bash allowlist auto-approves it (vibe/core/tools/builtins/bash.py:104-106: cd, echo, git diff/log/status, tree, whoami; config fields `allowlist`, `denylist`, `denylist_standalone`, `sensitive_patterns` at :837-854).
+=> For OpenCode to own these decisions, the plugin-owned Vibe config must empty the bash allowlist and force `ask` for read_file (supported config fields; still to be verified live). Otherwise OpenCode `read` rules (e.g. `*.env` → ask) and bash deny rules would be bypassed for those calls.
+- `~/.vibe/config.toml` hash unchanged across N2 and N3 (3108a3c9…). The N1 change is therefore most likely T3's concurrent delegates, not the probe.
+- Cost: 172,295 input tokens (107,136 cached) for 5 native calls in one turn.
+
+## N3 — cancelling a running native bash call (2026-11-28, live)
+Prompt: bash `sleep 120 && echo LATE`, `session/cancel` sent while the command ran. Log `poc/logs/n3-acp.log`.
+- [VERIFIED-RUNTIME] Cancel → the tool_call failed with "client interrupt" 0.4 s later, and the prompt returned `stopReason: "cancelled"`. vibe-acp exited cleanly on stdin EOF.
+- [VERIFIED-RUNTIME] **Orphan**: `D:\Progs\Git\usr\bin\sleep.exe 120` (created 12:50:21, parent bash already gone) **survived the cancel and the vibe-acp exit**. The orchestrator killed it manually. On Windows, Vibe's native bash cancellation does not kill the command's process tree, and tree-killing vibe-acp afterwards can't find it because the parent link is broken. This is a hybrid-specific Windows blocker: it violates "no orphans". It needs either an upstream fix or a supported containment mechanism (e.g. a Job Object around vibe-acp), which is still to be investigated.
