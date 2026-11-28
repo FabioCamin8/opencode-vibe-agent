@@ -25,6 +25,8 @@ interface Stub {
   readonly added: Array<{ info: Record<string, unknown>; models: Array<Record<string, unknown>> }>
   readonly reloads: number
   readonly storage: MemoryStorage
+  /** The event types setup subscribed to, if it subscribed at all. */
+  readonly subscribed: string[] | undefined
 }
 
 interface StubInput {
@@ -46,7 +48,7 @@ function stub(input: StubInput = {}): Stub {
   }
   const hooks: Hook[] = []
   const added: Stub["added"] = []
-  const state = { reloads: 0 }
+  const state = { reloads: 0, subscribed: undefined as string[] | undefined }
   const context: Record<string, unknown> = {
     options: { ...(input.options ?? {}) },
     location: { directory: process.cwd() },
@@ -70,7 +72,8 @@ function stub(input: StubInput = {}): Stub {
       },
     },
     event: {
-      subscribe: async function* (options: { signal: AbortSignal }) {
+      subscribe: async function* (options: { signal: AbortSignal; types?: string[] }) {
+        state.subscribed = options.types
         await new Promise<void>((resolve) => options.signal.addEventListener("abort", () => resolve()))
       },
     },
@@ -82,6 +85,9 @@ function stub(input: StubInput = {}): Stub {
     storage,
     get reloads() {
       return state.reloads
+    },
+    get subscribed() {
+      return state.subscribed
     },
   }
 }
@@ -167,6 +173,10 @@ describe("plugin", () => {
     const s = stub()
     const cleanup = await plugin.setup(s.context as never)
     expect(typeof cleanup).toBe("function")
+    // Deletion is the only lifecycle event this adapter owns: the execution
+    // stop signals carry no execution id, so they never fence (SPEC §7.8,
+    // Oracle re-check 1 #3).
+    expect(s.subscribed).toEqual(["session.deleted"])
     // Nothing was spawned, so cleanup must simply resolve.
     await cleanup?.()
     await cleanup?.()
