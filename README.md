@@ -70,8 +70,9 @@ is used as any other CLI would be. When nothing is found the provider stays regi
 
    Sign in with the account that holds the Vibe subscription (the browser sign-in). That flow stores the Vibe key
    in the OS keyring — service `ai.mistral.vibe`, account `MISTRAL_API_KEY`
-   (`vibe/utils/keyring.py:374-380` via `vibe/setup/auth/api_key_persistence.py:217-247`) — and removes any
-   plaintext copy from `~/.vibe/.env`. The plugin reads nothing itself, never stores a key and never copies one.
+   (`vibe/utils/keyring.py:374-380` via `vibe/setup/auth/api_key_persistence.py:217-247`) — and deletes any
+   plaintext copy from that run's home `.env`, which is `~/.vibe/.env` for a normal setup run. The plugin reads
+   nothing itself, never stores a key and never copies one.
 3. Add the plugin entry above and restart OpenCode. The provider appears as `vibe-agent`.
 
 How that key reaches the child, exactly: the plugin sets `VIBE_HOME` to its own generated home and drops
