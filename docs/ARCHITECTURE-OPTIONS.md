@@ -1,6 +1,8 @@
-# Architecture options after B1 (draft for independent review, 2026-11-28)
+# Architecture options after B1 (2026-11-28)
 
-Evidence: research A–I (`docs/research/`), PoC P1–P3 and N1 (`docs/POC.md`), Oracle and Council reviews. Status: **not decided; production implementation paused.**
+Evidence: research A–I (`docs/research/`), PoC P1–P3 and N1–N3 (`docs/POC.md`), Oracle and Council reviews.
+
+**Decision (owner, 2026-11-28): option A (MCP-only), with documented limits.** B and C are not to be implemented. Independent review: `docs/reviews/2026-11-28-oracle-architecture-options.md`. Correction from that review: OpenCode's shell permission action is `shell` (per parsed sub-command, plus `external_directory`), not `bash` as written in option B below. The release conditions are in `docs/SPEC.md` §17.
 
 ## Facts that drive the choice
 1. **B1**: host-supplied tools (MCP via ACP, app-server client tools) are `programmatic` only. They run inside `run_typescript` programs under a fixed cumulative 60 s budget, which includes time spent waiting for approval. The model reaches them through `search_tool_functions`, adding 2+ extra model requests per call (P3: 4 requests and ~115k input tokens for one tool call). Still present in 3.1.5 source.
