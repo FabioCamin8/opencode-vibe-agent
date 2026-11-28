@@ -47,15 +47,16 @@ On Windows use forward slashes or escaped backslashes, and point `binary` at `..
 | --- | --- | --- |
 | `binary` | absolute path | The `vibe-acp` executable. Trusted as given; must be absolute. |
 | `args` | string array | Extra arguments for `vibe-acp`. |
-| `logPath` | absolute path | Diagnostic log file. Off when unset. Must be absolute and must not be inside `~/.vibe`. |
+| `logPath` | absolute path | Diagnostic log file. Off when unset. Must be absolute and inside the plugin data root's `logs` directory. |
 
 When `binary` is unset the plugin looks, in order, at `VIBE_ACP_PATH`, the canonical absolute entries of
 `PATH` (a relative `PATH` entry is skipped), `~/.t3/tools/mistral-vibe/<version>/<platform>/`, and the `uv`
 tool directory. Only canonical absolute files are accepted; nothing is resolved through the current working
-directory or through a link an unprivileged writer could replace. On platforms that report a file owner, an
-automatic candidate must also be owned by the current user and must not be group- or other-writable. Windows
-ACLs are not readable without native code, so that last check does not apply there. If nothing is found the
-provider stays registered with no models and a warning is logged — set `binary`.
+directory or through a link an unprivileged writer could replace. There is no further provenance check: a
+`vibe-acp` found on `PATH` is used as-is, exactly as any other CLI would be, so a `PATH` entry you would not
+run by hand is not a safe place to find it. Windows ACLs are not readable without native code, so no
+ownership check is attempted there at all. If nothing is found the provider stays registered with no models
+and a warning is logged — set `binary`.
 
 ### Using the models
 
@@ -129,7 +130,11 @@ Practical consequences:
 - A reused home is refused if it is a symlink/junction/reparse point, is not strictly inside the data root,
   is owned by another user or writable by other users (where the platform reports that), or contains anything
   the plugin did not write: `.env` (any filesystem type), `tools/`, `skills/`, `agents/`, `plugins/`,
-  `hooks.toml`, a foreign `AGENTS.md`, or foreign prompt files. Deletion applies the same checks.
+  `hooks.toml`, a foreign `AGENTS.md`, or foreign prompt files. Deletion applies the same checks, and a
+  redirected data root is deleted through neither. Generated files are created as a unique temporary file in
+  the destination directory and renamed into place; a destination that is a link is refused rather than
+  followed. Windows ACLs cannot be read without native code, so the assumption is that the user profile
+  directory itself is trusted; the plugin refuses redirection, not a privileged writer.
 - The child environment drops every `VIBE_*` variable plus interpreter/loader overrides (`PYTHON*`,
   `NODE_OPTIONS`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_*`, `UV_*`). The rest of the user environment is kept
   because Vibe's keyring access needs it.
@@ -139,12 +144,17 @@ Practical consequences:
 - The bridge is loopback-only: the `Host` header must be exactly `127.0.0.1:<port>`, a request carrying a
   browser `Origin` is refused, exactly one bearer credential is accepted (compared in constant time), bodies
   are capped at 16 MiB and JSON-RPC batches are rejected.
+- Invocation identity assumes the pinned Vibe client issues exactly one POST per call and re-sends only after
+  an authorization rejection, which this bridge never produces; G7 checks that on the wire (SPEC §7.3).
+  Retired routes and credentials are removed when a generation is released.
 
-### Unsupported deployment: admin-enforced policy
+### Supported deployment
 
-Vibe can be configured by an organisation/admin layer above the local config. ACP 3.1.4 exposes no way to
-inspect the *effective* policy of the running process, so this plugin cannot verify or guarantee that such a
-policy is absent or benign. Running it on a machine where administrative policy is enforced is **unsupported**.
+Supported: a local Vibe install with no organisation-enforced policy above the plugin's generated config.
+Vibe can also be configured by an organisation/admin layer, and ACP 3.1.4 exposes no way to inspect the
+*effective* policy of the running process. The plugin therefore cannot verify or guarantee that such a policy
+is absent or benign: an unknown effective policy is not certified safe, and running on a machine where
+administrative policy is enforced is **unsupported**.
 
 ## Diagnostics
 
@@ -167,14 +177,16 @@ It never contains tool arguments or tool output; reconciliation reads those from
 | Every tool call fails after a while | The plugin rejected a permission request, or OpenCode denied the tool. The failure text is OpenCode's own. |
 | Provider disappears after an edit | Plugins are re-imported on change; children are stopped on dispose. Restart OpenCode and watch the log. |
 
-Set `logPath` to an absolute path outside `~/.vibe` while diagnosing, and unset it afterwards.
+Set `logPath` to an absolute path inside the plugin data root's `logs` directory while diagnosing, and unset
+it afterwards.
 
 ## Rollback
 
 1. Remove the entry from OpenCode's `plugins` array (or restore your previous `opencode.json`).
 2. Restart OpenCode. On dispose (and on process exit) the plugin stops every `vibe-acp` child it owns over
-   stdin EOF, then `taskkill /T /F` on Windows. A teardown it cannot confirm is logged as
-   `vibe.teardown.unconfirmed` and kept in the registry, so check for a surviving `vibe-acp` process.
+   stdin EOF, then enumerates the child's descendants on Windows and kills the survivors with `taskkill /T
+   /F`. A teardown it cannot confirm is logged as `vibe.teardown.unconfirmed` and kept in the registry, so
+   check for a surviving `vibe-acp` process.
 3. Optionally delete `%LOCALAPPDATA%\opencode-vibe-agent` (or `$XDG_DATA_HOME/opencode-vibe-agent`) to remove
    the plugin-owned homes and cached catalogue. Nothing outside that directory is owned by the plugin.
 
@@ -195,8 +207,11 @@ Requires live gates (not covered here, and not claimed):
 - **G7** — Windows lifecycle on the real runtime: two identical calls with distinguishable outputs, a request
   lost after emission while no step is active, several emitted siblings with one lost, cancel while OpenCode
   waits for approval, reload with a running child, orphan check, and the order the runtime offers on the wire.
-  Process-tree containment beyond the recorded root PID is not guaranteed in the plugin's hot path: `taskkill
-  /T` is used and its exit status checked, and an unconfirmed teardown is reported rather than assumed.
+  Teardown enumerates the child's descendants from the Windows process table (`Get-CimInstance Win32_Process`,
+  parent chain plus a creation-time check against PID reuse), kills the survivors with `taskkill /T /F`, and
+  verifies they are gone; on an unexpected root exit it sweeps orphans whose parent is that root. The
+  enumeration runs only during teardown, never in the hot path, and an unconfirmed teardown is reported and
+  kept in the registry rather than assumed.
 
 ## Licence and attribution
 
