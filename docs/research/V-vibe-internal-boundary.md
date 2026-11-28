@@ -49,7 +49,7 @@ INFERENCE (stated by source shape, not literally written).
 - Per V8 round: `DEFAULT_TIMEOUT = Duration::from_secs(2)` (v8.rs:27) enforced by a Rust watchdog thread (`ExecutionWatchdog::start`, v8.rs:490) that calls `terminate_execution`.
 - Per program: `settings.tools.programmatic.max_elapsed_ms` (60000 in the default settings snapshot, `harness/core/src/core/prompt/context_snapshot.rs:42`; `max_sleep_ms` 30000) and `max_effects` 64 / `max_operations` 512 (`context_snapshot.rs:42`). When elapsed >= budget the program is stopped before its next tool call with `ProgramBudgetExceeded` (`time_budget.rs:17-35` and `execution.rs:194,1060,1148`).
 - Memory: heap limit 16 MiB (`MAX_HEAP_BYTES`, v8.rs:9-13) with a one-time raise headroom, plus an `ArrayBuffer` budget (`MAX_ARRAY_BUFFER_BYTES`, v8.rs:19-23). A program cannot outlive its budget or leave host threads running: the watchdog terminates the isolate even if JS-level checks are bypassed.
-- `bypass_tool_permissions` is config-gated and our generated config sets it `false` (`src/runtime/home.ts:120`), so no Ask-grant can widen the table at runtime.
+- `bypass_tool_permissions` is config-gated. The v0.4 generated home set it `false` (that module is removed in v0.5, which writes no Vibe configuration at all), so with the ordinary home the user's own setting decides.
 
 ## 6. Network egress Vibe performs independently of tools
 
@@ -85,7 +85,7 @@ The scratchpad a program sees through `tools.vibe.unified_harness_scratchpad` is
 | Mechanism | External side effect independently? | Evidence | Mitigation in our config, or recommended key / check |
 | --- | --- | --- | --- |
 | V8 program compute | No | Bare context, no host bindings (v8.rs:488-500, template 1073-1830) | None needed; keep the template as the only host bridge |
-| `tools.*` from program | No — host re-admits every call through `admit()` | `tools/context.rs:83`, v8.rs:1595-1602 | Keep `permission = "never"` per native tool in the generated config (`src/runtime/home.ts:127`) |
+| `tools.*` from program | No — host re-admits every call through `admit()` | `tools/context.rs:83`, v8.rs:1595-1602 | v0.4 set `permission = "never"` per native tool in a generated config; v0.5 writes no Vibe config, so this rests on the user's own settings |
 | `search_tool_functions` | No — in-memory catalogue read | `tool_discovery/mod.rs:175` | No key; catalogue is per-session, never persisted to disk |
 | `self.sleep` | No — timed wait only, budget-fitted | `time_budget.rs:89-110`, execution.rs:1430 | `max_sleep_ms` bounds it; recommend asserting it stays enabled-only-with-cap in tests |
 | Timers / WASM | No — deleted or stubbed | v8.rs:1771-1786, 1817-1825 | Keep `--wasm-max-mem-pages=0` and the `ArrayBuffer`/`SharedArrayBuffer` proxies |

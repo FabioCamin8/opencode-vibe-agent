@@ -362,9 +362,11 @@ irrelevant while client_tools are unwired in ACP mode.
   (runtime/process.ts) achieves the same without a middleman and is verified on
   this machine.
 - **Not applicable**: pi-vibe-acp's scratch-session model discovery +
-  persisted-model restore (provider-models.ts:181-196) — needed only because it
-  uses the user's `~/.vibe`; our plugin-owned VIBE_HOME (runtime/home.ts) makes
-  the problem nonexistent.
+  persisted-model restore (provider-models.ts:181-196) — it exists because the
+  user's `~/.vibe` is shared. The v0.4 plugin-owned VIBE_HOME (removed in v0.5,
+  which uses the ordinary home) removed the sharing side of that problem; v0.5
+  instead discovers per install and lets Vibe's own per-session leases separate
+  concurrent sessions.
 - **Not applicable**: pi-vibe-acp's system-prompt surgery (system-prompt.ts) —
   it forwards Pi's system prompt into Vibe and must strip tool sections; over
   ACP we cannot override Vibe's system prompt at all (research B), so there is

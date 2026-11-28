@@ -528,3 +528,77 @@ confirmed on the owner's machine: one `vibe --setup` sign-in, then one turn whos
    `git stash` "fix-round-4-partial" (PAYG fail-closed, machines flag, step-0 prep) for reuse.
 7. Next: research Y (T3 Code / pi-vibe-acp comparison, removal inventory), SPEC v0.5 and acceptance, GPT-6.2 Sol
    Medium review of the revised architecture, then implementation.
+
+## Phase B — SPEC v0.5 revision 1 implemented (2026-11-30)
+The file-only worker is gone. The plugin is now a T3-like ACP adapter: one `vibe-acp` child per OpenCode session, one
+persistent Vibe session inside it, Vibe's own loop and native tools, and OpenCode's own permission assertion for every
+approval Vibe asks. No generated Vibe home, no tool policy, no second permission engine, no skills/MCP bridges, no
+config writing, no flags and no dormant modes.
+
+### Removed
+- `src/runtime/home.ts` (396 lines, deleted): the generated Vibe home, the `VIBE_TOOLS` policy, the trust-store
+  handling, the environment allowlist and the log sink. The one behaviour worth keeping — dropping `MISTRAL_API_KEY`
+  from the child environment — moved to `src/runtime/process.ts` `childEnv()`, which the single `spawn()` uses.
+- `src/acp/turn.ts` (1,018 lines, replaced by `src/acp/sessions.ts`): the admission marker and its storage key, the
+  file-resource mapping and `lstat` classification, the wire validation, the utility-turn machinery, the per-request
+  correlation map, and the canonical-location / workspace binding.
+- `config.ts`: `STORAGE_ADMISSION`, `REQUEST_HEADER`, the `VIBE_TOOLS` names, `HOME_DIR`/`DISCOVERY_HOME_DIR`,
+  `ENABLED_TOOLS`/`DENIED_ROUTES`/`UTILITY_TOOL`. Kept: the ids, `CLIENT_INFO`, `SESSION_HEADER`, kind parsing, the
+  utility-setting table, the approval modes, `STORAGE_CATALOG`, `STORAGE_SESSION`.
+- `plugin.ts`: `bindSession`'s workspace, workspace-id and canonical-location machinery (~90 lines), and the
+  correlation map behind it. The `model.request` hook now writes two headers — the request kind and the effective
+  agent — beside core's own session header.
+- Tests deleted with the code they covered: `test/admission.test.ts` (212), `test/home.test.ts` (142),
+  `test/managed.test.ts` (312), `test/policy.test.ts` (212), `test/turn.test.ts` (259).
+
+### Added
+- `src/acp/sessions.ts` (993 lines): the session registry (`opencodeSessionId → {child, vibeSessionId, seen,
+  baseline}`), lazy spawn into a Job Object or POSIX group, `session/new` with `cwd`, `session/load` after a plugin
+  restart with the replay suppressed, busy-lease and missing-session errors, per-session serialised prompts, the
+  lineage check (count + hash of delivered user messages; on mismatch a new session seeded with
+  `model/prompt.ts` and a visible notice), the first-prompt system/role seed, later prompts carrying only newly
+  admitted input, `set_config_option` model → thinking → mode while idle with effective-value verification, the
+  per-turn usage delta, the §5 gate, and the §3.5 cancellation with its keep-or-retire decision.
+- `src/acp/permission.ts` (226 lines): the §4.2 relay — correlate `session/request_permission` with the announced
+  `tool_call` by session + `toolCallId`, map to OpenCode's native actions (`edit`, `shell` including `process.start`,
+  `grep`, `read`, `webfetch`, `websearch`, `external_directory` first for an `outside_directory` scope, else
+  `vibe`), refuse a known action with a missing resource, assert through the Effect entry with the effective agent
+  and session, and answer `allow_once` / the reject option / `cancelled`. No grant is ever selected and `save` is
+  never set.
+- `mode` as a per-model option (`ask` default) on the same mechanism as the thinking variants, read from
+  `providerOptions["vibe-agent"].mode`.
+- Tests: `test/sessions.test.ts` (A6, A7, A9, A12 and session control), `test/cancel.test.ts` (A10, including the
+  Windows job fixtures), `test/allowance.test.ts` (A3), `test/permission.test.ts` (A11 unit and end-to-end), a
+  rewritten `test/catalog.test.ts` (A2) and `test/plugin.test.ts`, and a reduced `test/teardown.test.ts` (fencing and
+  the cleanup record).
+
+### Verification
+- `bun test`: 125 pass, 1 platform skip, 0 fail. `bunx tsc --noEmit`: clean. `tsc --noUnusedLocals
+  --noUnusedParameters` over `src` alone: clean (run through a throwaway config, not committed).
+- Metrics, same counting as the earlier rounds (every line of every `.ts` file, comments included):
+  | | before Phase B | after Phase B |
+  | --- | --- | --- |
+  | production | 3,912 LOC / 15 files | 3,177 LOC / 14 files |
+  | tests | 3,819 LOC / 17 files | 2,888 LOC / 15 files |
+  | runtime deps | 4 | 4 (`@agentclientprotocol/sdk`, `@ai-sdk/provider`, `@opencode/plugin`, `effect`) |
+  | dev deps | 2 | 2 (`@types/bun`, `@types/node`) |
+- Nothing was published or tagged, no `vibe-acp`, OpenCode or model was run, `~/.vibe`, the OS keyring, the T3 state
+  and `~/.t3/ORCHESTRATION.md` were not touched, and no credential is in any file. `git stash` "fix-round-4-partial"
+  was read, used for the §5 fail-closed shape, and left in place.
+- `README.md` rewritten to SPEC §7: install, sign-in, the credential gate, the OMO Slim preset, modes, §4.3 in plain
+  language, roles with D4 marked, optional user-owned Vibe settings, skills/MCP through Vibe, what is written where
+  and rollback, and the differences from the Claude Agent provider.
+
+### Open items
+- **A1, A4, A5, A8, A13 and the live (L) halves of A2, A3, A6, A9, A10, A11, A12** are unrun: they need one `vibe --setup`
+  sign-in on the owner's machine and a live `vibe-acp`, which this round was not allowed to do. What is proven
+  deterministically is the (T) half of A2, A3, A6, A7, A9, A10, A11 and A12.
+- **D4 (research roles)** is still the owner's call. The README carries the recommended default — `ask` mode with
+  OpenCode `edit`/`shell` deny rules — and labels it **not enforced read-only**, per SPEC §4.5.
+- **D1** is implemented as `ask`. **D2** is implemented as the ordinary home. **D3** is implemented as documentation
+  plus optional user-owned settings; no setting is written by the plugin.
+- **B1** (Vibe 3.1.4 caps host-provided MCP tool calls at 60 s) does not apply to this design, because no host tool is
+  exposed to Vibe; it applies to MCP servers added by a *host*. Documented in the README so it is not rediscovered
+  as a regression.
+- The `model` and `thinking` writes hit the user's own Vibe home, so a session can change the Vibe CLI's
+  defaults. Documented as a limitation (SPEC §6); not mitigated by design.
