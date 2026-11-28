@@ -431,14 +431,16 @@ describe("lifecycle", () => {
   test(
     "dispose while a prompt is stalled fences first instead of waiting for the lock",
     async () => {
-      const h = harness({ turns: [[{ text: "begin" }, { afterMs: 3_000 }, { text: "never" }]] }, { drainTimeoutMs: 150 })
+      // The stall is far longer than the bound, so only "waited for the stalled prompt" can fail this on a
+      // loaded machine, where the Windows process-table teardown alone can take seconds.
+      const h = harness({ turns: [[{ text: "begin" }, { afterMs: 60_000 }, { text: "never" }]] }, { drainTimeoutMs: 150 })
       const running = drive(h, { sessionID: "s1", prompt: userPrompt("go"), tools: [tool("read")] })
       try {
         await h.waitFor(() => (h.entries("recv").some((entry) => entry.method === "session/prompt") ? true : undefined))
         const started = Date.now()
         await h.dispose()
         // The drain budget is a teardown bound, not a lock wait.
-        expect(Date.now() - started).toBeLessThan(2_500)
+        expect(Date.now() - started).toBeLessThan(20_000)
         const list = await running
         // A deliberate teardown is a cancelled stop, never a successful one.
         expect(["cancelled", "generation_closed"]).toContain(String(finish(list)!.finishReason.raw))
