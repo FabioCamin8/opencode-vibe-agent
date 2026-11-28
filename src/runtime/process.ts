@@ -58,6 +58,25 @@ function delay(ms: number): Promise<void> {
   })
 }
 
+/**
+ * Resolves `true` when `value` settles within `ms`. The losing timer is always
+ * cleared: a teardown budget must not outlive the teardown (Oracle review 4).
+ */
+async function within(value: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      value.then(() => true as const),
+      new Promise<false>((resolve) => {
+        timer = setTimeout(() => resolve(false), ms)
+        timer.unref?.()
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
 /** `process.kill(pid, 0)`: a cheap liveness probe that works on Windows too. */
 function alive(pid: number): boolean {
   try {
@@ -134,14 +153,13 @@ export async function stop(child: ChildProcess, grace = SHUTDOWN_GRACE_MS): Prom
   } catch {
     // A closed stdin is fine.
   }
-  const timedOut = await Promise.race([gone.then(() => false), delay(grace).then(() => true)])
   let note: string | undefined
-  if (timedOut) {
+  if (!(await within(gone, grace))) {
     const teardown = killTree(child)
     note = teardown.note
     if (!teardown.confirmed) return { confirmed: false, ...(note === undefined ? {} : { note }) }
     // Wait for the actual termination the signal promised.
-    await Promise.race([gone, delay(grace)])
+    await within(gone, grace)
   }
   if (pid !== undefined && !(await terminated(pid))) {
     const reason = note ?? `${pid} survived teardown`
