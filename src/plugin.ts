@@ -9,9 +9,15 @@
 // `model.request` handoff that carries the effective agent and request kind to the
 // provider, the retry veto, `session.deleted`, and a dispose that fences and kills
 // everything this plugin started.
+//
+// Interactive approval is refused, not published (SPEC §9.5, B2). v0.1.0 has no
+// packaged-host proof for the approval prompt, so a turn whose rules can resolve
+// to `ask` is refused before it launches, and the `evaluate` hook refuses such an
+// outcome if the host ever reaches one anyway.
 
 import { Model, Plugin, Provider } from "@opencode/plugin/effect"
 import { Effect, Stream } from "effect"
+import { realpathSync } from "node:fs"
 import { isAbsolute } from "node:path"
 import {
   AGENT_HEADER,
@@ -22,14 +28,34 @@ import {
   PROVIDER_NAME,
   PROVIDER_PACKAGE,
   STORAGE_CATALOG,
+  parseKind,
 } from "./config.ts"
-import { Turns, isDirectory, type AdmissionStore, type TurnOptions } from "./acp/turn.ts"
+import { Turns, isDirectory, type AdmissionStore, type TurnBinding, type TurnOptions } from "./acp/turn.ts"
 import { discover, type CatalogModel } from "./catalog.ts"
 import { VibeLanguageModel, type Binding } from "./model/language-model.ts"
 import { dataRoot } from "./runtime/home.ts"
 import { locate } from "./runtime/locate.ts"
 
 const PROVIDER = Provider.ID.make(PROVIDER_ID)
+
+/**
+ * The one error a refused interactive approval carries, wherever it is detected:
+ * the same words in the refused binding, in the hook's deny message and in the
+ * README, so the instruction is never ambiguous.
+ */
+export const NO_INTERACTIVE_APPROVAL =
+  "interactive approval is not supported in v0.1.0; set an allow or deny rule for read, edit and external_directory"
+
+/**
+ * The only actions this plugin ever asserts. A rule that asks for one of them
+ * could publish a prompt, so it is refused with the turn; an unrelated `ask` rule
+ * (a shell command, say) is never reached by this catalogue and does not block the
+ * turn. This scans rule effects only: it is not a matcher and takes no decision
+ * about a resource.
+ */
+const ASSERTED_ACTIONS = ["read", "edit", "external_directory"] as const
+
+const EFFECTS = ["allow", "deny", "ask"] as const
 
 interface CatalogCache {
   readonly models: readonly CatalogModel[]
@@ -70,6 +96,19 @@ export default Plugin.define({
       }
       const turns = new Turns(turnOptions)
 
+      // The no-prompt backstop (B2). The host evaluates its rules and hands the
+      // outcome here before it would publish an approval; only this plugin's own
+      // requests are touched, and only to turn an `ask` into a documented denial.
+      yield* ctx.permission.hook("evaluate", (evaluation) =>
+        Effect.sync(() => {
+          const metadata = evaluation.metadata as { provider?: unknown } | undefined
+          if (metadata?.provider !== PROVIDER_ID) return
+          if (evaluation.effect !== "ask") return
+          evaluation.effect = "deny"
+          evaluation.message = `vibe-agent: ${NO_INTERACTIVE_APPROVAL}`
+        }),
+      )
+
       const cached = yield* Effect.promise(() => readCache(ctx))
       let catalog: CatalogModel[] = [...(cached?.models ?? [])]
       yield* ctx.provider.transform((editor) => {
@@ -103,7 +142,7 @@ export default Plugin.define({
       // The public handoff: kind and agent travel as provider-scoped headers, and
       // the binding is validated here, against this location, before the model
       // ever sees the request (SPEC §9.6).
-      yield* ctx.session.hook("model.request", modelRequest(ctx, bindings, turns), { providerID: PROVIDER_ID })
+      yield* ctx.session.hook("model.request", modelRequest(ctx, bindings), { providerID: PROVIDER_ID })
 
       // Vibe's own runtime owns retries; replaying a whole turn here could repeat
       // an effect whose result never arrived (SPEC §3.1).
@@ -160,28 +199,33 @@ export default Plugin.define({
 
 /**
  * The `model.request` handoff (SPEC §9.6). It writes the provider-scoped headers,
- * validates the session's location and agent, and records the binding the model
- * requires on ingress. The hook cannot fail, so every problem becomes a recorded
- * refusal that the model turns into a failed stream.
+ * validates the session's location, workspace identity, agent and rules, and pins
+ * one binding object per request. The hook cannot fail, so every problem becomes a
+ * recorded refusal that the model turns into a failed stream.
  */
 export function modelRequest(
   ctx: Plugin.Context,
   bindings: Map<string, Binding>,
-  turns: Pick<Turns, "bind" | "unbind">,
 ): (event: ModelRequestEvent) => Effect.Effect<void> {
   return (event) =>
     Effect.gen(function* () {
       event.headers[KIND_HEADER] = event.kind
       event.headers[AGENT_HEADER] = event.agent
-      const binding = yield* bindSession(ctx, String(event.sessionID), String(event.agent))
-      if (binding.kind === "refused") turns.unbind(event.sessionID)
-      else turns.bind(event.sessionID, { location: binding.location, agent: binding.agent })
-      bindings.set(event.sessionID, binding)
+      const sessionID = String(event.sessionID)
+      const kind = parseKind(event.kind)
+      if (kind === undefined) {
+        bindings.set(sessionID, {
+          kind: "refused",
+          reason: `vibe-agent: the request kind "${event.kind}" is not one this plugin serves, so it is refused`,
+        })
+        return
+      }
+      const binding = yield* bindSession(ctx, sessionID, String(event.agent), kind)
+      bindings.set(sessionID, binding)
     }).pipe(
       Effect.catchCause((cause) =>
         Effect.sync(() => {
-          turns.unbind(event.sessionID)
-          bindings.set(event.sessionID, {
+          bindings.set(String(event.sessionID), {
             kind: "refused",
             reason: `vibe-agent: the request binding failed (${describe(cause)}), so the request is refused`,
           })
@@ -207,33 +251,97 @@ export interface ModelRequestEvent {
 }
 
 /**
- * Validates the ingress binding: the session's own location must be a local,
- * existing, absolute directory in this workspace, and the agent must exist at this
- * location. Anything else — missing, invalid, remote or ambiguous — is a refusal.
+ * Validates, then pins, the ingress binding: the session's own location must be a
+ * local, existing, absolute directory in this workspace; the workspace identity
+ * must be known on both sides and equal; the agent must exist at that location;
+ * and none of its rules may ask for an action this plugin asserts. Anything else —
+ * missing, invalid, remote, ambiguous or asking — is a refusal.
  */
-export const bindSession = (ctx: Plugin.Context, sessionID: string, agent: string) =>
+export const bindSession = (ctx: Plugin.Context, sessionID: string, agent: string, kind: TurnBinding["kind"]) =>
   Effect.gen(function* () {
     const session = yield* ctx.session.get({ sessionID } as unknown as Parameters<typeof ctx.session.get>[0])
     const location = session.location
     if (!location || typeof location.directory !== "string") {
-      return { kind: "refused", reason: "vibe-agent: the session has no location, so the request is refused" } as const
+      return refused("vibe-agent: the session has no location, so the request is refused")
     }
     if (!isAbsolute(location.directory) || !isDirectory(location.directory)) {
-      return {
-        kind: "refused",
-        reason: `vibe-agent: the session location ${location.directory} is not an existing local directory, so the request is refused`,
-      } as const
+      return refused(
+        `vibe-agent: the session location ${location.directory} is not an existing local directory, so the request is refused`,
+      )
     }
-    const here = ctx.location
-    if (location.workspaceID !== undefined && here.workspaceID !== undefined && location.workspaceID !== here.workspaceID) {
-      return {
-        kind: "refused",
-        reason: "vibe-agent: the session belongs to another workspace, so the request is refused",
-      } as const
+    // The session's workspace and this plugin's host must both name one, and they
+    // must agree: a half-known identity cannot be checked, so it is ambiguous.
+    const sessionWorkspace = location.workspaceID === undefined ? undefined : String(location.workspaceID)
+    const hostWorkspace = ctx.location.workspaceID === undefined ? undefined : String(ctx.location.workspaceID)
+    if ((sessionWorkspace === undefined) !== (hostWorkspace === undefined)) {
+      return refused(
+        "vibe-agent: only one of the session and the host reports a workspace id, so the workspace identity " +
+          "is ambiguous and the request is refused",
+      )
     }
-    yield* ctx.agent.get({ agentID: agent } as unknown as Parameters<typeof ctx.agent.get>[0])
-    return { kind: "bound", location: location.directory, agent } as const
+    if (sessionWorkspace !== undefined && hostWorkspace !== undefined && sessionWorkspace !== hostWorkspace) {
+      return refused("vibe-agent: the session belongs to another workspace, so the request is refused")
+    }
+    const canonical = realLocation(location.directory)
+    if (canonical === undefined) {
+      return refused(
+        `vibe-agent: the session location ${location.directory} does not resolve to a canonical directory, so the request is refused`,
+      )
+    }
+    const answer = yield* ctx.agent.get({
+      agentID: agent,
+      location: { directory: canonical },
+    } as unknown as Parameters<typeof ctx.agent.get>[0])
+    const info = (answer as { readonly data?: { readonly permissions?: unknown } }).data
+    if (!info) {
+      return refused(`vibe-agent: the agent ${agent} does not exist at ${canonical}, so the request is refused`)
+    }
+    const approval = approvalRefusal(info.permissions)
+    if (approval !== undefined) return refused(approval)
+    return { kind: "bound", binding: { sessionID, provider: PROVIDER_ID, kind, agent, location: canonical } } as const
   })
+
+/**
+ * Whether the bound agent's rules can resolve to an interactive approval for an
+ * action this plugin asserts. Only rule effects are read: the host owns matching,
+ * and this is not a second evaluator. An unreadable rule list is a refusal, never
+ * an assumption that nothing asks.
+ */
+function approvalRefusal(rules: unknown): string | undefined {
+  if (!Array.isArray(rules)) {
+    return `vibe-agent: the agent's permission rules are not readable, so the worker cannot prove that none of them asks. ${NO_INTERACTIVE_APPROVAL}`
+  }
+  for (const rule of rules) {
+    if (!rule || typeof rule !== "object") {
+      return `vibe-agent: one of the agent's permission rules is not readable. ${NO_INTERACTIVE_APPROVAL}`
+    }
+    const { action, effect } = rule as { readonly action?: unknown; readonly effect?: unknown }
+    if (typeof action !== "string" || !(EFFECTS as readonly unknown[]).includes(effect)) {
+      return `vibe-agent: one of the agent's permission rules is not readable. ${NO_INTERACTIVE_APPROVAL}`
+    }
+    if (effect === "ask" && (ASSERTED_ACTIONS as readonly string[]).includes(action)) {
+      return `vibe-agent: the agent's rules ask for \`${action}\`, and ${NO_INTERACTIVE_APPROVAL}`
+    }
+  }
+  return undefined
+}
+
+function refused(reason: string) {
+  return { kind: "refused", reason } as const
+}
+
+/** The canonical form of a session directory, or `undefined` if it has none. */
+function realLocation(directory: string): string | undefined {
+  try {
+    return realpathSync.native(directory)
+  } catch {
+    try {
+      return realpathSync(directory)
+    } catch {
+      return undefined
+    }
+  }
+}
 
 function modelInfo(model: CatalogModel): Model.Info {
   const defaults = Model.Info.default(PROVIDER, Model.ID.make(model.id))

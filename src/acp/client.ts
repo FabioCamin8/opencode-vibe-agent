@@ -64,7 +64,6 @@ interface Connection {
 }
 
 export class AcpClient {
-  private ending = false
   private readonly errors = new Tail()
   /** Set synchronously by `start`, before the first request can be awaited. */
   private connection!: Connection
@@ -136,22 +135,10 @@ export class AcpClient {
       })
 
     client.connection = app.connect(ndJsonStream(writable, readable)) as unknown as Connection
-    void client.connection.closed.then(() => {
-      client.ending = true
-    })
     child.once("exit", () => {
-      client.ending = true
       client.connection.close(new Error("vibe-acp exited"))
     })
     return client
-  }
-
-  get ended(): boolean {
-    return this.ending || this.child.exitCode !== null
-  }
-
-  get pid(): number | undefined {
-    return this.child.pid
   }
 
   /** The retained stderr tail, sanitised; part of every user-facing error. */
@@ -205,7 +192,6 @@ export class AcpClient {
 
   /** Closes the connection and the child's whole tree. Bounded by `stop`. */
   async close(): Promise<{ confirmed: boolean; note?: string }> {
-    this.ending = true
     try {
       this.connection.close()
     } catch {

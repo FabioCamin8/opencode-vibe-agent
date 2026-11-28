@@ -8,7 +8,7 @@ import { describe, expect, test } from "bun:test"
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { DiscoveryRefused, discover, ids, type CatalogModel } from "../src/catalog.ts"
+import { DiscoveryRefused, discover, type CatalogModel } from "../src/catalog.ts"
 import { ContainmentError } from "../src/runtime/process.ts"
 import { UTILITY_TOOL } from "../src/config.ts"
 import { AGENT } from "./lib/harness.ts"
@@ -40,7 +40,7 @@ describe("discover", () => {
       root: f.root,
       env: process.env,
     })
-    expect(ids(catalog)).toEqual(MODELS.map((model) => model.id))
+    expect(catalog.map((model) => model.id)).toEqual(MODELS.map((model) => model.id))
     expect(catalog[0]!.thinking).toEqual(["off", "low", "high", "max"])
     expect(catalog[1]!.name).toBe("GLM 5.3 Flash")
     // The model ids are never hardcoded: they came from the fake's advertisement.

@@ -6,9 +6,10 @@
 // the user, assistant and tool messages as tagged blocks. Nothing is ever sent
 // as a tool RPC; an earlier tool result is text like any other.
 //
-// The rendering is deterministic, which is what the crash-safe admission marker
-// compares: the marked text must be a prefix of the next transcript, and the next
-// request's last user message must be a different one.
+// The rendering is deterministic *per block*, which is what the crash-safe
+// admission marker hashes: the marker stores the number of blocks and the hash of
+// that prefix, so the next request is admitted only when those blocks are
+// unchanged and a further user turn was appended. No user text is ever stored.
 
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 
@@ -17,15 +18,22 @@ const SYSTEM_CLOSE = "</opencode-system>"
 const TRANSCRIPT_OPEN = "<opencode-transcript>"
 const TRANSCRIPT_CLOSE = "</opencode-transcript>"
 
+/** The tag a user message is rendered under; the admission rule looks for it. */
+export const USER_ROLE = "user"
+
 export interface Rendered {
   /** The whole prompt, as the deterministic transcript Vibe is given. */
   readonly text: string
-  /** The last user message's text, for admission identity. */
+  /** The last user message's text, all a utility turn is given. */
   readonly request: string
   /**
-   * The transcript up to its closing tag. A later turn of the same conversation
-   * starts with exactly this, which is what the admission marker compares: the
-   * closing tag never appears in the middle of a longer transcript.
+   * One entry per structured message block: the system block, or a role-tagged
+   * message. The marker hashes a *prefix* of these, never raw text equality.
+   */
+  readonly blocks: ReadonlyArray<string>
+  /**
+   * The blocks joined, up to the closing tag. A later turn of the same
+   * conversation starts with exactly these lines.
    */
   readonly base: string
 }
@@ -75,21 +83,20 @@ function textOf(content: unknown): string[] {
  * so the shape of a one-message request is the shape of every later turn.
  */
 export function transcript(prompt: LanguageModelV3Prompt): Rendered {
-  const system: string[] = []
-  const body: string[] = []
+  const blocks: string[] = []
   let request = ""
   for (const message of prompt) {
     if (message.role === "system") {
-      system.push(SYSTEM_OPEN, message.content, SYSTEM_CLOSE, "")
+      blocks.push([SYSTEM_OPEN, message.content, SYSTEM_CLOSE].join("\n"))
       continue
     }
     const lines = textOf(message.content)
     if (lines.length === 0) continue
-    body.push(`<${message.role}>`, ...lines, `</${message.role}>`)
-    if (message.role === "user") request = lines.join("\n")
+    blocks.push([`<${message.role}>`, ...lines, `</${message.role}>`].join("\n"))
+    if (message.role === USER_ROLE) request = lines.join("\n")
   }
-  const base = [...system, TRANSCRIPT_OPEN, ...body].join("\n")
-  return { text: `${base}\n${TRANSCRIPT_CLOSE}`, request, base }
+  const base = [TRANSCRIPT_OPEN, ...blocks].join("\n")
+  return { text: `${base}\n${TRANSCRIPT_CLOSE}`, request, blocks, base }
 }
 
 /** The ACP `session/prompt` content for one rendered transcript. */

@@ -105,9 +105,6 @@ export const DENIED_ROUTES = [
 /** Provided routes are also published under Vibe's `vibe.<name>` group. */
 export const PROVIDED_GROUP = "vibe"
 
-/** File-tool allowlists stay empty; a non-empty one could lift a `never` pin. */
-export const SHELL_ROUTES = ["bash", "git_bash", "powershell"] as const
-
 /** The generated home is the only Vibe state this plugin owns (SPEC §4.4). */
 export const HOME_DIR = "vibe"
 /** Discovery gets its own generated home so it cannot rewrite a live turn's. */

@@ -2,9 +2,12 @@
 // and the process teardown (SPEC §3.2, §3.3, §9.1).
 
 import { describe, expect, test } from "bun:test"
-import { join } from "node:path"
+import { mkdirSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
 import { finish, harness, parts, text, toolCalls, toolResults, userPrompt } from "./lib/harness.ts"
 import { running } from "../src/runtime/process.ts"
+
+const slash = (value: string) => value.replaceAll("\\", "/")
 
 describe("a turn", () => {
   test("streams text and reasoning and reports Vibe's usage unchanged", async () => {
@@ -41,8 +44,8 @@ describe("a turn", () => {
     const h = harness({
       turns: [
         [
-          { call: { id: "c1", tool: "read_file", input: { file_path: "a.txt" } } },
-          { call: { id: "c1", tool: "read_file", input: { file_path: "a.txt" } } },
+          { call: { id: "c1", tool: "read_file", input: { filePath: "a.txt", offset: null, limit: 2000 } } },
+          { call: { id: "c1", tool: "read_file", input: { filePath: "a.txt", offset: null, limit: 2000 } } },
           { update: { id: "c1", status: "completed", text: "contents" } },
           { update: { id: "c1", status: "completed", text: "contents again" } },
           { text: "done" },
@@ -55,7 +58,7 @@ describe("a turn", () => {
       expect(calls.length).toBe(1)
       expect(calls[0]?.toolName).toBe("read_file")
       expect(calls[0]?.providerExecuted).toBe(true)
-      expect(JSON.parse(calls[0]!.input)).toEqual({ file_path: "a.txt" })
+      expect(JSON.parse(calls[0]!.input)).toEqual({ filePath: "a.txt", offset: null, limit: 2000 })
       const results = toolResults(out)
       expect(results.length).toBe(1)
       expect(results[0]?.result).toBe("contents")
@@ -74,7 +77,7 @@ describe("a turn", () => {
               id: "c9",
               status: "completed",
               text: "early",
-              withInput: { tool: "edit", input: { file_path: "b.txt" } },
+              withInput: { tool: "edit", input: { filePath: "b.txt", oldString: "x", newString: "y", replaceAll: false } },
             },
           },
           { update: { id: "c9", status: "completed", text: "early" } },
@@ -93,7 +96,7 @@ describe("a turn", () => {
 
   test("an unterminated call becomes an error at finish", async () => {
     const h = harness({
-      turns: [[{ call: { id: "c2", tool: "write_file", input: { file_path: "c.txt" } } }, { text: "no result" }]],
+      turns: [[{ call: { id: "c2", tool: "write_file", input: { filePath: "c.txt", content: "c\n" } } }, { text: "no result" }]],
     })
     try {
       const out = await h.drive({ prompt: userPrompt("write c") })
@@ -112,7 +115,7 @@ describe("a turn", () => {
     const h = harness({
       turns: [
         [
-          { call: { id: "c3", tool: "read_file", input: { file_path: "missing.txt" } } },
+          { call: { id: "c3", tool: "read_file", input: { filePath: "missing.txt", offset: null, limit: 2000 } } },
           { update: { id: "c3", status: "failed", error: "ENOENT: no such file" } },
         ],
       ],
@@ -159,6 +162,62 @@ describe("a turn", () => {
       expect(env.MISTRAL_API_KEY).toBeUndefined()
       expect(env.VIBE_HOME).toBe(join(h.root, "vibe"))
       expect(env.VIBE_TOOLS).toContain('"never"')
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("an allowed ask reaches OpenCode with the turn's own binding", async () => {
+    // The wire payload of a real `write_file` (poc/logs/n2-acp.log:28) followed by
+    // the id-only `session/request_permission` (n2-acp.log:29).
+    const h = harness({
+      turns: [
+        [
+          { call: { id: "c1", tool: "write_file", input: { filePath: "new.txt", content: "alpha\n" } } },
+          { permission: { id: "c1" } },
+        ],
+      ],
+    })
+    try {
+      await h.drive({ prompt: userPrompt("write it"), sessionID: "session-9", agent: "plan" })
+      expect(h.entries("permission-answer")[0]!.answer).toEqual({
+        outcome: { outcome: "selected", optionId: "allow_once" },
+      })
+      expect(h.assertions.map((entry) => entry.input)).toEqual([
+        {
+          sessionID: "session-9",
+          agent: "plan",
+          action: "edit",
+          resources: ["new.txt"],
+          metadata: { provider: "vibe-agent", tool: "write_file", target: join(h.cwd, "new.txt") },
+        },
+      ])
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("an outside target asks for the directory first, then the action, in one turn", async () => {
+    const h = harness({
+      turns: [
+        [
+          { call: { id: "c1", tool: "read_file", input: { filePath: "../elsewhere/secret.txt", offset: null, limit: 2000 } } },
+          { permission: { id: "c1" } },
+        ],
+      ],
+    })
+    const outside = join(dirname(h.cwd), "elsewhere")
+    mkdirSync(outside, { recursive: true })
+    writeFileSync(join(outside, "secret.txt"), "x")
+    try {
+      await h.drive({ prompt: userPrompt("read it") })
+      const checks = h.assertions.map((entry) => [entry.input.action, entry.input.resources[0]])
+      expect(checks).toEqual([
+        ["external_directory", slash(join(outside, "*"))],
+        ["read", slash(join(outside, "secret.txt"))],
+      ])
+      // Both answers belong to the same session binding.
+      expect(h.assertions.every((entry) => entry.input.sessionID === "session-1")).toBe(true)
     } finally {
       await h.dispose()
     }

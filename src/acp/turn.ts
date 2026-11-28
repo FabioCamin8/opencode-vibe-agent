@@ -1,17 +1,18 @@
 // One admitted turn: one fresh child, one fresh Vibe session (SPEC §3.1, §9).
 //
 // A turn is the unit of ownership. It starts a contained `vibe-acp`, opens one
-// ACP session in the bound location, establishes the managed-policy answer, sets
-// model, thinking and mode, records the crash-safe admission marker, and prompts.
-// Everything a turn starts is fenced and killed by the same object: abort, stream
-// close, `session.deleted` and dispose all funnel into `fence()`, which stops
-// admission, interrupts every pending assertion of this turn, sends
-// `session/cancel`, and then always kills the job.
+// ACP session in the location its binding pinned, establishes the managed-policy
+// answer and the allowance, sets model, thinking and mode, records the
+// crash-safe admission marker, and prompts. Everything a turn starts is fenced
+// and killed by the same object: abort, stream close, `session.deleted` and
+// dispose all funnel into `fence()`, which stops admission, interrupts the turn's
+// one assertion fiber — joined, so its finalizer runs — sends `session/cancel`,
+// and then always kills the job.
 //
 // Utility turns (title, compaction, generate) run in their own child, in a
 // generated home that refuses every route, in an empty scratch directory, with a
 // permission callback that answers nothing, so they cannot execute anything
-// (SPEC §9.3).
+// (SPEC §9.3). They have live records too, so a fence reaches them.
 
 import { createHash, randomUUID } from "node:crypto"
 import { mkdtempSync, rmSync, statSync } from "node:fs"
@@ -22,7 +23,7 @@ import { Effect, Fiber } from "effect"
 import { APPROVAL_MODE, STORAGE_ADMISSION, isPrimary, type SessionKind } from "../config.ts"
 import { sanitize } from "../redact.ts"
 import { childEnv, credentialMode, homePath, prepare } from "../runtime/home.ts"
-import { stopAll, type SpawnSeam } from "../runtime/process.ts"
+import { stopAll, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import {
   AcpClient,
   type ConfigOption,
@@ -31,7 +32,7 @@ import {
   type PromptResponse,
 } from "./client.ts"
 import { answer, decide, map, type Assert, type AssertRequest } from "./permission.ts"
-import { content, transcript, utility, type Rendered } from "../model/prompt.ts"
+import { content, transcript, utility, USER_ROLE, type Rendered } from "../model/prompt.ts"
 import {
   EMPTY_USAGE,
   finishReason,
@@ -40,13 +41,25 @@ import {
   type TurnEvent,
 } from "../model/convert.ts"
 
-/** A request the plugin admits and runs; the binding is already validated. */
-export interface RunInput {
+/**
+ * What one model request is bound to (SPEC §9.6): the session, the provider, the
+ * request kind, the agent and the canonical local location. It is built once per
+ * request at ingress, validated there, and carried unchanged into the turn and
+ * every permission request that turn makes — a later request for the same session
+ * replaces the map entry, never an active turn's binding.
+ */
+export interface TurnBinding {
   readonly sessionID: string
+  readonly provider: string
   readonly kind: SessionKind
   readonly agent: string
-  /** The bound, canonical session location a child runs in. */
+  /** The canonical, absolute, existing session directory. */
   readonly location: string
+}
+
+/** One request the plugin admits and runs; the binding is already validated. */
+export interface RunInput {
+  readonly binding: TurnBinding
   readonly model: string
   readonly thinking?: string
   readonly prompt: LanguageModelV3Prompt
@@ -80,12 +93,16 @@ export interface TurnOptions {
   readonly note?: (event: string, data?: Record<string, unknown>) => void
 }
 
-/** What an admitted prompt looks like, for the crash-safe marker (§9.7). */
+/**
+ * The durable in-flight marker (§9.7): the number of blocks of the admitted
+ * transcript and the hash of exactly those blocks. No user text is stored — the
+ * hash is over the structured prefix, so the marker can compare an appended turn
+ * without ever keeping what the user wrote.
+ */
 interface Marker {
   readonly turnID: string
-  readonly length: number
+  readonly count: number
   readonly hash: string
-  readonly request: string
 }
 
 interface Call {
@@ -95,7 +112,7 @@ interface Call {
 }
 
 interface Live {
-  readonly sessionID: string
+  readonly binding: TurnBinding
   readonly turnID: string
   readonly emit: (event: TurnEvent) => void
   readonly fenced: { value: boolean }
@@ -115,13 +132,13 @@ function hash(text: string): string {
   return createHash("sha256").update(text).digest("hex")
 }
 
+/** The hash of a structured block prefix: the admitted history, as data. */
+function hashBlocks(blocks: ReadonlyArray<string>): string {
+  return hash(JSON.stringify(blocks))
+}
+
 function markerOf(turnID: string, rendered: Rendered): Marker {
-  return {
-    turnID,
-    length: rendered.base.length,
-    hash: hash(rendered.base),
-    request: rendered.request,
-  }
+  return { turnID, count: rendered.blocks.length, hash: hashBlocks(rendered.blocks) }
 }
 
 function isMarker(value: unknown): value is Marker {
@@ -129,28 +146,30 @@ function isMarker(value: unknown): value is Marker {
   const marker = value as Record<string, unknown>
   return (
     typeof marker.turnID === "string" &&
-    typeof marker.length === "number" &&
-    typeof marker.hash === "string" &&
-    typeof marker.request === "string"
+    typeof marker.count === "number" &&
+    Number.isInteger(marker.count) &&
+    marker.count >= 0 &&
+    typeof marker.hash === "string"
   )
 }
 
 /**
  * The admission rule of §9.7 as data: a marker admits the next request only when
- * that request's transcript extends the marked one (same prefix) and ends with a
- * different user message. A rewritten history is `stale` — refused once, and the
- * marker is dropped so the user is never locked out after a compaction the worker
- * cannot see. An identical prompt is `refuse`, and its marker stays.
+ * that request's blocks begin with exactly the marked ones and then append a new
+ * user turn. Nothing else is admitted — a retry of the same request, an appended
+ * assistant message with no new user turn, and a history the host rewrote all
+ * look the same from here, and "may have acted" is never assumed away. The
+ * comparison is over the structured blocks and their hash, so appending a user
+ * message whose text matches the previous one is still an appended turn.
  */
-export type Admission = "admit" | "refuse" | "stale"
+export type Admission = "admit" | "refuse"
 
 export function admission(marked: unknown, rendered: Rendered): Admission {
-  if (!isMarker(marked)) return "stale"
-  const extendsMarked =
-    rendered.base.length > marked.length && hash(rendered.base.slice(0, marked.length)) === marked.hash
-  const newRequest = rendered.request !== marked.request
-  if (extendsMarked && newRequest) return "admit"
-  return newRequest ? "stale" : "refuse"
+  if (!isMarker(marked)) return "refuse"
+  if (rendered.blocks.length <= marked.count) return "refuse"
+  if (hashBlocks(rendered.blocks.slice(0, marked.count)) !== marked.hash) return "refuse"
+  const appended = rendered.blocks.slice(marked.count)
+  return appended.some((block) => block.startsWith(`<${USER_ROLE}>`)) ? "admit" : "refuse"
 }
 
 /** Why a turn was refused before it could act; every one is a fail-closed path. */
@@ -161,12 +180,25 @@ export class TurnRefused extends Error {
   }
 }
 
+/**
+ * The plan kinds Vibe reports for a credential. Only the chat plan is a
+ * subscription allowance: `_account.py` reads billing only for
+ * `AccountPlanKind.CHAT` ("Only a Vibe key's chat plan is the one billing
+ * describes"), and maps the other two to *key* scopes — `API` → "workspace",
+ * `MISTRAL_CODE` → "codestral" (`_KEY_SCOPES`). Mistral Code is therefore an API
+ * key for another product line, not a Vibe subscription, and is refused with the
+ * API plan.
+ */
+const SUBSCRIPTION_PLAN = "chat"
+
 export class Turns {
   private readonly live = new Map<string, Live>()
+  /** Utility turns, per session, so a fence and dispose can reach them too. */
+  private readonly utilityLive = new Map<string, Set<Live>>()
   private readonly queues = new Map<string, Promise<void>>()
   private readonly pending = new Set<Promise<void>>()
-  private readonly locations = new Map<string, string>()
-  private readonly agents = new Map<string, string>()
+  /** Sessions that were deleted: nothing may spawn for them again. */
+  private readonly closed = new Set<string>()
   private disposed = false
   private utilityCwd?: string
 
@@ -178,26 +210,29 @@ export class Turns {
 
   /** Runs one request; a utility kind takes the effects-disabled path. */
   async run(input: RunInput): Promise<void> {
-    if (!isPrimary(input.kind)) return this.utilityTurn(input)
-    return this.serialised(input.sessionID, () => this.primary(input))
+    if (!isPrimary(input.binding.kind)) return this.utilityTurn(input)
+    return this.serialised(input.binding.sessionID, () => this.primary(input))
   }
 
   /** `session.deleted` and every other external stop. Idempotent. */
   async stop(sessionID: string, reason: string): Promise<void> {
+    // Queued and starting turns must not spawn either: the session is gone.
+    this.closed.add(sessionID)
+    const turns = [...(this.utilityLive.get(sessionID) ?? [])]
     const live = this.live.get(sessionID)
-    this.unbind(sessionID)
-    if (!live) return
-    await this.fence(live, reason)
-    await live.done.catch(() => {})
+    if (live) turns.push(live)
+    await Promise.all(turns.map((candidate) => this.fence(candidate, reason)))
+    await Promise.all(turns.map((candidate) => candidate.done.catch(() => {})))
   }
 
   /** Fences every live turn and joins their teardown. */
   async dispose(): Promise<void> {
     this.disposed = true
-    const turns = [...this.live.values()]
+    const turns = [...this.live.values(), ...[...this.utilityLive.values()].flatMap((set) => [...set])]
     await Promise.all(turns.map((live) => this.fence(live, "dispose")))
     await Promise.allSettled([...this.pending, ...turns.map((live) => live.done)])
-    for (const result of (await stopAll().catch(() => new Map())).values()) {
+    const results = await stopAll().catch(() => undefined)
+    for (const result of results?.values() ?? []) {
       if (!result.confirmed) this.note("teardown.unconfirmed", { note: result.note })
     }
     if (this.utilityCwd) {
@@ -210,16 +245,10 @@ export class Turns {
     }
   }
 
-  /** Records the ingress binding the plugin validated for a session. */
-  bind(sessionID: string, binding: { readonly location: string; readonly agent: string }): void {
-    this.locations.set(sessionID, binding.location)
-    this.agents.set(sessionID, binding.agent)
-  }
-
-  /** Forgets a binding when the session is deleted. */
-  unbind(sessionID: string): void {
-    this.locations.delete(sessionID)
-    this.agents.delete(sessionID)
+  /** Whether this plugin instance may still start a child for a session. */
+  private launchable(sessionID: string): void {
+    if (this.disposed) throw new TurnRefused("vibe-agent: the plugin is shutting down")
+    if (this.closed.has(sessionID)) throw new TurnRefused("vibe-agent: the session was deleted, so this request is refused")
   }
 
   /** A per-session queue, so a stop never interleaves a starting turn. */
@@ -240,83 +269,100 @@ export class Turns {
   /**
    * The crash-safe admission rule (§9.7): a marker means the previous turn may
    * have acted without a clean end, so the next request is admitted only when it
-   * extends the marked transcript with a new user message. An identical retry is
-   * refused and the marker stays; a history the host rewrote cannot be continued
-   * either, and its stale marker is dropped so a user is never locked out after a
-   * compaction the worker cannot see.
+   * extends the marked transcript with a new user turn. The marker is never
+   * dropped on a refusal — dropping it is what would let a replay of the same
+   * request run again — and only a confirmed clean completion clears it.
    */
   private async admit(sessionID: string, rendered: Rendered): Promise<void> {
     const key = STORAGE_ADMISSION + sessionID
     const stored = await this.options.admission.get(key)
     if (stored === undefined || stored === null) return
-    const verdict = admission(stored, rendered)
-    if (verdict === "admit") return
-    // A refused request keeps its marker, so a host retry of the very same prompt
-    // is refused again; a history the host rewrote cannot be continued, and its
-    // stale marker is dropped after this single refusal.
-    if (verdict === "stale") await this.options.admission.remove(key)
+    if (admission(stored, rendered) === "admit") return
     throw new TurnRefused(
       "vibe-agent: the previous turn was interrupted after an effect may have run, so this request cannot " +
-        "be continued implicitly. Send a new message to continue.",
+        "be continued implicitly. Send a new message to continue; if the conversation was compacted, start a " +
+        "new session.",
     )
   }
 
   // ------------------------------------------------------------------ primary
 
   private async primary(input: RunInput): Promise<void> {
-    if (this.disposed) throw new TurnRefused("vibe-agent: the plugin is shutting down")
+    const sessionID = input.binding.sessionID
+    this.launchable(sessionID)
     const rendered = transcript(input.prompt)
-    await this.admit(input.sessionID, rendered)
+    await this.admit(sessionID, rendered)
     if (input.signal.aborted) {
       input.emit({ type: "finish", reason: "other", raw: "aborted before start" })
       return
     }
 
     const live = liveFor(input)
-    this.live.set(input.sessionID, live)
+    this.live.set(sessionID, live)
     const started = this.start(live, input, rendered)
     live.done = started.catch(() => {})
     try {
       await started
     } finally {
-      if (this.live.get(input.sessionID) === live) this.live.delete(input.sessionID)
+      if (this.live.get(sessionID) === live) this.live.delete(sessionID)
     }
   }
 
   private async start(live: Live, input: RunInput, rendered: Rendered): Promise<void> {
+    const sessionID = live.binding.sessionID
     const onAbort = () => {
       void this.fence(live, "aborted")
     }
     input.signal.addEventListener("abort", onAbort, { once: true })
     let client: AcpClient | undefined
+    let failure: unknown
+    let clean = false
     try {
-      client = await this.open(live, input, { utility: false, cwd: input.location })
-      const session = await client.newSession(input.location)
+      client = await this.open(live, input, { utility: false, cwd: live.binding.location })
+      const session = await client.newSession(live.binding.location)
       live.acp = session.sessionId
-      await this.policy(client, live.acp, live.fenced)
+      const account = await this.policy(client, live.acp, live.fenced)
       await this.controls(client, session.sessionId, session.configOptions ?? [], input, live.fenced)
-      if (live.fenced.value) return this.stopped(live, "cancelled")
+      // The allowance is decided for the model that will actually run, and only
+      // then; a plan that cannot be established never reaches a prompt.
+      this.allowance(account)
+      if (live.fenced.value) return
       // The marker goes down before the first byte that can cause an effect.
-      await this.options.admission.set(STORAGE_ADMISSION + input.sessionID, markerOf(live.turnID, rendered))
-      if (live.fenced.value) return this.stopped(live, "cancelled")
+      await this.options.admission.set(STORAGE_ADMISSION + sessionID, markerOf(live.turnID, rendered))
+      if (live.fenced.value) return
       const response = await client.prompt(live.acp, content(rendered) as unknown as Array<Record<string, unknown>>)
       this.finish(live, response)
-      if (!live.fenced.value) await this.options.admission.remove(STORAGE_ADMISSION + input.sessionID)
+      clean = !live.fenced.value
     } catch (error) {
-      if (live.fenced.value) {
-        this.stopped(live, "cancelled")
-        return
-      }
-      throw error
+      failure = error
     } finally {
       input.signal.removeEventListener("abort", onAbort)
-      await this.teardown(live, client)
+      if (live.fenced.value) this.stopped(live, "cancelled")
+      const teardown = await this.teardown(live, client)
+      // Kill-on-close is the last-resort guarantee, so an unconfirmed teardown is
+      // reported and the turn fails rather than pretending the tree is gone. It
+      // also keeps the marker: the effects of this turn are still unaccounted.
+      if (teardown && !teardown.confirmed) {
+        this.note("teardown.unconfirmed", { sessionID, note: teardown.note })
+        if (failure === undefined) {
+          failure = new TurnRefused(
+            `vibe-agent: the Vibe process tree could not be confirmed gone (${teardown.note ?? "unknown reason"}), ` +
+              "so the turn did not complete cleanly. The Job Object's kill-on-close remains in effect.",
+          )
+        }
+        clean = false
+      }
+      // Cleared only after a confirmed clean completion, never earlier.
+      if (clean) await this.options.admission.remove(STORAGE_ADMISSION + sessionID).catch(() => {})
     }
+    if (live.fenced.value) return
+    if (failure !== undefined) throw failure
   }
 
   /** The utility profile: own home, empty cwd, a callback that answers nothing. */
   private async utilityTurn(input: RunInput): Promise<void> {
-    if (this.disposed) throw new TurnRefused("vibe-agent: the plugin is shutting down")
+    const sessionID = input.binding.sessionID
+    this.launchable(sessionID)
     const live = liveFor(input)
     const rendered = transcript(input.prompt)
     const started = (async () => {
@@ -329,8 +375,11 @@ export class Turns {
         client = await this.open(live, input, { utility: true, cwd: this.utilityDirectory() })
         const session = await client.newSession(this.utilityDirectory())
         live.acp = session.sessionId
-        await this.policy(client, live.acp, live.fenced)
+        const account = await this.policy(client, live.acp, live.fenced)
         await this.controls(client, session.sessionId, session.configOptions ?? [], input, live.fenced)
+        // A title or compaction request is inference too: the allowance is checked
+        // before its prompt exactly as a primary turn's is.
+        this.allowance(account)
         if (live.fenced.value) return this.stopped(live, "cancelled")
         const response = await client.prompt(live.acp, utility(rendered) as unknown as Array<Record<string, unknown>>)
         this.finish(live, response)
@@ -340,8 +389,20 @@ export class Turns {
       }
     })()
     live.done = started.catch(() => {})
+    // Registered so a fence and dispose can reach this child too.
+    const existing = this.utilityLive.get(sessionID) ?? new Set<Live>()
+    existing.add(live)
+    this.utilityLive.set(sessionID, existing)
     this.pending.add(live.done)
-    void live.done.finally(() => this.pending.delete(live.done)).catch(() => {})
+    void live.done
+      .finally(() => {
+        this.pending.delete(live.done)
+        const set = this.utilityLive.get(sessionID)
+        if (!set) return
+        set.delete(live)
+        if (set.size === 0) this.utilityLive.delete(sessionID)
+      })
+      .catch(() => {})
     return started
   }
 
@@ -361,6 +422,8 @@ export class Turns {
     options: { readonly utility: boolean; readonly cwd: string },
   ): Promise<AcpClient> {
     const launcher = this.options.launcher
+    this.launchable(live.binding.sessionID)
+    if (live.fenced.value) throw new TurnRefused("vibe-agent: the turn was fenced")
     if (!launcher.binary) {
       throw new TurnRefused(
         "vibe-agent: no `vibe-acp` was found. Set the plugin option `binary` to its absolute path, or " +
@@ -372,6 +435,9 @@ export class Turns {
     const env = childEnv({ base: launcher.env, home, utility: options.utility })
     const credential = credentialMode(env)
     if ("refused" in credential) throw new TurnRefused(credential.refused)
+    // Checked again immediately before the spawn: a fence during `prepare` must
+    // not leave a child behind.
+    if (live.fenced.value || this.disposed) throw new TurnRefused("vibe-agent: the turn was fenced")
     const client = AcpClient.start({
       binary: launcher.binary,
       ...(launcher.args ? { args: launcher.args } : {}),
@@ -390,9 +456,14 @@ export class Turns {
   /**
    * The managed-policy gate (§9.9): both official extensions must answer, and
    * neither may report an organisation, a workspace or a status Vibe documents as
-   * managed. A failure of either call is a refusal, not a default.
+   * managed. A failure of either call is a refusal, not a default. The account
+   * answer is returned so the allowance check can read it once the model is set.
    */
-  private async policy(client: AcpClient, acp: string, fenced: { readonly value: boolean }): Promise<void> {
+  private async policy(
+    client: AcpClient,
+    acp: string,
+    fenced: { readonly value: boolean },
+  ): Promise<Record<string, unknown>> {
     let identity: Record<string, unknown>
     let account: Record<string, unknown>
     try {
@@ -421,6 +492,36 @@ export class Turns {
         `vibe-agent: Vibe reports the account status ` +
           `${typeof account.status === "string" ? account.status : "unknown"}, so the turn is refused ` +
           "before any inference.",
+      )
+    }
+    return account
+  }
+
+  /**
+   * The allowance gate (B3, SPEC §9.8): only Vibe's own sign-in with the
+   * subscription chat plan may reach inference. Vibe reports the plan kind and
+   * whether the active credential is an API key in `account/read`; anything else —
+   * an API plan, Mistral Code, an unknown or missing plan, an API key material in
+   * the view — is refused here, after the final model is selected and before any
+   * prompt. There is no fallback: this plugin never bills the API allowance.
+   */
+  private allowance(account: Record<string, unknown>): void {
+    const plan = account.plan
+    const kind = plan && typeof plan === "object" ? (plan as Record<string, unknown>).kind : undefined
+    if (kind !== SUBSCRIPTION_PLAN) {
+      throw new TurnRefused(
+        `vibe-agent: Vibe reports the plan kind ${typeof kind === "string" ? `\`${kind}\`` : "as missing"}, ` +
+          "but only the subscription chat plan (plan kind `chat`) on Vibe's official sign-in may run here. " +
+          "An API plan, Mistral Code or an unknown plan is billed to an allowance this worker never uses. " +
+          "Sign in with `vibe --setup` on a Vibe subscription account and retry.",
+      )
+    }
+    // Vibe's own answer for the credential: an API key view is present only when
+    // the active credential *is* an API key (`_api_key`: None for a user token).
+    if (account.apiKey !== undefined && account.apiKey !== null) {
+      throw new TurnRefused(
+        "vibe-agent: Vibe reports an API key as the active credential, so the turn is refused. " +
+          "The worker runs only Vibe's official sign-in; remove the API key with `vibe --setup` and retry.",
       )
     }
   }
@@ -569,19 +670,15 @@ export class Turns {
 
   /**
    * One ask, mapped to OpenCode's own resource forms and asserted through the
-   * public Effect entry. Anything unmapped, ambiguous or mismatched is answered
-   * cancelled; a granted request is `allow_once`; a denied one is `reject_once`;
-   * a plain rejection also stops the turn.
+   * public Effect entry, against the binding the turn was admitted with. Anything
+   * unmapped, ambiguous or mismatched is answered cancelled; a granted request is
+   * `allow_once`; a denied one is `reject_once`; a plain rejection also stops the
+   * turn.
    */
   private async permission(live: Live, request: PermissionRequest): Promise<PermissionAnswer> {
     if (live.fenced.value) return "cancelled"
-    const location = this.locations.get(live.sessionID)
-    const agent = this.agents.get(live.sessionID)
-    if (location === undefined || agent === undefined) {
-      this.note("permission.refused", { sessionID: live.sessionID, reason: "no bound session binding" })
-      return "cancelled"
-    }
-    const mapping = map({ request, acpSessionId: live.acp, calls: live.calls, location })
+    const binding = live.binding
+    const mapping = map({ request, acpSessionId: live.acp, calls: live.calls, location: binding.location })
     const id = request.toolCall.toolCallId
     if (id !== undefined) {
       // A request consumes its announcement: a second ask for the same call can
@@ -589,60 +686,62 @@ export class Turns {
       live.calls.delete(id)
     }
     if (mapping.kind === "refuse") {
-      this.note("permission.refused", { sessionID: live.sessionID, reason: mapping.reason })
+      this.note("permission.refused", { sessionID: binding.sessionID, reason: mapping.reason })
       return "cancelled"
     }
     const asserts: AssertRequest[] = mapping.checks.map((check) => ({
-      sessionID: live.sessionID,
-      agent,
+      sessionID: binding.sessionID,
+      agent: binding.agent,
       action: check.action,
       resources: [...check.resources],
-      metadata: { provider: "vibe-agent", tool: mapping.tool, target: mapping.target },
+      metadata: { provider: binding.provider, tool: mapping.tool, target: mapping.target },
     }))
     const outcome = await decide(this.options.assert, asserts, (fiber) => live.fibers.add(fiber))
+    live.fibers.clear()
     if (outcome === "interrupted" || live.fenced.value) return "cancelled"
     if (outcome === "rejected") {
       // A plain rejection ends the step: fence the turn before answering, so the
       // rejection reaches a Vibe that is already being cancelled.
       void this.fence(live, `rejected ${mapping.tool}`)
     }
-    this.note("permission.answered", { sessionID: live.sessionID, tool: mapping.tool, outcome })
+    this.note("permission.answered", { sessionID: binding.sessionID, tool: mapping.tool, outcome })
     return answer(request.options, outcome)
   }
 
   // ------------------------------------------------------------------- fencing
 
   /**
-   * Stops admission, interrupts every pending assertion, sends `session/cancel`
-   * and kills the child's tree. Idempotent, and the only stop a turn has.
+   * Stops admission, interrupts and *joins* the turn's assertion fiber — whose
+   * finalizer is what removes a pending approval from the host's UI — sends
+   * `session/cancel`, and kills the child's tree. Idempotent, and the only stop a
+   * turn has.
    */
   private async fence(live: Live, reason: string): Promise<void> {
     if (live.fenced.value) return
     live.fenced.value = true
-    this.note("turn.fenced", { sessionID: live.sessionID, reason })
+    this.note("turn.fenced", { sessionID: live.binding.sessionID, reason })
     const fibers = [...live.fibers]
     live.fibers.clear()
-    // The interrupt runs the assertion's own finalizer, which removes the pending
-    // approval from the host's UI (SPEC §9.5).
-    for (const fiber of fibers) {
-      void Effect.runPromise(Fiber.interrupt(fiber)).catch(() => {})
-    }
+    // Joined, not fire-and-forget: the fence is complete only when the assertion's
+    // finalizer has run, on every exit including an unexpected ACP closure.
+    await Promise.all(fibers.map((fiber) => Effect.runPromise(Fiber.interrupt(fiber)).catch(() => undefined)))
     const client = live.client
     if (!client) return
     if (live.acp !== "") void client.cancel(live.acp)
-    await client.close().catch(() => ({ confirmed: false }))
+    await client.close().catch(() => undefined)
   }
 
-  private async teardown(live: Live, client: AcpClient | undefined): Promise<void> {
+  private async teardown(live: Live, client: AcpClient | undefined): Promise<Teardown | undefined> {
     const target = live.client ?? client
-    if (target) await target.close().catch(() => ({ confirmed: false }))
+    if (!target) return undefined
+    return target.close().catch(() => ({ confirmed: false, note: "the close call threw" }) as Teardown)
   }
 }
 
 /** The live record for one request; the emit sink is the caller's stream. */
 function liveFor(input: RunInput): Live {
   return {
-    sessionID: input.sessionID,
+    binding: input.binding,
     turnID: randomUUID(),
     emit: input.emit,
     fenced: { value: false },

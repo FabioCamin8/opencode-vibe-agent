@@ -12,12 +12,16 @@ import type {
   LanguageModelV3StreamResult,
 } from "@ai-sdk/provider"
 import { AGENT_HEADER, KIND_HEADER, PROVIDER_ID, SESSION_HEADER, parseKind } from "../config.ts"
-import type { RunInput, Turns } from "../acp/turn.ts"
+import type { RunInput, TurnBinding, Turns } from "../acp/turn.ts"
 import { make as converter } from "./convert.ts"
 
-/** What the plugin bound for a session, or why it refused to bind one. */
+/**
+ * What the plugin bound for a session, or why it refused to bind one. The binding
+ * itself is a value: the model hands *this* object to the turn it starts, so a
+ * later request for the same session cannot change an active turn's binding.
+ */
 export type Binding =
-  | { readonly kind: "bound"; readonly location: string; readonly agent: string }
+  | { readonly kind: "bound"; readonly binding: TurnBinding }
   | { readonly kind: "refused"; readonly reason: string }
 
 export interface Dependencies {
@@ -58,10 +62,7 @@ export class VibeLanguageModel implements LanguageModelV3 {
         start.enqueue({ type: "stream-start", warnings: [] })
         const convert = converter()
         const input: RunInput = {
-          sessionID: request.sessionID,
-          kind: request.sessionKind,
-          agent: request.agent,
-          location: request.location,
+          binding: request.binding,
           model: this.modelId,
           ...(request.thinking === undefined ? {} : { thinking: request.thinking }),
           prompt: options.prompt,
@@ -108,22 +109,32 @@ export class VibeLanguageModel implements LanguageModelV3 {
       return { kind: "refused", reason: "vibe-agent: the request has no bound session location, so it is refused" }
     }
     if (binding.kind === "refused") return { kind: "refused", reason: binding.reason }
-    if (binding.agent !== agent) {
+    const pinned = binding.binding
+    if (pinned.sessionID !== sessionID || pinned.provider !== PROVIDER_ID) {
       return {
         kind: "refused",
-        reason: `vibe-agent: the request names agent ${agent} but the session is bound to ${binding.agent}, so it is refused`,
+        reason: "vibe-agent: the bound request does not belong to this session and provider, so it is refused",
       }
     }
-    return { kind: "bound", sessionID, sessionKind, agent, location: binding.location, thinking }
+    if (pinned.kind !== sessionKind) {
+      return {
+        kind: "refused",
+        reason: `vibe-agent: the request is a ${sessionKind} request but the session is bound as ${pinned.kind}, so it is refused`,
+      }
+    }
+    if (pinned.agent !== agent) {
+      return {
+        kind: "refused",
+        reason: `vibe-agent: the request names agent ${agent} but the session is bound to ${pinned.agent}, so it is refused`,
+      }
+    }
+    return { kind: "bound", binding: pinned, thinking }
   }
 }
 
 type Admitted = {
   readonly kind: "bound"
-  readonly sessionID: string
-  readonly sessionKind: NonNullable<ReturnType<typeof parseKind>>
-  readonly agent: string
-  readonly location: string
+  readonly binding: TurnBinding
   readonly thinking: string | undefined
 }
 type Refused = { readonly kind: "refused"; readonly reason: string }

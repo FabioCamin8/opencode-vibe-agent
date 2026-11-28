@@ -12,6 +12,7 @@ import { join } from "node:path"
 import { ContainmentError, running, spawn, stop, stopAll, type SpawnInput } from "../src/runtime/process.ts"
 
 const HANG = join(import.meta.dir, "fake", "hang.ts")
+const IDLE = join(import.meta.dir, "fake", "idle.ts")
 const TREE = join(import.meta.dir, "fake", "tree.ts")
 const WINDOWS = process.platform === "win32"
 
@@ -156,5 +157,61 @@ describe.skipIf(WINDOWS)("the POSIX process group", () => {
     const teardown = await stop(spawned.child, 50)
     expect(teardown.confirmed).toBe(true)
     expect(alive(grandchild)).toBe(false)
+  })
+})
+
+describe.skipIf(!WINDOWS)("one teardown per child", () => {
+  test("concurrent stops join the same teardown", async () => {
+    const spawned = spawn(input([HANG, join(dir(), "pid")]))
+    const [first, second] = await Promise.all([stop(spawned.child, 50), stop(spawned.child, 50)])
+    expect(first.confirmed).toBe(true)
+    // Joined, not raced: both callers see the one result.
+    expect(second).toBe(first)
+    expect(running()).toBe(0)
+  })
+
+  test("a confirmed teardown closes the job handle", async () => {
+    let closed = 0
+    let active = 1
+    const job = {
+      active: () => active,
+      terminate: () => {
+        active = 0
+      },
+      close: () => {
+        closed += 1
+      },
+    }
+    const spawned = spawn(input([IDLE, join(dir(), "pid")]), { contain: () => job })
+    const teardown = await stop(spawned.child, 500)
+    expect(teardown.confirmed).toBe(true)
+    // Kill-on-close has nothing left to do once the job is empty, so the handle is
+    // released instead of being kept for the life of the host.
+    expect(closed).toBe(1)
+    expect(running()).toBe(0)
+  })
+
+  test("a teardown that cannot be proven keeps the handle for kill-on-close", async () => {
+    let closed = 0
+    let state: number | undefined = undefined
+    const job = {
+      active: () => state,
+      terminate: () => {},
+      close: () => {
+        closed += 1
+      },
+    }
+    const spawned = spawn(input([IDLE, join(dir(), "pid")]), { contain: () => job })
+    // The child ends on stdin EOF; what cannot be proven is its tree.
+    const teardown = await stop(spawned.child, 500)
+    expect(teardown.confirmed).toBe(false)
+    expect(teardown.note).toContain("query failed")
+    expect(closed).toBe(0)
+    expect(running()).toBe(1)
+    // An unconfirmed teardown may be retried: the tree is now reported empty.
+    state = 0
+    expect((await stop(spawned.child, 500)).confirmed).toBe(true)
+    expect(closed).toBe(1)
+    expect(running()).toBe(0)
   })
 })

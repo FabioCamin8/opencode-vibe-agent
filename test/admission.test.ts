@@ -1,26 +1,29 @@
-// Crash-safe admission (SPEC §9.7).
+// Crash-safe admission (SPEC §9.7, M4).
 //
-// The marker is written before the prompt bytes that can cause an effect, and
-// cleared only by a clean finish. A later request either extends the marked
-// transcript with a new user message, or is refused with the one instruction the
-// user needs. A rewritten history drops the marker after a single refusal, so a
-// compaction the worker cannot see never locks a session out.
+// The marker is written before the prompt bytes that can cause an effect and
+// cleared only by a confirmed clean completion. It stores the number of
+// structured blocks and the hash of exactly those blocks — never the user's text.
+// A later request either extends the marked history with a new user turn, or is
+// refused with the one instruction the user needs; the marker is never dropped on
+// a refusal, because dropping it is what would let a replay run again.
 
 import { describe, expect, test } from "bun:test"
-import { createHash } from "node:crypto"
 import { STORAGE_ADMISSION } from "../src/config.ts"
+import { createHash } from "node:crypto"
 import { admission, TurnRefused } from "../src/acp/turn.ts"
 import { transcript } from "../src/model/prompt.ts"
 import { MemoryStorage, harness, systemPrompt, text, userPrompt, waitFor } from "./lib/harness.ts"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 
 const KEY = STORAGE_ADMISSION + "session-1"
-const sha = (value: string) => createHash("sha256").update(value).digest("hex")
+
+/** The hash a turn writes: the structured block prefix, never raw user text. */
+const hashOf = (blocks: ReadonlyArray<string>) => createHash("sha256").update(JSON.stringify(blocks)).digest("hex")
 
 /** The marker a turn would have written for this prompt. */
 function marker(prompt: LanguageModelV3Prompt, turnID = "turn-1") {
   const rendered = transcript(prompt)
-  return { turnID, length: rendered.base.length, hash: sha(rendered.base), request: rendered.request }
+  return { turnID, count: rendered.blocks.length, hash: hashOf(rendered.blocks) }
 }
 
 const first: LanguageModelV3Prompt = systemPrompt("be useful", "hello")
@@ -29,13 +32,19 @@ const continued: LanguageModelV3Prompt = [
   { role: "assistant", content: [{ type: "text", text: "partial answer" }] },
   { role: "user", content: [{ type: "text", text: "carry on" }] },
 ]
+/** A genuine new user turn whose text is the one already in flight. */
+const sameAgain: LanguageModelV3Prompt = [
+  ...first,
+  { role: "assistant", content: [{ type: "text", text: "ok" }] },
+  { role: "user", content: [{ type: "text", text: "hello" }] },
+]
 
 describe("the rule", () => {
   test("no marker is not an admission problem", () => {
-    expect(admission(undefined, transcript(first))).toBe("stale")
+    expect(admission(undefined, transcript(first))).toBe("refuse")
   })
 
-  test("the same request is refused and keeps the marker", () => {
+  test("the same request is refused", () => {
     expect(admission(marker(first), transcript(first))).toBe("refuse")
   })
 
@@ -43,32 +52,45 @@ describe("the rule", () => {
     expect(admission(marker(first), transcript(continued))).toBe("admit")
   })
 
-  test("a rewritten history with the same request is refused", () => {
-    // The marker's history is not a prefix, but the request is the one already in
-    // flight, so this is a retry of a request that may have acted: refused, and
-    // the marker stays.
-    const rewritten = transcript([...systemPrompt("different", "hello")])
+  test("a genuinely appended message with the same text is admitted", () => {
+    // The last user text equals the previous one, but the transcript grew by an
+    // assistant turn and a new user turn: this is a continuation, not a retry.
+    expect(admission(marker(first), transcript(sameAgain))).toBe("admit")
+  })
+
+  test("a rewritten history is refused", () => {
+    const rewritten = transcript(systemPrompt("different", "hello"))
     expect(admission(marker(first), rewritten)).toBe("refuse")
   })
 
-  test("a marker with the wrong shape is stale, never an admission", () => {
-    expect(admission({ turnID: "t" }, transcript(first))).toBe("stale")
-    expect(admission("turn-1", transcript(first))).toBe("stale")
-    expect(admission({ turnID: 1, length: 1, hash: "x", request: "y" }, transcript(first))).toBe("stale")
+  test("a marker with the wrong shape is refused, never an admission", () => {
+    expect(admission({ turnID: "t" }, transcript(first))).toBe("refuse")
+    expect(admission("turn-1", transcript(first))).toBe("refuse")
+    expect(admission({ turnID: 1, count: 1, hash: "x" }, transcript(first))).toBe("refuse")
+    expect(admission({ turnID: "t", count: 1.5, hash: "x" }, transcript(first))).toBe("refuse")
   })
 
-  test("an appended assistant message without a new request is refused", () => {
+  test("the marker carries no user text", () => {
+    const stored = marker(first, "turn-2")
+    expect(Object.keys(stored).sort()).toEqual(["count", "hash", "turnID"])
+    expect(JSON.stringify(stored)).not.toContain("hello")
+    expect(JSON.stringify(stored)).not.toContain("be useful")
+  })
+
+  test("an appended assistant message without a new user turn is refused", () => {
     const grown: LanguageModelV3Prompt = [
       ...first,
       { role: "assistant", content: [{ type: "text", text: "noise" }] },
     ]
-    // The history extends, but the last user message is the one already in
-    // flight: this is a retry of the same request, not a continuation.
     expect(admission(marker(first), transcript(grown))).toBe("refuse")
   })
 
   test("a shorter history is never an extension", () => {
-    expect(admission(marker(continued), transcript(first))).toBe("stale")
+    expect(admission(marker(continued), transcript(first))).toBe("refuse")
+  })
+
+  test("a different user message in a rewritten history is refused", () => {
+    expect(admission(marker(first), transcript(userPrompt("a different question")))).toBe("refuse")
   })
 })
 
@@ -86,12 +108,31 @@ describe("in a turn", () => {
     await h.dispose()
   })
 
+  test("a rewritten history is refused and keeps its marker", async () => {
+    const storage = new MemoryStorage()
+    storage.values.set(KEY, marker(first))
+    const h = harness({ turns: [[{ text: "never reached" }]] }, { storage })
+    await expect(h.drive({ prompt: userPrompt("compacted away") })).rejects.toThrow(TurnRefused)
+    expect(storage.values.has(KEY)).toBe(true)
+    expect(h.log()).toEqual([])
+    await h.dispose()
+  })
+
   test("a continuation is admitted, runs, and clears the marker", async () => {
     const storage = new MemoryStorage()
     storage.values.set(KEY, marker(first))
     const h = harness({ turns: [[{ text: "finished" }]] }, { storage })
     const parts = await h.drive({ prompt: continued })
     expect(text(parts)).toBe("finished")
+    expect(storage.values.has(KEY)).toBe(false)
+    await h.dispose()
+  })
+
+  test("a same-text continuation is admitted end to end", async () => {
+    const storage = new MemoryStorage()
+    storage.values.set(KEY, marker(first))
+    const h = harness({ turns: [[{ text: "again" }]] }, { storage })
+    expect(text(await h.drive({ prompt: sameAgain }))).toBe("again")
     expect(storage.values.has(KEY)).toBe(false)
     await h.dispose()
   })
@@ -104,11 +145,8 @@ describe("in a turn", () => {
     abort.abort()
     await running
     const stored = h.storage.values.get(KEY) as Record<string, unknown>
-    const expected = marker(first)
-    expect(stored?.length).toBe(expected.length)
-    expect(stored?.hash).toBe(expected.hash)
-    expect(stored?.request).toBe(expected.request)
-    expect(typeof stored?.turnID).toBe("string")
+    expect(stored).toEqual(marker(first, String(stored.turnID)))
+    expect(typeof stored.turnID).toBe("string")
     await h.dispose()
   })
 
@@ -130,11 +168,5 @@ describe("in a turn", () => {
     expect(error).toBeInstanceOf(TurnRefused)
     expect(String((error as Error).message)).toContain("Send a new message to continue")
     await h.dispose()
-  })
-
-  test("a user message alone is not a continuation of another message", () => {
-    // Same transcript length, different last request: the history was rewritten,
-    // so the marker cannot admit it.
-    expect(admission(marker(first), transcript(userPrompt("a different question")))).toBe("stale")
   })
 })

@@ -6,12 +6,7 @@
 // is allowed to offer.
 
 import { describe, expect, test } from "bun:test"
-import {
-  DENIED_ROUTES,
-  ENABLED_TOOLS,
-  SHELL_ROUTES,
-  UTILITY_TOOL,
-} from "../src/config.ts"
+import { DENIED_ROUTES, ENABLED_TOOLS, UTILITY_TOOL } from "../src/config.ts"
 import {
   CREDENTIAL_VARS,
   childEnv,
@@ -23,6 +18,8 @@ import {
 import { harness, text, userPrompt } from "./lib/harness.ts"
 
 const BASE = { PATH: "/usr/bin", HOME: "/home/user", MISTRAL_API_KEY: "synthetic-not-a-real-key" }
+/** The three shell keys §9.1 pins to `never`, whatever the catalogue offers. */
+const SHELL_ROUTES = ["bash", "git_bash", "powershell"] as const
 
 function policyOf(env: Record<string, string>): Record<string, Record<string, unknown>> {
   return JSON.parse(env.VIBE_TOOLS!) as Record<string, Record<string, unknown>>
@@ -177,7 +174,7 @@ describe("the utility profile", () => {
 
   test("a permission request in a utility turn is cancelled", async () => {
     const h = harness({
-      turns: [[{ call: { id: "c1", tool: "read_file", input: { file_path: "/etc/hosts" } } }, { permission: { id: "c1" } }]],
+      turns: [[{ call: { id: "c1", tool: "read_file", input: { filePath: "/etc/hosts", offset: null, limit: 2000 } } }, { permission: { id: "c1" } }]],
     })
     await h.drive({ prompt: userPrompt("title please"), kind: "title" })
     const answers = h.entries("permission-answer")

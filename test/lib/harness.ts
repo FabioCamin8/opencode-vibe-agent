@@ -9,10 +9,11 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { Effect } from "effect"
-import { Turns, type AdmissionStore, type RunInput } from "../../src/acp/turn.ts"
+import { Turns, type AdmissionStore, type RunInput, type TurnBinding } from "../../src/acp/turn.ts"
 import type { Assert, AssertRequest } from "../../src/acp/permission.ts"
 import { make as converter, type TurnEvent } from "../../src/model/convert.ts"
-import type { SessionKind } from "../../src/config.ts"
+import { PROVIDER_ID, type SessionKind } from "../../src/config.ts"
+import type { SpawnSeam } from "../../src/runtime/process.ts"
 
 export const AGENT = join(import.meta.dir, "..", "fake", "agent.ts")
 
@@ -60,6 +61,8 @@ export interface HarnessOptions {
   readonly root?: string
   readonly cwd?: string
   readonly storage?: MemoryStorage
+  /** A containment factory, for the teardown cases. */
+  readonly contain?: SpawnSeam["contain"]
 }
 
 export interface Harness {
@@ -121,6 +124,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
       args: [AGENT, scriptPath, logPath, dir],
       env,
       root,
+      ...(options.contain === undefined ? {} : { seam: { contain: options.contain } }),
     },
     admission: storage,
     assert: options.assert ?? allowing(assertions),
@@ -160,11 +164,15 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
 export async function driveTurn(turns: Turns, options: DriveOptions): Promise<LanguageModelV3StreamPart[]> {
   const parts: LanguageModelV3StreamPart[] = []
   const convert = converter()
-  const input: RunInput = {
+  const binding: TurnBinding = {
     sessionID: options.sessionID ?? "session-1",
+    provider: PROVIDER_ID,
     kind: options.kind ?? "primary",
     agent: options.agent ?? "build",
     location: options.location ?? process.cwd(),
+  }
+  const input: RunInput = {
+    binding,
     model: options.model ?? "test-model",
     ...(options.thinking === undefined ? {} : { thinking: options.thinking }),
     prompt: options.prompt,

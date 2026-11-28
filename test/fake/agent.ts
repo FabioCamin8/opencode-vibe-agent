@@ -12,7 +12,7 @@
 //     "models": [{ "id": "m1", "name": "Model 1", "thinking": ["low","high"] }],
 //     "initialModels": ["m1"],        // advertised before the first model write
 //     "identity": { "id": "user-1" }, // identity/read answer
-//     "account": { "status": "ready" },// account/read answer
+//     "account": { "status": "ready", "plan": { "kind": "chat", ... }, "apiKey": null },
 //     "failIdentity": true,           // identity/read answers an error
 //     "failAccount": true,            // account/read answers an error
 //     "onCancel": "hang" | "answer",  // what a running prompt does when cancelled
@@ -22,7 +22,7 @@
 //
 // Step shape:
 //   { "text": "..." } | { "thought": "..." }
-//   { "call": { "id": "c1", "tool": "read_file", "input": { "file_path": "a" } } }
+//   { "call": { "id": "c1", "tool": "read_file", "input": { "filePath": "a", "offset": null, "limit": 2000 } } }
 //   { "update": { "id": "c1", "status": "completed", "text": "ok" } }
 //   { "usage": { "promptTokens": 10, "completionTokens": 2 } }
 //   { "permission": { "id": "c1", "tool": "write_file", "options": [...] } }
@@ -354,7 +354,14 @@ async function handle(line: string): Promise<void> {
         send({ id, error: { code: -32000, message: "account unavailable" } })
         return
       }
-      send({ id, result: script.account ?? { status: "ready", plan: { kind: "mistral_code", name: "Vibe Code" } } })
+      send({
+        id,
+        result: script.account ?? {
+          status: "ready",
+          plan: { kind: "chat", name: "PRO", title: "Pro" },
+          apiKey: null,
+        },
+      })
       return
     }
     default: {

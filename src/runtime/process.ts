@@ -31,6 +31,8 @@ const POLL_MS = 25
 interface Registration {
   /** Windows tree containment. Absent on POSIX, where the group is the owner. */
   readonly job?: Job
+  /** The one teardown of this child, joined by every caller (single-flight). */
+  teardown?: Promise<Teardown>
 }
 
 const REGISTRY = Symbol.for("opencode.vibe-agent.children")
@@ -231,11 +233,19 @@ async function windows(child: ChildProcess, job: Job, budget: Budget): Promise<T
   for (;;) {
     const state = jobState(job)
     if (state.kind === "empty") {
+      // Confirmed gone: the handle can be released, which is also what keeps a
+      // long-lived host from leaking one job per turn. Kill-on-close has nothing
+      // left to do once `ActiveProcesses` is zero.
+      job.close()
       registry.delete(child)
       settled.add(child)
       return { confirmed: true, note: "the job object is empty" }
     }
-    if (state.kind === "unknown") return { confirmed: false, note: state.note }
+    if (state.kind === "unknown") {
+      // The query failed, so emptiness cannot be proven: the handle stays open and
+      // kill-on-close remains the guarantee for whatever is left.
+      return { confirmed: false, note: state.note }
+    }
     if (budget.spent) {
       // The handle stays open: kill-on-close is the last-resort guarantee, so a
       // teardown that could not be confirmed must not release the tree.
@@ -252,9 +262,28 @@ function jobState(job: Job): { kind: "empty" } | { kind: "live"; active: number 
   return active === 0 ? { kind: "empty" } : { kind: "live", active }
 }
 
-/** stdin EOF, a bounded grace wait, then the whole tree. */
+/**
+ * stdin EOF, a bounded grace wait, then the whole tree. Single-flight: every
+ * caller for one child — the fence, the turn's teardown and `stopAll` — joins the
+ * same teardown, so a second kill cannot race the first or observe a half-closed
+ * tree. A teardown that ends *unconfirmed* keeps the registration and the job
+ * handle (kill-on-close stays in effect) and clears the join, so a later caller
+ * may retry instead of being handed the old failure forever.
+ */
 export async function stop(child: ChildProcess, grace = SHUTDOWN_GRACE_MS): Promise<Teardown> {
   if (settled.has(child)) return { confirmed: true, note: "already stopped" }
+  const registration = registry.get(child)
+  if (registration?.teardown) return registration.teardown
+  const running = teardown(child, grace).then((result) => {
+    if (registration && !result.confirmed) registration.teardown = undefined
+    return result
+  })
+  if (registration) registration.teardown = running
+  return running
+}
+
+/** The one teardown body; only `stop` calls it, and only once per child. */
+async function teardown(child: ChildProcess, grace: number): Promise<Teardown> {
   const pid = child.pid
   if (pid === undefined) {
     registry.delete(child)

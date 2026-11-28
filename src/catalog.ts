@@ -121,8 +121,3 @@ function currentModel(options: readonly ConfigOption[]): string | undefined {
   const found = option(options, "model")
   return typeof found?.currentValue === "string" ? found.currentValue : undefined
 }
-
-/** Model ids of a catalog, used to keep the picker stable between runs. */
-export function ids(catalog: readonly CatalogModel[]): string[] {
-  return catalog.map((model) => model.id)
-}
