@@ -51,7 +51,7 @@ describe("generated config", () => {
     expect(toml).toContain("bypass_tool_permissions = false")
     expect(toml).toContain('system_prompt_id = "opencode"')
     // No native tool may run anything: Vibe has no fs rights (SPEC §5).
-    for (const name of ["bash", "read_file", "write_file", "edit"]) {
+    for (const name of ["bash", "read_file", "write_file", "edit", "skill"]) {
       expect(toml).toContain(`[tools.${name}]`)
     }
     expect(toml).toContain('permission = "never"')

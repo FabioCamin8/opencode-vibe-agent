@@ -71,8 +71,14 @@ export const SYSTEM_PROMPT_ID = "opencode"
  */
 export const AUTO_COMPACT_THRESHOLD = 2_000_000
 
-/** Rust builtins Vibe keeps model-visible but must refuse (research J Q1). */
-export const DENIED_NATIVE_TOOLS = ["bash", "read_file", "write_file", "edit"] as const
+/**
+ * Rust builtins Vibe keeps model-visible but must refuse (research J Q1). Gate G5
+ * (Vibe 3.1.4) saw exactly these five offered to the model, and each was refused
+ * at call time with `approvalSource: never`, also through `run_typescript`
+ * (`file_system.*`). `skill` was refused without an entry. It is listed so the
+ * denial does not rest on an unconfigured default.
+ */
+export const DENIED_NATIVE_TOOLS = ["bash", "read_file", "write_file", "edit", "skill"] as const
 
 /** Reply for a bridge call whose tool is gone (claude-agent behaviour). */
 export const GONE_TOOL_MESSAGE = "This tool is no longer available."
