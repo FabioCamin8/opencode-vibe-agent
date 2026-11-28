@@ -274,10 +274,16 @@ describe("enumeration fallback", () => {
         grandchild = Number(readFileSync(chain.grandchildPid, "utf8"))
         const middle = Number(readFileSync(chain.middlePid, "utf8"))
         await waitFor(() => (alive(middle) ? undefined : true))
+        expect(alive(middle)).toBe(false)
 
         // With containment unavailable, the chain is broken: the grandchild is
         // invisible to enumeration, so the teardown may not claim the tree.
-        const teardown = await stop(handle, 500, { budgetMs: 8_000, hooks: { job: null } })
+        // Only this fixture's rows are read, so an unrelated process of the
+        // machine cannot change the outcome of the assertion below.
+        const chainPids = new Set([handle.pid, middle, grandchild])
+        const snapshot = async (timeout: number) =>
+          (await readTable(timeout))?.filter((entry) => chainPids.has(entry.pid) || chainPids.has(entry.parent))
+        const teardown = await stop(handle, 500, { budgetMs: 20_000, hooks: { job: null, snapshot } })
         expect(teardown.confirmed).toBe(false)
         expect(teardown.note ?? "").toContain("no live parent")
         // The pid was never killed: an unattributable process is left alone.

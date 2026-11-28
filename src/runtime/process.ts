@@ -424,7 +424,12 @@ async function enumerated(
     }
     if (!(await kill(hooks, entry.pid, budget.left))) survived.push(entry.pid)
   }
-  if (!(await waitExit(hooks, pid, budget)) && !wasExited()) notes.push(`${pid} was not observed exited`)
+  // The verification must still be able to run: the wait for the root to
+  // disappear may not consume the budget the final snapshot needs.
+  const reserve = Math.min(2_000, Math.max(100, Math.floor(budget.total / 4)))
+  if (!(await waitExit(hooks, pid, budget, reserve)) && !wasExited()) {
+    notes.push(`${pid} was not observed exited`)
+  }
   const after = await table(hooks, budget)
   if (!after) {
     return { confirmed: false, note: [...notes, "no post-teardown snapshot"].join("; ") }
@@ -455,12 +460,13 @@ async function enumerated(
   return { confirmed: true, note: notes.length > 0 ? notes.join("; ") : `enumerated ${recorded.length} descendant(s)` }
 }
 
-/** Waits for the root to disappear, bounded by the teardown budget. */
-async function waitExit(hooks: ProcessHooks, pid: number, budget: Budget): Promise<boolean> {
+/** Waits for the root to disappear, bounded by the budget minus `reserve`. */
+async function waitExit(hooks: ProcessHooks, pid: number, budget: Budget, reserve = 0): Promise<boolean> {
   for (;;) {
     if (!isAlive(hooks, pid)) return true
-    if (budget.spent) return false
-    await delay(Math.min(POLL_MS, budget.left))
+    const left = budget.left - reserve
+    if (left <= 0) return false
+    await delay(Math.min(POLL_MS, left))
   }
 }
 
