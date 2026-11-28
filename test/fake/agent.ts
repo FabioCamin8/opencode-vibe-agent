@@ -53,6 +53,12 @@ interface Step {
 interface Process {
   readonly turns?: Step[][]
   readonly onLoad?: Step[]
+  /** Delay before the `initialize` answer, to hold a starting client. */
+  readonly stallInitializeMs?: number
+  /** Delay before the `session/load` answer, to hold a fallback. */
+  readonly stallLoadMs?: number
+  /** Answer `session/load` with an error instead of a session. */
+  readonly failLoad?: boolean
 }
 
 interface Script extends Process {
@@ -374,6 +380,8 @@ async function handleLine(line: string) {
 
   switch (method) {
     case "initialize":
+      const stallInitialize = script.stallInitializeMs ?? config.stallInitializeMs
+      if (stallInitialize) await delay(stallInitialize)
       send({
         id,
         result: {
@@ -403,6 +411,12 @@ async function handleLine(line: string) {
     case "session/load": {
       const sessionId = String(params.sessionId ?? "sess-loaded")
       log({ ev: "session-load", sessionId })
+      const stallLoad = script.stallLoadMs ?? config.stallLoadMs
+      if (stallLoad) await delay(stallLoad)
+      if (script.failLoad ?? config.failLoad) {
+        send({ id, error: { code: -32000, message: "load unsupported" } })
+        return
+      }
       send({ id, result: { sessionId, configOptions: configOptions() } })
       if (script.onLoad) await runSteps(script.onLoad, sessionId)
       return

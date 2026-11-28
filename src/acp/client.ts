@@ -89,7 +89,13 @@ export class AcpClient {
 
     const readable = new ReadableStream<Uint8Array>({
       start(controller) {
-        child.stdout?.on("data", (chunk: Buffer) => controller.enqueue(new Uint8Array(chunk)))
+        child.stdout?.on("data", (chunk: Buffer) => {
+          try {
+            controller.enqueue(new Uint8Array(chunk))
+          } catch {
+            // The stream was already closed by a fence or an exit.
+          }
+        })
         child.stdout?.on("end", () => {
           try {
             controller.close()

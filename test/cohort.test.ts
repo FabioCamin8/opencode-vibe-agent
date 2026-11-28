@@ -118,8 +118,17 @@ describe("emitted cohort", () => {
         const step = await read(h, userPrompt("go"), [tool("read")])
         // The durable intent is being written; the request is already frozen.
         await storage.entered
-        // Vibe gives up while the write is stalled: never emitted.
-        await h.waitFor(() => (h.entries("lost").length > 0 ? true : undefined), 10_000)
+        // Vibe gives up while the write is stalled: the bridge records the
+        // rejection before the intent write is released.
+        await h.waitFor(
+          () =>
+            h.sessions
+              .inspect("s1")!
+              .invocations.some((invocation) => invocation.state === "rejected")
+              ? true
+              : undefined,
+          10_000,
+        )
 
         storage.open()
         await step.settled

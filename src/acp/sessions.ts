@@ -266,6 +266,11 @@ export class Sessions {
 
   private async turn(entry: Entry, request: RunRequest): Promise<void> {
     const abort = aborted(request.signal)
+    // A stop closes whatever generation this turn is building, even while it is
+    // still handshaking or writing a control option (SPEC §7.8, Oracle re-check
+    // 1 #3/#6).
+    const cancel = () => this.fence(entry, "aborted signal")
+    request.signal.addEventListener("abort", cancel, { once: true })
     try {
       await this.ensureRecord(entry)
       const stopped = entry.takeStopped()
@@ -385,6 +390,16 @@ export class Sessions {
       // Persist the dirty transition before a prompt can reach Vibe, so a hard
       // exit cannot leave a clean record pointing at an interrupted transcript.
       await this.markDirty(entry)
+      // A stop during the dirty write is still a stop: nothing may be prompted
+      // into a generation the user ended (SPEC §7.8).
+      if (abort.signal.aborted) {
+        this.fence(entry, "aborted signal")
+        await this.closeLive(entry, CANCELLED_MESSAGE)
+        this.forgetRecovery(entry)
+        await this.persist(entry)
+        this.finish(request, "other", "cancelled")
+        return
+      }
       if (!this.still(entry, session)) {
         this.finish(request, "other", "cancelled")
         return
@@ -394,6 +409,7 @@ export class Sessions {
       await this.persist(entry)
       await this.step(entry, session, request, abort)
     } finally {
+      request.signal.removeEventListener("abort", cancel)
       abort.dispose()
     }
   }

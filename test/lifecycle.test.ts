@@ -2,8 +2,52 @@
 // process ownership (SPEC §5, §7.7, §7.8, §7.9, §11).
 
 import { describe, expect, test } from "bun:test"
-import { drive, finish, harness, parts, text, tool, toolCalls, userPrompt, withToolResult } from "./lib/harness.ts"
+import { drive, finish, harness, MemoryStorage, parts, text, tool, toolCalls, userPrompt, withToolResult } from "./lib/harness.ts"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
+import type { Entry } from "../src/sync/record.ts"
+
+/** Storage that can hold one write open, to expose a startup or intent window. */
+class Gated extends MemoryStorage {
+  private gate?: Promise<void>
+  private release?: () => void
+  private enteredResolve?: () => void
+  private waiting = false
+  private any = false
+  entered?: Promise<void>
+
+  armAny() {
+    this.any = true
+    this.arm()
+  }
+
+  arm() {
+    this.waiting = true
+    this.entered = new Promise<void>((resolve) => {
+      this.enteredResolve = resolve
+    })
+    this.gate = new Promise<void>((resolve) => {
+      this.release = () => {
+        this.waiting = false
+        resolve()
+      }
+    })
+  }
+
+  open() {
+    this.release?.()
+  }
+
+  override async set(name: string, value: unknown) {
+    const journal = (value as Entry | undefined)?.invocations
+    const armed = this.any || (journal !== undefined && Object.keys(journal).length > 0)
+    this.any = false
+    if (this.waiting && armed) {
+      this.enteredResolve?.()
+      await this.gate
+    }
+    await super.set(name, value)
+  }
+}
 
 /** Answers every emitted tool call with the same text, as OpenCode would. */
 function answer(
@@ -349,5 +393,118 @@ describe("lifecycle", () => {
       }
     },
     30_000,
+  )
+})
+
+describe("stop windows", () => {
+  test(
+    "a stop during the handshake closes the starting child and builds no generation",
+    async () => {
+      const h = harness({ stallInitializeMs: 5_000, turns: [[{ text: "never" }]] })
+      try {
+        const controller = new AbortController()
+        const running = drive(h, {
+          sessionID: "s1",
+          prompt: userPrompt("go"),
+          tools: [tool("read")],
+          signal: controller.signal,
+        })
+        await h.waitFor(() =>
+          h.entries("recv").some((entry) => entry.method === "initialize") ? true : undefined,
+        )
+        controller.abort()
+        const list = await running
+        expect(finish(list)!.finishReason.raw).toBe("cancelled")
+        // No session was ever created: the fenced generation is unusable.
+        expect(h.entries("session-new")).toHaveLength(0)
+        // The starting client was stopped, not awaited.
+        expect(h.entries("stdin-eof").length).toBeGreaterThan(0)
+      } finally {
+        await h.dispose()
+      }
+    },
+    45_000,
+  )
+
+  test(
+    "a stop during a failed load never builds a replacement generation",
+    async () => {
+      const script = {
+        processes: [
+          { turns: [[{ text: "first" }]] },
+          { failLoad: true, stallLoadMs: 5_000, turns: [[{ text: "never" }]] },
+        ],
+      }
+      const storage = new MemoryStorage()
+      const first = harness(script, { storage })
+      const tools = [tool("read")]
+      try {
+        await drive(first, { sessionID: "s1", prompt: userPrompt("one"), tools })
+      } finally {
+        await first.dispose()
+      }
+
+      const second = harness(script, { storage, dir: first.dir })
+      try {
+        const sessionsBefore = second.entries("session-new").length
+        const controller = new AbortController()
+        const running = drive(second, {
+          sessionID: "s1",
+          prompt: userPrompt("one"),
+          tools,
+          signal: controller.signal,
+        })
+        await second.waitFor(() => (second.entries("session-load").length > 0 ? true : undefined), 10_000)
+        controller.abort()
+        const list = await running
+        expect(finish(list)!.finishReason.raw).toBe("cancelled")
+        // The fallback path would have opened a fresh session; the stop wins.
+        expect(second.entries("session-new").length).toBe(sessionsBefore)
+      } finally {
+        await second.dispose()
+      }
+    },
+    90_000,
+  )
+
+  test(
+    "a stop during the dirty write prompts nothing",
+    async () => {
+      const storage = new Gated()
+      const h = harness(
+        {
+          processes: [
+            { turns: [[{ text: "first" }]] },
+            { turns: [[{ text: "never" }]] },
+          ],
+        },
+        { storage },
+      )
+      try {
+        const tools = [tool("read")]
+        await drive(h, { sessionID: "s1", prompt: userPrompt("one"), tools })
+        expect(h.prompts()).toHaveLength(1)
+
+        storage.armAny()
+        const controller = new AbortController()
+        const running = drive(h, {
+          sessionID: "s1",
+          prompt: userPrompt("two"),
+          tools,
+          signal: controller.signal,
+        })
+        // The clean record is being dirtied; the prompt has not left yet.
+        await storage.entered
+        controller.abort()
+        storage.open()
+        const list = await running
+        expect(finish(list)!.finishReason.raw).toBe("cancelled")
+        expect(h.prompts()).toHaveLength(1)
+      } finally {
+        storage.open()
+        await h.dispose()
+      }
+    },
+    90_000,
   )
 })
