@@ -390,4 +390,208 @@ Reusable for any ACP agent (the core value of this repo for us):
   `loadSession: true`, so resuming would go through ACP `session/load`
   (untested by us). [NEEDS-RUNTIME-CHECK].
 
-Status of repo 2 analysis: DONE. Next: t3code.
+## 3. t3code (@t3tools/monorepo @9762a3c)
+
+T3 Code's shipped Mistral Vibe integration is the **generic ACP Registry
+driver**: driver kind `acpRegistry`
+([adapter.ts:57](/.upstream/t3code/packages/provider-acp-registry/src/server/adapter.ts)
+@9762a3c). There is no `mistral_vibe` constant in contracts — the instance id
+follows `defaultInstanceIdForDriver` (driver-kind string), and Vibe is detected
+by `registryAgentId === "mistral-vibe"` or, for `source:"local"`, a commandPath
+regex `/^(?:mistral-)?vibe(?:-acp)?(\.exe|\.cmd)?$/i`. [VERIFIED-SOURCE]
+(packages/provider-acp-registry/src/server/adapter.ts:244-246, contracts/src/providerInstance.ts:119 @9762a3c).
+
+### 3.1 Vibe-specific code in t3code (shipped, ACP path)
+
+All [VERIFIED-SOURCE] @9762a3c unless noted:
+
+- **Rate limit**: ACP error code `-31001` (Mistral's app rate-limit code,
+  outside ACP) is mapped to failure class `usage_limit`
+  (adapter.ts:74,128-135). Comment pins the observation to vibe 2.25.5.
+- **`_session/retrying` extension notification** (vibe 2.25.5+): schema
+  `{sessionId, category: rate_limited|server_error|timed_out|connection|unknown, detail}` →
+  reported as a retryable provider failure (`usage_limit` / `provider_error` /
+  `transport_error`) (adapter.ts:79-112, registerMistralVibeAcpExtensions).
+  NOTE: the pi-bridge saw `_config/changed` and the 3.1.1 release notes add
+  `session/retrying`; t3code documents `_session/retrying` — treat the exact
+  method name as version-dependent and subscribe to both. [NEEDS-RUNTIME-CHECK]
+- No other Vibe-specific logic: model/thinking/mode come from the generic
+  session-config plumbing; the driver.test.ts has vibe fixtures proving the
+  `thinking` select option normalizes per model
+  (driver.test.ts:427-500 — "Mistral Vibe 3.1 sends its reasoning level under
+  `thinking`, a category ACP reserves but never defined", sessionConfig.ts:14-16).
+
+### 3.2 vibe-acp download / locate / spawn
+
+- Registry source: agents are fetched from the official ACP registry
+  (`https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json`,
+  1 MiB cap, 30 s timeout, 5 min search cache); distributions `binary|npx|uvx`
+  with preference order `binary, npx, uvx`; packages must pin EXACT versions;
+  managed installs go to a managed root with receipts and can be uninstalled
+  (AcpRegistrySupport.ts:44-56,449-473,2251-2296 @9762a3c). vibe-acp itself is
+  a uvx distribution in that registry (`mistral-vibe`); the PR hides
+  `mistral-vibe` from the ACP-registry list once the native provider lands
+  (PR diff: `acpRegistryAgentIds: ["mistral-vibe"]`). [UPSTREAM-CLAIM] (PR diff).
+- Local source: `resolveExecutable(executable, env)` resolves on PATH,
+  validates it is an executable, and spawns with `shell: false` and an
+  absolutized command (AcpRegistrySupport.ts resolve:2251-2296 @9762a3c).
+- Spawn options (provider-acp/src/server/AcpSessionRuntime.ts:1544-1560 @9762a3c):
+  `shell` comes from the resolved spawn command (Windows `.cmd` shims get a
+  shell); `detached` is forced OFF on win32 ("Windows detached gives the child
+  its own console, which breaks stdio pipes through `.cmd` shims; taskkill /T
+  cleans up the tree there without it"); on Linux an optional cgroup wrapper
+  (`T3_ACP_CGROUP_WRAPPER=1`, `ELECTRON_RUN_AS_NODE=1`) contains the tree.
+- Process-tree kill: Windows → `taskkill.exe /PID <pid> /T /F` from
+  `windowsSystem32Path`, exit 0 = success, otherwise a typed
+  `AcpProcessGroupTerminationError` with output tail (AcpSessionRuntime.ts:1044-1090
+  @9762a3c); POSIX → an ownership ledger built from process-table snapshots
+  (pid+start-time identity to survive PID reuse), walking the parent/child
+  graph, then phased signal termination (AcpSessionRuntime.ts:812-1041).
+  Finalizers run in reverse order and reap detached work after terminating the
+  agent (AcpSessionRuntime.ts:1525 @9762a3c).
+
+### 3.3 Initialize / auth flow
+
+- Client capabilities advertised: `fs {readTextFile:false, writeTextFile:false}`
+  (overridable), `terminal:false`, plus `session: {notices:{}, compaction:{}}`
+  (ACP v1 agents need the capability to send session notices/compaction),
+  optional `auth` and `elicitation` capabilities and `_meta`
+  (AcpSessionRuntime.ts:1891-1909 @9762a3c).
+- Auth: preferred `authMethodId` from settings; otherwise the first auth
+  method with `type === undefined || "agent"`; `authenticateOnAuthRequired`
+  triggers `session/authenticate` on demand (AcpSessionRuntime.ts:1092-1100,159 @9762a3c).
+
+### 3.4 Session lifecycle
+
+- `session/new`, and `session/load`/`session/resume` (`resumeMethod:
+  "load" | "resume"`) for reconnects. A `session/load` response may never
+  arrive for some agents, so replay-going-quiet is treated as loaded and the
+  real response is adopted later ("replay-idle"); a load that times out after
+  replay idle is a typed error (AcpSessionRuntime.ts:82-122,2024-2149 @9762a3c).
+- `session/load` replays history before the response names the loaded session
+  (adapter.ts:2761 @9762a3c) — same shape as our planned park-and-resume
+  history handling.
+- Multiple sessions per connection are supported; updates are routed by
+  `sessionId` (adapter.ts comment at the ClientSideConnection-equivalent
+  handler @9762a3c).
+
+### 3.5 Model / thinking / mode config options
+
+- Config options from `session/new` are normalized into provider option
+  descriptors (bounded: max 16 descriptors, 64 choices, 256/1024 char caps)
+  with a synthetic `_t3/empty` id encoding empty choices and
+  `ACP_SESSION_MODE_OPTION_ID = "_t3/session-mode"` (sessionConfig.ts:8-21 @9762a3c).
+- Model application: the generic loop finds the `model` select option and
+  calls `runtime.setConfigOption(modelOption.id, requestedModel)` — for
+  vibe-acp this is the call that (per pi-bridge source reading) persists into
+  the user's `config.toml`; t3code does NOT guard against that (no vibe flavor
+  `applyModelSelection`). Custom model ids bypass the allowlist check and are
+  validated by the agent. `setSessionModel` is used when the agent reports
+  models via `sessionSetupResult.models` instead of a config option.
+  [VERIFIED-SOURCE] (adapter.ts:9304-9335 @9762a3c) / persist-risk [UPSTREAM-CLAIM]
+  (pi spike §e) [NEEDS-RUNTIME-CHECK].
+- Thinking: `isAcpThoughtLevelOption` treats `category:"thinking"` selects as
+  reasoning level and they are offered/set through the same config-option
+  loop (sessionConfig.ts:14-16 @9762a3c; driver.test.ts:427-500 vibe fixtures).
+
+### 3.6 Permission requests, cancellation, usage
+
+- Permission requests: answered through the adapter's `session/request_permission`
+  handler; a flavor `extractPermissionQuestion` can convert a request into a
+  structured user question; otherwise `acpPermissionDisposition(policy, request)`
+  decides from the T3 runtime policy; stale-session requests are answered
+  `cancelled` immediately (never left pending — same lesson as the pi-bridge);
+  tool calls are tracked so changed paths and kinds can augment the request
+  (adapter.ts:8470-8530 @9762a3c).
+- Cancellation: `session/cancel` does not end the agent's own MCP calls — T3
+  stops them itself (`runtimeMcpBridge.stopCalls`) plus fails all pending
+  runtime requests (adapter.ts:7793-7810 @9762a3c). Optional
+  `cancelAfterPromptStarts` holds the cancel until the prompt is observed
+  started (Kiro drops early cancels) — not set for Vibe. The pi-bridge's
+  Vibe-specific cancel-hang (pending permission) is NOT specially handled in
+  t3code's ACP path: worth a runtime check. [NEEDS-RUNTIME-CHECK]
+- Usage: per-turn usage is read from the agent's `PromptResponse.usage`
+  counters; `usage_update` also arrives after turns started with no prompt
+  open; a `replyEndsWithUsageUpdate` flavor flag makes deferred finalization
+  wait for the closing `usage_update` (adapter.ts:744-751,1985 @9762a3c). Not
+  set for Vibe in the shipped ACP path. `usagePricing.ts` maps models to
+  price tiers (apps/server/src/usage/usagePricing.ts mentions mistral).
+
+### 3.7 MCP bridging in t3code
+
+- T3 exposes its MCP session tools to the ACP agent via a **self-invocation
+  stdio subprocess** (`acp-mcp-bridge`): `session/new` gets an mcpServers entry
+  `{name:"t3-code", command: self.command, args:[...,"acp-mcp-bridge"], env:
+  {ELECTRON_RUN_AS_NODE:"1", T3_ACP_MCP_ENDPOINT: <session endpoint>,
+  T3_ACP_MCP_AUTHORIZATION: <auth header>}}` (adapter.ts:1207-1222 @9762a3c).
+- `deferMcpTools`: `true` → exposure "deferred"; `"proxy"` →
+  "deferred-proxy" which reaches the stdio and MCP-over-ACP bridges
+  (adapter.ts:1152-1156,2524-2530 @9762a3c). Neither is set for Vibe in the
+  shipped ACP path — Vibe gets plain MCP servers.
+- `mcpOverAcpBridge.ts` implements MCP JSON-RPC tunneled over the ACP
+  connection (16 connections max, 8 MiB message cap, 5 s disconnect timeout)
+  (mcpOverAcpBridge.ts:9-14 @9762a3c).
+- `prefersHttpMcpTransport(settings)` opts an agent into HTTP MCP; comment:
+  "codex-acp 1.2.0 and pi-acp drop injected HTTP servers, so HTTP is opt-in
+  per flavor", and Copilot rejects stdio MCP from the client + Windows
+  cmd.exe breaks unquoted exe paths — those use HTTP (adapter.ts:264-270 @9762a3c).
+- Windows MCP tool launcher: a generated `.cmd` launcher
+  (`acp-mcp-call.cmd`) with `ELECTRON_RUN_AS_NODE=1` quoting workaround —
+  relevant template for spawning node CLIs from a packaged Windows desktop app
+  (adapter.ts:1161-1186 @9762a3c).
+
+### 3.8 PR #31881 — the native (non-ACP) Vibe integration
+
+`gh pr view 31881 -R pingdotgg/t3code` (checked 2026-11-28):
+**OPEN, unmerged, MERGEABLE but BLOCKED** (awaiting review/checks), 52
+commits, branch `feat/vibe-provider-v2`, base `main`. The local clone's main
+(9762a3c, 8 commits behind origin/main) does NOT contain `packages/provider-vibe`
+or `packages/vibe-app-server` — the PR is the only source. [VERIFIED-SOURCE]
+(gh pr view output; local `ls packages`).
+
+Contents [UPSTREAM-CLAIM] (PR diff + body):
+
+- **Supersedes ACP for Vibe**: "The generic ACP Registry driver leaves gaps
+  for Vibe users... Steering interrupts and restarts the active turn, Mistral
+  plan usage is unavailable, and T3 MCP tool calls can fail through the ACP
+  stdio bridge." The native adapter speaks Mistral's **app-server protocol**
+  (JSON-RPC 2.0 over stdio, newline-delimited, camelCase pydantic aliases).
+- `@t3tools/vibe-app-server`: typed client (initialize, session
+  start/resume/read/list/delete/stop, turn enqueue/steer/interrupt, history,
+  events, account, config, workspace trust + git checkouts, callbacks).
+- `@t3tools/provider-vibe`: VibeDriver with an orchestration-v2 adapter, status
+  probe, text generation. Session capabilities declared:
+  `supportsMultipleProviderThreadsPerSession: false` (an app-server connection
+  streams events only for its last attached session),
+  `supportsModelSwitchInSession: true`, `supportsRuntimeModeSwitchInSession:
+  false`, `supportsMcpTools: true`, `supportsDynamicToolCallbacks: false`.
+  Approvals: command/file-read/file-change approval callbacks, native request
+  ids, live-only, never from subagents. Error `-31001` → `usage_limit`;
+  `account/read` billing budget surfaces as native usage limits.
+  Model picker from `config/read`; model changes via `config/model/write`
+  per session (the non-persisting `session_only` write the ACP path lacks).
+- Sessions start in the thread's worktree; `workspace/git/checkouts` reports
+  repo state natively; Vibe's own per-workspace trust decisions are used (T3
+  does not auto-grant trust).
+- Verification per PR body: daily-driven branch, 75 tests, Linux web client
+  check on vibe 3.1.3 (worktree edits, streaming, checkpoints, restore after
+  restart, approval questions, steering). Windows/Electron/iOS/Android
+  unverified in that run.
+
+Takeaway for our project: T3 — the most heavily-invested ACP harness — is
+**moving Vibe off ACP to the native app-server protocol** because of steering
+restarts, plan usage, and MCP-through-stdio failures. Our project is committed
+to ACP (park-and-resume), so these gaps are exactly our risk register:
+steering semantics over ACP, plan/usage surfacing, and MCP transport choice
+(we should use streamable-HTTP loopback, not stdio, per pi-bridge + t3code
+evidence).
+
+### 3.9 ACP client SDK / MCP SDK per repo (summary)
+
+| Repo | ACP client | MCP SDK |
+|---|---|---|
+| pi-mistral-bridge | `@agentclientprotocol/sdk` ^2.9.1 (`client().connect()` API) | `@modelcontextprotocol/sdk` ^1.32.2 (streamable-HTTP server) |
+| opencode-claude-code-acpbridge | `@agentclientprotocol/sdk` ^0.14.1 (`ClientSideConnection`) | none (hand-written MCP over TCP + stdio runtime) |
+| t3code | in-house **`effect-acp`** workspace package (Effect-based ACP client, protocolVersion 2 in tests) | none npm (own MCP-over-ACP bridge + MCP session infra in provider-core) |
+
+Status of repo 3 analysis: DONE. Next: reuse table.
