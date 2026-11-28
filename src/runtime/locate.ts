@@ -1,0 +1,114 @@
+// Find the installed `vibe-acp`. Never downloads anything (SPEC §3).
+//
+// Order: option → VIBE_ACP_PATH → PATH → ~/.t3/tools/mistral-vibe/<newest>/<platform>
+// → uv tool dir. Everything is injectable so tests stay on the local filesystem.
+
+import { existsSync, readdirSync, statSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
+
+export interface LocateOptions {
+  /** Absolute path from the plugin's own options. */
+  readonly binary?: string
+  readonly env?: NodeJS.ProcessEnv
+  readonly platform?: NodeJS.Platform
+  readonly home?: string
+}
+
+const EXE = process.platform === "win32" ? "vibe-acp.exe" : "vibe-acp"
+
+function isFile(path: string): boolean {
+  try {
+    return statSync(path).isFile()
+  } catch {
+    return false
+  }
+}
+
+function fromPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | undefined {
+  const pathValue = env.PATH ?? env.Path ?? env.path ?? ""
+  const separator = platform === "win32" ? ";" : ":"
+  for (const directory of pathValue.split(separator)) {
+    if (!directory) continue
+    for (const name of platform === "win32" ? [EXE, "vibe-acp"] : ["vibe-acp"]) {
+      const candidate = join(directory, name)
+      if (isFile(candidate)) return candidate
+    }
+  }
+  return undefined
+}
+
+function fromT3Tools(home: string, platform: NodeJS.Platform): string | undefined {
+  const root = join(home, ".t3", "tools", "mistral-vibe")
+  if (!existsSync(root)) return undefined
+  const versions = readdirSync(root)
+    .filter((entry) => {
+      try {
+        return statSync(join(root, entry)).isDirectory()
+      } catch {
+        return false
+      }
+    })
+    .sort(compareVersionsDescending)
+  for (const version of versions) {
+    const versionDir = join(root, version)
+    const platforms = readdirSync(versionDir).filter((entry) => {
+      try {
+        return statSync(join(versionDir, entry)).isDirectory()
+      } catch {
+        return false
+      }
+    })
+    // Newest install first; the platform directory name is not ours to predict.
+    for (const candidatePlatform of platforms) {
+      for (const name of platform === "win32" ? [EXE, "vibe-acp"] : ["vibe-acp"]) {
+        const candidate = join(versionDir, candidatePlatform, name)
+        if (isFile(candidate)) return candidate
+      }
+    }
+  }
+  return undefined
+}
+
+function fromUv(home: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | undefined {
+  const names = platform === "win32" ? [EXE, "vibe-acp"] : ["vibe-acp"]
+  const directories = [
+    join(home, ".local", "bin"),
+    env.UV_TOOL_BIN_DIR,
+    env.UV_TOOL_DIR ? join(env.UV_TOOL_DIR, "mistral-vibe") : undefined,
+  ].filter((value): value is string => typeof value === "string" && value.length > 0)
+  for (const directory of directories) {
+    for (const name of names) {
+      const candidate = join(directory, name)
+      if (isFile(candidate)) return candidate
+    }
+  }
+  return undefined
+}
+
+/** Sorts `3.1.4` above `3.1.10`? No: numeric segments, descending. */
+function compareVersionsDescending(a: string, b: string): number {
+  const split = (value: string) => value.split(/[.\-+]/).map((part) => (/^\d+$/.test(part) ? Number(part) : 0))
+  const left = split(a)
+  const right = split(b)
+  const length = Math.max(left.length, right.length)
+  for (let i = 0; i < length; i++) {
+    const difference = (right[i] ?? 0) - (left[i] ?? 0)
+    if (difference !== 0) return difference
+  }
+  return b.localeCompare(a)
+}
+
+export function locate(options: LocateOptions = {}): string | undefined {
+  const env = options.env ?? process.env
+  const platform = options.platform ?? process.platform
+  const home = options.home ?? homedir()
+
+  if (options.binary) {
+    if (isFile(options.binary)) return options.binary
+    return undefined
+  }
+  const configured = env.VIBE_ACP_PATH
+  if (configured && isFile(configured)) return configured
+  return fromPath(env, platform) ?? fromT3Tools(home, platform) ?? fromUv(home, env, platform)
+}
