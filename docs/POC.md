@@ -33,6 +33,9 @@ Observed [VERIFIED-RUNTIME]:
 - `session_info_update` sets a title from the first prompt (Vibe-side; harmless, not forwarded).
 
 ## P3 — Gate G3: host MCP tool longer than 60 s (2026-11-28 08:30 UTC, live, 1 prompt) — **FAILED (upstream limit)**
+> The bridge-era harnesses named in this section (`poc/mcp_server.mjs`, `poc/turn_mcp.py`, and `poc/g5_denial.ts`
+> from G5) were removed with the bridge; they remain at the tag `mcp-bridge-final`. The evidence below stands.
+
 Scripts: `poc/mcp_server.mjs` (stateless streamable-http MCP server, tool `slow(seconds)`), `poc/turn_mcp.py`
 (session/new with `mcpServers:[{type:"http",name:"opencode",url}]`, permission requests answered `allow_once`).
 Model `zai-glm-5-3-flash` thinking `low`. Raw logs: `poc/logs/p3-acp.log`, `poc/logs/p3-mcp-server.log` (no secrets).

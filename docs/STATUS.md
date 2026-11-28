@@ -114,5 +114,32 @@ Implementation of the ACP+MCP provider is PAUSED beyond PoC until resolved. Step
 
 9. Worker design: rev. 1 (3037460) Oracle verdict blocker -> rev. 2 (c196825) Oracle re-check **go** for cleanup and worker scaffolding with conditions -> rev. 3 = docs/SPEC.md v0.4 (old SPEC v0.3 in history / tag mcp-bridge-final). Binding: shell disabled in v0.1.0; positive catalogue read_file/write_file/edit; interactive approvals only after the packaged Effect-assert proof; Vibe MCP/skills/hooks/plugins unsupported in v0.1.0. Plan: docs/PLAN.md.
 
+## Phase 1 implemented (2026-11-28): worker provider replaces the bridge
+- Code: `src/acp/turn.ts` (one child and one Vibe session per admitted primary turn, fence, teardown, admission marker) and
+  `src/acp/permission.ts` (§9.4 correlation, resource forms, interruptible assertion, answer choice) are new.
+  `runtime/process.ts` keeps Windows Job Object containment only (verified before the first stdin byte, fail closed) plus
+  the POSIX process group; `runtime/home.ts` generates one home per role with the environment policy, the credential
+  scrub and the pinned keyring mode; `catalog.ts`, `acp/client.ts`, `model/*` and `plugin.ts` are simplified around it.
+- Removed: `src/bridge`, `src/sync`, `src/log.ts`, `src/acp/sessions.ts`, the CIM/PowerShell enumeration, the per-session
+  hashed homes, the prompt file and `system_prompt_id`, the generated bridge tool tables, the obsolete constants, the
+  bridge/cohort/loss/recovery/log tests, `test/lib/bridge.ts`, the bridge-era PoC harnesses and
+  `@modelcontextprotocol/sdk` (with its lockfile entries).
+- Tests: `test/` rewritten against a scripted fake Vibe over a real contained child (native tool calls, permission
+  requests, duplicates, out-of-order updates, missing terminals, aborts, Job Object fixtures). `bun test`: 125 pass,
+  2 platform skips, 0 fail. `bunx tsc --noEmit`: clean.
+- Metrics (same measure for before and after: every line of every `.ts` file, comments included):
+  | | before (working tip) | before (recorded at bdc19c1) | after |
+  | --- | --- | --- | --- |
+  | production | 5,411 LOC / 19 files | 5,048 LOC / 19 files | 3,216 LOC / 14 files |
+  | tests | 5,118 LOC / 15 files | 4,793 LOC / 15 files | 2,402 LOC / 15 files |
+  | runtime deps | 4 | 4 | 4 (`@agentclientprotocol/sdk`, `@ai-sdk/provider`, `@opencode/plugin`, `effect`) |
+  The recorded baseline is lower than what the working tip measured; the "after" column uses the working-tip method.
+- Dead-code review: `canonicalLocation`, `hasUsage` and the test-only `forget` were deleted; every remaining export is
+  either used across modules or is a module's public contract. Dependency review: all four runtime deps are imported;
+  no unused package remains.
+- Runs: `bun test` and `bunx tsc --noEmit` only. Nothing was published, no `vibe`/`vibe-acp`/model was run, `~/.vibe` and
+  the T3 sessions were not touched. Bridge preserved at tag `mcp-bridge-final`.
+
 ## Next action
-Phase 1 implementation (cleanup + worker). Older note: Fix round 3 (cancelled) -> re-check 3 -> architecture reassessment (upstream research U, R8 verification research V, other-integrations research W, metrics, Oracle challenge) -> report and comment draft to owner. No further hardening round without owner decision.
+Phase 2: independent review of the implementation against SPEC §9 and W1–W10, then the live gates (W6/W7 first) on a
+packaged OpenCode. Nothing is published before owner acceptance.
