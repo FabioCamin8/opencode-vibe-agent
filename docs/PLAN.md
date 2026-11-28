@@ -1,33 +1,30 @@
-# Implementation plan
+# Implementation plan: Vibe Worker Provider v0.1.0
 
-Follows `docs/SPEC.md`. Correct this plan when evidence invalidates it. Delegation per `~/.t3/ORCHESTRATION.md`
-(implementation: Vibe deepseek-v4-1-flash-1017 thinking=max; reviews: Codex gpt-6.2-sol medium, Claude Opus 5.5 medium).
-Test classes: **M** mocked, **P** protocol (real vibe-acp, no or minimal LLM), **L** live OpenCode/OMO.
+Follows `docs/SPEC.md` (v0.4, revision 3; §9 conditions are binding). The previous plan and architecture are in Git
+history and at the tag `mcp-bridge-final`. Delegation follows `~/.t3/ORCHESTRATION.md`.
 
-## Phase 0 — Spec review (checkpoint 1)
-- [ ] Architecture review of SPEC.md by gpt-6.2-sol medium (Oracle) and claude-opus-5-5 medium (Council), with research docs.
-- [ ] Resolve findings; owner sign-off only for product/policy items.
+## Phase 1: cleanup and worker (one implementation round)
+1. Remove the bridge, sync, log and recovery code, their tests, fixtures and helpers, the bridge-era PoC harnesses,
+   `@modelcontextprotocol/sdk` and its lockfile entries, plus every obsolete constant, export, type and config key.
+   No flags and no dormant modes.
+2. Simplify the retained modules: process (Job Object only, POSIX group), home (one generated home, env policy,
+   credential-source scrub), client, catalog (same launcher controls), plugin (header handoff for agent and kind,
+   retry veto, `session.deleted`, dispose), model (stream mapping, transcript prompt).
+3. New: `acp/turn.ts` (one turn, one child, fence, teardown, admission marker) and `acp/permission.ts` (§9.4 file
+   resources, correlation, interruptible assertion, answer choice).
+4. Tests: a deterministic fake agent with native tool calls, permission requests, duplicates and aborts; unit tests per
+   module; Windows Job Object fixtures. `bun test` and `tsc` clean.
+5. Dead-code and dependency review; before/after metrics. The baseline is recorded in `docs/STATUS.md`.
 
-## Phase 1 — Protocol PoC (`poc/`, Node/Bun scripts, real vibe-acp) — gates G1, G3, G4, G5, G2
-1. Scaffold package (TypeScript, bun test), deps: `@opencode/plugin@2.4.2`, `@ai-sdk/provider@3.0.8`, ACP TS SDK, `@modelcontextprotocol/sdk`.
-2. `poc/probe.ts`: spawn vibe-acp with a temp VIBE_HOME + generated config; initialize; session/new; dump configOptions (models, thinking per model, context size) — G1 part 1, catalog facts. No LLM call.
-3. `poc/turn.ts`: one minimal prompt ("reply OK"), record stream updates + usage; snapshot billing before/after (owner billing view) — G1, G2.
-4. `poc/bridge.ts`: bridge MCP server with tools `echo`, `slow(ms)`, `parallel_a/b`; prompt Vibe to call them; measure parking 90 s and 10 min, cancellation mid-call, list_changed handling, event ordering — G3, G4.
-5. `poc/bypass.ts`: ask Vibe to run bash / write a file / list tools; workspace with a hostile `.vibe/config.toml` — G5.
-Exit: written PoC report `docs/POC.md` with raw logs (secrets redacted). Checkpoint 2 review if any gate fails or design changes.
+## Phase 2: independent review
+GPT-6.2 Sol Medium reviews the implementation against SPEC §9 and W1–W10. Small findings are fixed directly.
 
-## Phase 2 — Minimal plugin through OpenCode — gate G6
-6. `src/plugin.ts`, `runtime/*`, `acp/*`, `bridge/*`, `model/*` minimal: primary kind, fresh sync only, tools, streaming, usage deltas.
-7. Install as local plugin path in `~/.config/opencode/opencode.json` (log in CONFIG-CHANGES.md); verify model list via `opencode models`; `opencode run -m vibe-agent/<id>` with a tool-using prompt in a scratch workspace; OpenCode permission deny test.
-8. Dogfood: route one small real task of this repo to a Vibe-backed OMO fixer in an isolated test session.
+## Phase 3: live gates (Windows 11, minimal allowance)
+- W6/W7 proofs first, on the pinned Vibe: effective config and inventories, file allow/deny/ask, external directory,
+  the interruptible assertion with UI cleanup, pre-assignment process trace, and cancel/delete/reload leaving no members.
+- Then W1–W5, W8: packaged OpenCode install, OMO Slim preset (DeepSeek V4.1 Flash, GLM 5.3 Flash; IDs discovered),
+  delegation, streaming and usage, with config backup and restore logged in `docs/CONFIG-CHANGES.md`.
 
-## Phase 3 — Full lifecycle (checkpoint 3 review)
-9. Sync record + decide (catch-up/continue/changed/fresh), kinds (title/generate/compaction), resume via session/load, idle shutdown, session.deleted cleanup.
-10. Catalog discovery + cache + reload; variants from advertised thinking levels.
-11. Cancellation, crash recovery, error mapping, Windows tree kill + orphan checks, hot reload.
-12. Regression tests (M with fake ACP agent; P with real vibe-acp gated by env flag).
-
-## Phase 4 — Acceptance (checkpoint 4 review)
-13. OMO test preset `vibe-test` (DeepSeek V4.1 Flash, GLM 5.3 Flash across roles/advertised efforts); owner scenario list; concurrency, worktrees, background delegation, orchestrator-on-Vibe sessions, switching providers.
-14. Allowance verification record; COMPATIBILITY.md; README (install/config/troubleshooting/rollback).
-15. Restore owner config (keep `vibe-test` preset non-default); verify original workflow; final review by both models.
+## Phase 4: release preparation
+README per the owner's list and the OMO preset example. Update STATUS, then stop for external owner acceptance.
+Nothing is published without approval.
