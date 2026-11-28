@@ -1,0 +1,207 @@
+// The OpenCode V2 plugin entry (SPEC §3).
+//
+// Registers provider `vibe-agent`, supplies its LanguageModelV3 through the
+// `aisdk` `sdk` hook, sets the request-kind header, flags tool errors for the
+// rebuilt history, disables OpenCode retries (as claude-agent does), and stops
+// every child on dispose.
+
+import { Model, Plugin, Provider } from "@opencode/plugin"
+import {
+  KIND_HEADER,
+  PACKAGE_NAME,
+  PROVIDER_ID,
+  PROVIDER_NAME,
+  PROVIDER_PACKAGE,
+  STORAGE_CATALOG,
+} from "./config.ts"
+import { VibeLanguageModel } from "./model/language-model.ts"
+import { Sessions } from "./acp/sessions.ts"
+import { discover, type CatalogModel } from "./catalog.ts"
+import { locate } from "./runtime/locate.ts"
+import { homesRoot } from "./runtime/home.ts"
+import { join } from "node:path"
+import { make as makeRecords, type Storage } from "./sync/record.ts"
+import { makeLog } from "./log.ts"
+
+const PROVIDER = Provider.ID.make(PROVIDER_ID)
+
+interface CatalogCache {
+  readonly models: readonly CatalogModel[]
+  readonly fetched: number
+}
+
+export default Plugin.define({
+  id: "opencode.vibe-agent",
+  async setup(ctx) {
+    const log = makeLog({ path: stringOption(ctx.options.logPath) })
+    const binary = locate({ binary: stringOption(ctx.options.binary) })
+    if (!binary) {
+      log("warn", "vibe.binary.missing", { hint: "set the plugin option `binary` or VIBE_ACP_PATH" })
+    }
+    const args = argsOption(ctx.options.args)
+    const records = makeRecords(ctx.storage as unknown as Storage)
+    const sessions = new Sessions({
+      binary,
+      ...(args ? { args } : {}),
+      env: process.env,
+      cwd: ctx.location.directory,
+      homesRoot: homesRoot(process.env),
+      records,
+      log,
+    })
+
+    const cached = await readCache(ctx.storage)
+    let catalog: CatalogModel[] = [...(cached?.models ?? [])]
+    await ctx.provider.transform((editor) => {
+      editor.add({
+        info: {
+          ...Provider.Info.empty(PROVIDER),
+          name: PROVIDER_NAME,
+          activation: "auto",
+          package: PROVIDER_PACKAGE,
+        } as unknown as Provider.Info,
+        models: catalog.map((model) => modelInfo(model)) as unknown as Model.Info[],
+      })
+    })
+
+    await ctx.aisdk.hook(
+      "sdk",
+      (event) => {
+        // `event.package` is the stripped package name (research A §4.3).
+        if (event.package !== PACKAGE_NAME) return
+        event.sdk = {
+          languageModel: (modelID: string) => new VibeLanguageModel(modelID, { sessions }),
+        }
+      },
+      { providerID: PROVIDER_ID },
+    )
+
+    await ctx.session.hook(
+      "model.request",
+      (event) => {
+        event.headers[KIND_HEADER] = event.kind
+      },
+      { providerID: PROVIDER_ID },
+    )
+
+    await ctx.session.hook(
+      "context",
+      (event) => {
+        // Preserve the error/abort status the AI SDK would flatten to text; the
+        // rebuilt history renders it as data (SPEC §7.6.4).
+        for (const message of event.messages as unknown as Array<{
+          role?: string
+          content?: unknown
+        }>) {
+          if (!Array.isArray(message.content)) continue
+          for (const part of message.content as Array<{
+            type?: string
+            result?: { type?: string; value?: unknown }
+            providerMetadata?: Record<string, Record<string, unknown>>
+          }>) {
+            if (part.type !== "tool-result") continue
+            if (part.result?.type !== "error") continue
+            const value = part.result.value as { error?: { type?: string } } | undefined
+            part.providerMetadata = {
+              ...part.providerMetadata,
+              [PROVIDER_ID]: {
+                toolError: true,
+                toolAborted: value?.error?.type === "aborted",
+              },
+            }
+          }
+        }
+      },
+      { providerID: PROVIDER_ID },
+    )
+
+    await ctx.session.hook(
+      "retry",
+      (event) => {
+        // Vibe's own runtime owns retries; replaying a whole turn here would
+        // re-send tool results (claude-agent does the same).
+        event.decision = { retry: false }
+      },
+      { providerID: PROVIDER_ID },
+    )
+
+    const subscription = new AbortController()
+    void (async () => {
+      try {
+        for await (const event of ctx.event.subscribe({
+          types: ["session.execution.interrupted", "session.execution.failed", "session.deleted"],
+          signal: subscription.signal,
+        })) {
+          const data = (event as { data?: { sessionID?: string } }).data
+          const sessionID = data?.sessionID
+          if (!sessionID) continue
+          if ((event as { type?: string }).type === "session.deleted") await sessions.remove(sessionID)
+          else await sessions.stop(sessionID, (event as { type?: string }).type ?? "execution event")
+        }
+      } catch (error) {
+        if (!subscription.signal.aborted) log("warn", "events.subscribe.failed", { error: String(error) })
+      }
+    })()
+
+    const refresh = async () => {
+      if (!binary) return
+      try {
+        const discovered = await discover({
+          binary,
+          ...(args ? { args } : {}),
+          home: join(homesRoot(process.env), "discovery"),
+          env: process.env,
+          log,
+        })
+        if (discovered.length === 0) return
+        if (JSON.stringify(discovered) === JSON.stringify(catalog)) return
+        catalog = discovered
+        await ctx.storage.set(STORAGE_CATALOG, { models: discovered, fetched: Date.now() } as never)
+        await ctx.provider.reload()
+      } catch (error) {
+        log("warn", "catalog.refresh.failed", { error: String(error) })
+      }
+    }
+    if (!cached || Date.now() - cached.fetched > 6 * 60 * 60 * 1000) void refresh()
+
+    return async () => {
+      subscription.abort()
+      await sessions.dispose()
+    }
+  },
+})
+
+function modelInfo(model: CatalogModel): Model.Info {
+  const defaults = Model.Info.default(PROVIDER, Model.ID.make(model.id))
+  return {
+    ...defaults,
+    name: model.name,
+    // Vibe offers text prompts; attachments are not forwarded yet.
+    capabilities: { ...defaults.capabilities, tools: true, input: ["text"], output: ["text"] },
+    // ACP publishes no context window; `usage_update.size` is the compaction
+    // budget (P2), not the raw window, so this stays OpenCode's default.
+    limit: { context: defaults.limit.context, output: 0 },
+    variants: model.thinking.map((level) => ({
+      id: Model.VariantID.make(level),
+      settings: { thinking: level },
+    })),
+  }
+}
+
+async function readCache(storage: {
+  get: (key: string) => Promise<unknown>
+}): Promise<CatalogCache | undefined> {
+  const value = (await storage.get(STORAGE_CATALOG)) as CatalogCache | undefined
+  if (!value || !Array.isArray(value.models)) return undefined
+  return { models: value.models, fetched: typeof value.fetched === "number" ? value.fetched : 0 }
+}
+
+function stringOption(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined
+}
+
+function argsOption(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const args = value.filter((entry): entry is string => typeof entry === "string")
+  return args.length > 0 ? args : undefined
+}
