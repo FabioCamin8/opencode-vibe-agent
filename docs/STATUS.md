@@ -22,3 +22,11 @@ Upstream clones go to `.upstream/` (gitignored, untrusted).
 
 ## Next action
 Synthesize A–E into docs/SPEC.md + docs/PLAN.md, then architecture review (Codex gpt-6.2-sol medium + Claude Opus 5.5 medium), then PoC.
+
+## Policy facts (orchestrator-verified 2026-11-28 via TinyFish fetch of the r/MistralAI "Official / Mistral Team" post, published 2026-11-23)
+- From billing cycle starting **2026-12-01**, usage via non-Mistral products/harnesses counts toward the API allowance, not the Vibe allowance.
+- Same post: "The use of Mistral harnesses via ACP with third-party tools is accepted." -> our design (official vibe-acp hosted by OpenCode over ACP) matches the accepted path literally.
+- Consequences for this project:
+  1. Never send the Vibe key directly to api.mistral.ai; never spoof `metadata.call_source` or ACP clientInfo. Identify honestly as our plugin.
+  2. Allowance tests run before 2026-12-01 do NOT prove post-change behavior. Allowance verification (vibe_budget vs api_budget via official billing view) must be repeated on/after 2026-12-01.
+  3. Open policy question for owner/Mistral: does "Mistral harness via ACP" still cover a configuration where Vibe's native tools are disabled and all tools come from the host via MCP? (Research B must determine what vibe-acp reports upstream, e.g. whether ACP clientInfo is forwarded.)
