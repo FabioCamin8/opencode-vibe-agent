@@ -219,7 +219,7 @@ All from [DOCUMENTED] (README, docs/research/2026-11-24-vibe-acp-surface.md
   `set_config_option` persistence side effect. We need the same for OpenCode
   (per-session model → per-session or per-model process).
 
-Status of repo 1 analysis: DONE, written above. Next: opencode-claude-code-acpbridge.
+Status of repo 1 analysis: DONE.
 
 ## 2. opencode-claude-code-acpbridge (0.14.0, MIT)
 
