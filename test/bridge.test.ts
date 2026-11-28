@@ -13,7 +13,7 @@ describe("invocation table", () => {
   test("every live request is a new invocation with its own id", () => {
     const table = make()
     const generation = "gen-1"
-    table.addGeneration(generation, "token-1")
+    table.addGeneration(generation)
 
     const first = table.receive({ generation, tool: "read", input: { value: "same" } })
     const second = table.receive({ generation, tool: "read", input: { value: "same" } })
@@ -25,7 +25,7 @@ describe("invocation table", () => {
 
   test("a retired or quarantined generation is refused and records nothing", () => {
     const table = make()
-    table.addGeneration("gen", "token")
+    table.addGeneration("gen")
     table.setStatus("gen", "retired")
 
     const call = table.receive({ generation: "gen", tool: "read", input: {} })
@@ -39,7 +39,7 @@ describe("invocation table", () => {
 
   test("results are matched by id only; duplicates and unknown ids are ignored", async () => {
     const table = make()
-    table.addGeneration("gen", "token")
+    table.addGeneration("gen")
     const first = table.receive({ generation: "gen", tool: "read", input: {} })
     const second = table.receive({ generation: "gen", tool: "read", input: {} })
     const [one, two] = table.freeze("gen")
@@ -62,7 +62,7 @@ describe("invocation table", () => {
   test("a closed request before emission is rejected, after emission it is abandoned", () => {
     const lost: string[] = []
     const table = make({ notify: { lost: (invocation) => lost.push(invocation.id) } })
-    table.addGeneration("gen", "token")
+    table.addGeneration("gen")
     const early = table.receive({ generation: "gen", tool: "read", input: {} })
     early.lost()
     expect([...table.all()][0]?.state).toBe("rejected")
@@ -87,7 +87,7 @@ describe("invocation table", () => {
   test("a disconnect before the response is written keeps the result claimable", async () => {
     const lost: string[] = []
     const table = make({ notify: { lost: (invocation) => lost.push(invocation.id) } })
-    table.addGeneration("gen", "token")
+    table.addGeneration("gen")
     const call = table.receive({ generation: "gen", tool: "read", input: {} })
     const [cohort] = table.freeze("gen")
     table.dispatch([cohort!.id])
@@ -112,12 +112,12 @@ describe("invocation table", () => {
   test("a response written before a loss is delivered and needs no reconciliation", async () => {
     const lost: string[] = []
     const table = make({ notify: { lost: (invocation) => lost.push(invocation.id) } })
-    table.addGeneration("gen", "token")
+    table.addGeneration("gen")
     const call = table.receive({ generation: "gen", tool: "read", input: {} })
     table.freeze("gen")
     table.dispatch([call.id])
     expect(table.settle(call.id, { text: "ran", isError: false })).toBe("responded")
-    call.answered()
+    call.handed()
     expect([...table.all()][0]?.state).toBe("delivered")
     call.lost()
     // The answer reached Vibe: a lost request changes nothing.
@@ -127,7 +127,7 @@ describe("invocation table", () => {
 
   test("cancelling a generation settles every parked request", async () => {
     const table = make()
-    table.addGeneration("gen", "token")
+    table.addGeneration("gen")
     const first = table.receive({ generation: "gen", tool: "read", input: {} })
     const second = table.receive({ generation: "gen", tool: "read", input: {} })
     table.freeze("gen")

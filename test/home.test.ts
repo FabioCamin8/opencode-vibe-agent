@@ -206,9 +206,13 @@ describe("containment", () => {
     expect(() => removeHome(root, join(target, "x"))).toThrow(UnsafeHomeError)
   })
 
-  test("a configured log path must be absolute and outside ~/.vibe", () => {
-    expect(() => validateLogPath("logs/vibe.jsonl")).toThrow()
-    expect(() => validateLogPath(join(tmpdir(), "vibe-agent.log"))).not.toThrow()
+  test("a configured log path must be absolute and inside the plugin data root", () => {
+    const root = tempDir()
+    expect(() => validateLogPath("logs/vibe.jsonl", root)).toThrow()
+    // A path anywhere else is refused, including a sibling of the data root.
+    expect(() => validateLogPath(join(tmpdir(), "vibe-agent.log"), root)).toThrow()
+    expect(() => validateLogPath(join(root, "vibe.log"), root)).toThrow()
+    expect(validateLogPath(join(root, "logs", "vibe.jsonl"), root)).toBe(join(root, "logs", "vibe.jsonl"))
   })
 })
 

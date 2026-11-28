@@ -12,6 +12,8 @@ export interface Log {
   (level: Level, event: string, data?: Record<string, unknown>): void
   /** Registers a value that must never appear in a line. */
   register?(secret: string): void
+  /** Forgets a value whose generation is gone (a retired bridge bearer). */
+  unregister?(secret: string): void
 }
 
 export const silent: Log = () => {}
@@ -26,6 +28,8 @@ export interface LogSetup {
 export const MAX_LINE = 8_192
 /** Longest single string field. */
 const MAX_FIELD = 2_000
+/** Most writes that may wait on the disk before lines are dropped. */
+export const MAX_PENDING = 256
 
 const BEARER = /\b(?:Bearer\s+)[A-Za-z0-9._~+/=-]+/gi
 const AUTHORIZATION = /("?authorization"?\s*[:=]\s*"?)[^",}\n]+/gi
@@ -51,10 +55,16 @@ function stringify(value: unknown): string {
 export function fileLog(path: string, secrets: readonly string[] = []): Log {
   const registered = new Set(secrets)
   let queue: Promise<void> = Promise.resolve()
+  /** Writes queued behind the disk, dropped at the ceiling. */
+  let pending = 0
   let dropped = 0
   const log: Log = (level, event, data) => {
-    // A bounded queue: a stalled disk must not grow memory without limit.
-    if (dropped > 100) return
+    // A bounded queue: a stalled disk drops diagnostics instead of growing
+    // memory without limit, and the drop is counted (Oracle re-check 1 #10).
+    if (pending >= MAX_PENDING) {
+      dropped++
+      return
+    }
     const fields: Record<string, unknown> = {}
     for (const [key, value] of Object.entries(data ?? {})) {
       let text: string
@@ -69,11 +79,16 @@ export function fileLog(path: string, secrets: readonly string[] = []): Log {
       }
       fields[key] = text.length > MAX_FIELD ? redact(text) : text
     }
+    if (dropped > 0) {
+      fields.dropped = dropped
+      dropped = 0
+    }
     let line = `${stringify({ t: new Date().toISOString(), level, event, ...fields })}`
     for (const secret of registered) {
       if (secret.length >= 8 && line.includes(secret)) line = line.split(secret).join("[redacted]")
     }
     line = redact(line, MAX_LINE)
+    pending++
     queue = queue
       .then(async () => {
         const { appendFile, mkdir } = await import("node:fs/promises")
@@ -81,12 +96,16 @@ export function fileLog(path: string, secrets: readonly string[] = []): Log {
         await mkdir(dirname(path), { recursive: true, mode: 0o700 }).catch(() => {})
         await appendFile(path, line + "\n", { encoding: "utf8", mode: 0o600 })
       })
-      .catch(() => {
-        dropped++
+      .catch(() => {})
+      .finally(() => {
+        pending--
       })
   }
   log.register = (secret: string) => {
     if (secret.length >= 8) registered.add(secret)
+  }
+  log.unregister = (secret: string) => {
+    registered.delete(secret)
   }
   return log
 }

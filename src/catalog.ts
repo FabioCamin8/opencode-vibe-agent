@@ -30,12 +30,35 @@ export interface DiscoverInput {
   readonly log: Log
   /** The setup that owns the discovery child. */
   readonly owner?: string
+  /** Teardown: a starting discovery child is closed instead of awaited. */
+  readonly signal?: AbortSignal
 }
 
 export async function discover(input: DiscoverInput): Promise<CatalogModel[]> {
   const cwd = input.cwd ?? mkdtempSync(join(tmpdir(), "vibe-agent-discovery-"))
-  await prepare({ home: input.home, root: input.root, remotes: [], log: input.log })
-  const client = await AcpClient.start({
+  const stop = input.signal
+  const until = <T,>(value: Promise<T>): Promise<T> => {
+    if (!stop) return value
+    if (stop.aborted) return Promise.reject(new Error("vibe-agent: discovery was stopped"))
+    return new Promise<T>((resolve, reject) => {
+      const listener = () => reject(new Error("vibe-agent: discovery was stopped"))
+      stop.addEventListener("abort", listener, { once: true })
+      void value.then(
+        (result) => {
+          stop.removeEventListener("abort", listener)
+          resolve(result)
+        },
+        (error: unknown) => {
+          stop.removeEventListener("abort", listener)
+          reject(error instanceof Error ? error : new Error(String(error)))
+        },
+      )
+    })
+  }
+  if (stop?.aborted) throw new Error("vibe-agent: discovery was stopped")
+  await until(prepare({ home: input.home, root: input.root, remotes: [], log: input.log }))
+  if (stop?.aborted) throw new Error("vibe-agent: discovery was stopped")
+  const client = AcpClient.start({
     binary: input.binary,
     ...(input.args ? { args: input.args } : {}),
     ...(input.owner === undefined ? {} : { owner: input.owner }),
@@ -44,14 +67,19 @@ export async function discover(input: DiscoverInput): Promise<CatalogModel[]> {
     log: input.log,
     onUpdate: () => {},
   })
+  // Teardown closes a starting client instead of waiting for its handshake.
+  const onAbort = () => {
+    void client.close().catch(() => {})
+  }
+  stop?.addEventListener("abort", onAbort, { once: true })
   try {
-    await client.initialize()
-    const session = await client.newSession({ cwd, mcpServers: [] })
+    await until(client.initialize())
+    const session = await until(client.newSession({ cwd, mcpServers: [] }))
     let options = session.configOptions ?? []
     let models = selectValues(options, "model")
     if (models.length === 0) return []
     // The first advertisement can predate the remote catalog; one write loads it.
-    const loaded = await client.setConfigOption(session.sessionId, "model", models[0]!)
+    const loaded = await until(client.setConfigOption(session.sessionId, "model", models[0]!))
     options = loaded.configOptions ?? options
     const refreshed = selectValues(options, "model")
     if (refreshed.length > 0) models = refreshed
@@ -60,7 +88,7 @@ export async function discover(input: DiscoverInput): Promise<CatalogModel[]> {
     let current = options
     for (const id of models) {
       if (id !== currentModel(current)) {
-        const response = await client.setConfigOption(session.sessionId, "model", id)
+        const response = await until(client.setConfigOption(session.sessionId, "model", id))
         current = response.configOptions ?? current
       }
       const name = optionValueName(current, "model", id) ?? id
@@ -70,6 +98,7 @@ export async function discover(input: DiscoverInput): Promise<CatalogModel[]> {
     input.log("info", "catalog.discovered", { models: catalog.map((model) => model.id) })
     return catalog
   } finally {
+    stop?.removeEventListener("abort", onAbort)
     await client.close().catch(() => {})
     if (!input.cwd) rmSync(cwd, { recursive: true, force: true })
   }

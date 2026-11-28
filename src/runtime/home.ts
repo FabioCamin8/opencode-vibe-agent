@@ -7,11 +7,11 @@
 // may be a symlink, junction or other reparse point, and the home may not hold
 // configuration we did not write (Paladin H1/H2).
 
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { lstatSync, readdirSync, realpathSync, rmSync, rmdirSync, statSync, unlinkSync } from "node:fs"
-import { mkdir, writeFile } from "node:fs/promises"
+import { mkdir, rename, rm, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path"
 import {
   AUTO_COMPACT_THRESHOLD,
   DENIED_NATIVE_TOOLS,
@@ -34,17 +34,35 @@ export const TRUSTED_FILE = "trusted_folders.toml"
 const REFUSED = ["tools", "skills", "agents", "plugins", "hooks.toml", "AGENTS.md"]
 const DOTENV = ".env"
 
-export function homesRoot(
+/**
+ * The plugin's own directory. Everything this plugin writes lives under it, so
+ * the diagnostic log has one protected destination and the homes have one
+ * trusted root (Oracle re-check 1 #4).
+ */
+export function dataRoot(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   home: string = homedir(),
 ): string {
   if (platform === "win32") {
     const base = env.LOCALAPPDATA || join(home, "AppData", "Local")
-    return join(base, APP_DIR, "homes")
+    return join(base, APP_DIR)
   }
   const base = env.XDG_DATA_HOME || join(home, ".local", "share")
-  return join(base, APP_DIR, "homes")
+  return join(base, APP_DIR)
+}
+
+/** Where the diagnostic log may be written and nowhere else. */
+export function logsRoot(root: string): string {
+  return join(root, "logs")
+}
+
+export function homesRoot(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  home: string = homedir(),
+): string {
+  return join(dataRoot(env, platform, home), "homes")
 }
 
 export function homeID(sessionID: string): string {
@@ -251,12 +269,55 @@ function assertContainment(root: string, home: string) {
   if (!isAbsolute(root)) throw new UnsafeHomeError(home, `the data root ${root} is not absolute`)
   if (!isAbsolute(home)) throw new UnsafeHomeError(home, "the home path is not absolute")
   if (!inside(root, home)) throw new UnsafeHomeError(home, `it is not a child of the data root ${root}`)
+  assertRoot(root, home)
   assertNoLinks(home, root)
+}
+
+/**
+ * The data root and every component above it must be real directories too: a
+ * redirected `homes` directory would put every check below it on the wrong
+ * side of a link (Oracle re-check 1 #4).
+ *
+ * Windows ACLs cannot be read without native code, so the assumption is that
+ * the user profile directory itself is trusted; this refuses redirection, not
+ * a privileged writer (README).
+ */
+function assertRoot(root: string, home: string = root) {
+  const absolute = resolve(root)
+  const volume = parse(absolute).root
+  const parts = relative(volume, absolute).split(sep).filter(Boolean)
+  let current = volume
+  for (const part of parts) {
+    current = join(current, part)
+    if (!exists(current)) return
+    if (isLink(current)) throw new UnsafeHomeError(home, `${current} is a link or reparse point`)
+    let real: string
+    try {
+      real = realpathSync.native(current)
+    } catch {
+      real = realpathSync(current)
+    }
+    if (!samePath(real, current)) throw new UnsafeHomeError(home, `${current} resolves to ${real}`)
+  }
 }
 
 async function writeOwned(path: string, contents: string) {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-  await writeFile(path, contents, { encoding: "utf8", mode: 0o600, flag: "w" })
+  // A planted link at the destination would be followed by an ordinary write,
+  // and the refusal would come too late (Oracle re-check 1 #4).
+  if (exists(path) && isLink(path)) {
+    throw new UnsafeHomeError(path, "the destination is a link or reparse point")
+  }
+  // A uniquely created file in the same directory, then an atomic rename: the
+  // destination is never truncated in place.
+  const temp = join(dirname(path), `.${basename(path)}.${randomUUID()}.tmp`)
+  await writeFile(temp, contents, { encoding: "utf8", mode: 0o600, flag: "wx" })
+  try {
+    await rename(temp, path)
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => {})
+    throw error
+  }
   if (isLink(path)) throw new UnsafeHomeError(path, "the written file became a link")
 }
 
@@ -291,6 +352,10 @@ export function removeHome(root: string, home: string): void {
   if (!isAbsolute(root)) throw new UnsafeHomeError(home, `the data root ${root} is not absolute`)
   if (!isAbsolute(home)) throw new UnsafeHomeError(home, "the home path is not absolute")
   if (!inside(root, home)) throw new UnsafeHomeError(home, `it is not a child of the data root ${root}`)
+  // A redirected root is never deleted through (Oracle re-check 1 #4).
+  assertRoot(root, home)
+  const parent = dirname(resolve(home))
+  if (exists(parent)) assertNoLinks(parent, root)
   if (!exists(home)) return
   if (isLink(home)) {
     // Remove the link itself. A recursive remove would follow a junction on
@@ -342,11 +407,18 @@ export function isUserVibeHome(path: string, home: string = homedir()): boolean 
 }
 
 /**
- * The optional diagnostic log path must be absolute and must never point into
- * the user's own Vibe home (Oracle review 4, public-interface paragraph).
+ * The diagnostic log has one destination: `<dataRoot>/logs/`. A path anywhere
+ * else is refused rather than written, so the log cannot land in a directory
+ * the plugin has not containment-checked (Oracle re-check 1 #4).
  */
-export function validateLogPath(path: string): string {
+export function validateLogPath(path: string, root: string): string {
   if (!isAbsolute(path)) throw new HomeError(`The logPath option must be absolute: ${path}`)
+  if (!isAbsolute(root)) throw new HomeError(`The data root must be absolute: ${root}`)
+  assertRoot(root, path)
+  const logs = logsRoot(root)
+  if (!inside(logs, path)) {
+    throw new HomeError(`The logPath option must be inside ${logs}: ${path}`)
+  }
   if (isUserVibeHome(path)) throw new HomeError(`The logPath option may not be inside ~/.vibe: ${path}`)
   return path
 }

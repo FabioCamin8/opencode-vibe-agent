@@ -47,6 +47,10 @@ export class AuthError extends Error {
 
 export class AcpClient {
   private closing = false
+  /** Writes that reached the child's stdin; the honest "accepted" signal. */
+  private writes = 0
+  private readonly writeWaiters = new Set<() => void>()
+  private readonly endWaiters = new Set<() => void>()
 
   private constructor(
     private readonly input: AcpClientInput,
@@ -62,7 +66,12 @@ export class AcpClient {
     readonly pid: number | undefined,
   ) {}
 
-  static async start(input: AcpClientInput): Promise<AcpClient> {
+  /**
+   * Starts the child and connects. Synchronous on purpose: the caller owns the
+   * child handle before its first await, so a fence can stop a client that is
+   * still handshaking instead of waiting for it (Oracle re-check 1 #6).
+   */
+  static start(input: AcpClientInput): AcpClient {
     const child = spawn({
       binary: input.binary,
       ...(input.args ? { args: input.args } : {}),
@@ -97,8 +106,10 @@ export class AcpClient {
         })
       },
     })
+    let wrote = () => {}
     const writable = new WritableStream<Uint8Array>({
       write(chunk) {
+        wrote()
         child.stdin?.write(chunk)
       },
       close() {
@@ -114,17 +125,20 @@ export class AcpClient {
           _meta?: { tool_name?: unknown }
         }
         const options = params.options ?? []
-        const chosen =
-          options.find((option) => option.optionId === "reject_once") ??
-          options.find((option) => option.kind === "reject_once")
+        // Selection is by semantic kind only, and only when it is unambiguous:
+        // an option id that merely contains "reject" is not a rejection option
+        // (Oracle re-check 1 #9).
+        const reject = options.filter((option) => option.kind === "reject_once")
+        const chosen = reject.length === 1 ? reject[0] : undefined
         input.log("warn", "vibe.permission.rejected", {
           toolCallId: toolCall.toolCallId,
           toolName: toolCall._meta?.tool_name,
           title: toolCall.title,
           sessionId: params.sessionId,
           answered: chosen?.optionId,
+          candidates: reject.length,
         })
-        // Only an exact reject-once option, or a cancel. Nothing else is ever
+        // Only the unique reject-once option, or a cancel. Nothing else is ever
         // selected for Vibe (SPEC §5).
         if (!chosen) return { outcome: { outcome: "cancelled" as const } }
         return { outcome: { outcome: "selected" as const, optionId: chosen.optionId } }
@@ -141,17 +155,51 @@ export class AcpClient {
 
     const connection = app.connect(ndJsonStream(writable, readable))
     const client = new AcpClient(input, child, connection as AcpClient["connection"], child.pid)
+    wrote = () => client.signalWrite()
     void connection.closed.then(() => {
       client.closing = true
+      client.signalEnd()
     })
     child.once("exit", (code, signal) => {
       client.closing = true
+      client.signalEnd()
       if (code !== 0 && code !== null) {
         input.log("warn", "vibe.exit", { code, signal })
       }
       connection.close(new Error(`vibe-acp exited with code ${code ?? "null"}`))
     })
     return client
+  }
+
+  private signalWrite() {
+    this.writes++
+    for (const waiter of [...this.writeWaiters]) waiter()
+    this.writeWaiters.clear()
+  }
+
+  private signalEnd() {
+    for (const waiter of [...this.endWaiters]) waiter()
+    this.endWaiters.clear()
+  }
+
+  /**
+   * Resolves `true` once a JSON-RPC message reaches the child's stdin, `false`
+   * when the connection ends first. This is what "the request was accepted"
+   * can honestly mean here: the host handed it over, not that Vibe answered.
+   */
+  nextWrite(): Promise<boolean> {
+    if (this.ended) return Promise.resolve(false)
+    return new Promise<boolean>((resolve) => {
+      const done = (value: boolean) => {
+        this.writeWaiters.delete(onWrite)
+        this.endWaiters.delete(onEnd)
+        resolve(value)
+      }
+      const onWrite = () => done(true)
+      const onEnd = () => done(false)
+      this.writeWaiters.add(onWrite)
+      this.endWaiters.add(onEnd)
+    })
   }
 
   get ended(): boolean {

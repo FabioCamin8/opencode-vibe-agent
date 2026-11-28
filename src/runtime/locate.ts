@@ -2,6 +2,11 @@
 //
 // Order: option → VIBE_ACP_PATH → PATH → ~/.t3/tools/mistral-vibe/<newest>/<platform>
 // → uv tool dir. Everything is injectable so tests stay on the local filesystem.
+//
+// The explicit option and `VIBE_ACP_PATH` are the operator's own choice. The
+// automatic roots are the known install locations plus the absolute entries of
+// the user's `PATH`: PATH lookup trusts the user's PATH like any CLI does, and
+// no further provenance check is attempted (Oracle re-check 1 #9, README).
 
 import { existsSync, readdirSync, realpathSync, statSync } from "node:fs"
 import { homedir } from "node:os"
@@ -33,24 +38,6 @@ function canonical(path: string): string | undefined {
   }
 }
 
-/**
- * Automatic candidates must also be writable only by this user: a PATH or tool
- * directory another principal can write is not a trusted install root (Paladin
- * H3). Windows ACLs are not readable without native code, so this cannot be
- * checked there and is reported as a known gap.
- */
-function trusted(path: string): boolean {
-  if (process.platform === "win32") return true
-  try {
-    const stats = statSync(path)
-    const uid = process.getuid?.()
-    if (uid !== undefined && stats.uid !== uid) return false
-    return (stats.mode & 0o022) === 0
-  } catch {
-    return false
-  }
-}
-
 function fromPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | undefined {
   const pathValue = env.PATH ?? env.Path ?? env.path ?? ""
   const separator = platform === "win32" ? ";" : ":"
@@ -60,7 +47,7 @@ function fromPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | u
     if (!directory || !isAbsolute(directory)) continue
     for (const name of platform === "win32" ? [EXE, "vibe-acp"] : ["vibe-acp"]) {
       const candidate = canonical(join(directory, name))
-      if (candidate && trusted(candidate)) return candidate
+      if (candidate) return candidate
     }
   }
   return undefined
@@ -91,7 +78,7 @@ function fromT3Tools(home: string, platform: NodeJS.Platform): string | undefine
     for (const candidatePlatform of platforms) {
       for (const name of platform === "win32" ? [EXE, "vibe-acp"] : ["vibe-acp"]) {
         const candidate = canonical(join(versionDir, candidatePlatform, name))
-        if (candidate && trusted(candidate)) return candidate
+        if (candidate) return candidate
       }
     }
   }
@@ -109,7 +96,7 @@ function fromUv(home: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform)
     if (!isAbsolute(directory)) continue
     for (const name of names) {
       const candidate = canonical(join(directory, name))
-      if (candidate && trusted(candidate)) return candidate
+      if (candidate) return candidate
     }
   }
   return undefined

@@ -238,7 +238,7 @@ describe("reconciliation classification", () => {
   test("delivered, committed and pending siblings are classified separately", () => {
     const lost: string[] = []
     const table = make({ notify: { lost: (invocation) => lost.push(invocation.id) } })
-    table.addGeneration("gen", "token")
+    table.addGeneration("gen")
     const delivered = table.receive({ generation: "gen", tool: "a", input: {} })
     const committed = table.receive({ generation: "gen", tool: "b", input: {} })
     const pending = table.receive({ generation: "gen", tool: "c", input: {} })
@@ -247,7 +247,7 @@ describe("reconciliation classification", () => {
 
     // A: the response was written, so Vibe has it.
     expect(table.settle(delivered.id, { text: "A done", isError: false })).toBe("responded")
-    delivered.answered()
+    delivered.handed()
     // B: the host finished it, but the transport died before the write.
     expect(table.settle(committed.id, { text: "B done", isError: false })).toBe("responded")
     committed.lost()
@@ -275,12 +275,12 @@ describe("reconciliation classification", () => {
 
   test("pruning drops accounted records and keeps unresolved ones", () => {
     const table = make()
-    table.addGeneration("gen", "token")
+    table.addGeneration("gen")
     const first = table.receive({ generation: "gen", tool: "a", input: {} })
     const [frozen] = table.freeze("gen")
     table.dispatch([frozen!.id])
     table.settle(first.id, { text: "ok", isError: false })
-    first.answered()
+    first.handed()
     expect(table.get(first.id)?.state).toBe("delivered")
     expect(table.snapshot()).toEqual({})
     table.prune()
@@ -304,7 +304,7 @@ describe("reconciliation classification", () => {
 
   test("a quarantined generation keeps every emitted sibling eligible", () => {
     const table = make()
-    table.addGeneration("gen", "token")
+    table.addGeneration("gen")
     const sibling = table.receive({ generation: "gen", tool: "read", input: {} })
     table.freeze("gen")
     table.dispatch([sibling.id])

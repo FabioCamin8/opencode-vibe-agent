@@ -491,14 +491,13 @@ describe("turns", () => {
         expect(text(second)).toBe("with new tools")
         expect(h.entries("session-new")).toHaveLength(2)
         const sent = h.prompts().at(-1) ?? ""
-        // The call was already answered into the old program, so its result is
-        // canonical history in the rebuilt checkpoint and is never reissued. If
-        // the response had not been written, it would be named in a
-        // reconciliation block instead — either way it appears once.
-        expect(sent.split("A done")).toHaveLength(2)
-        if (sent.includes("<vibe-reconciliation>")) {
-          expect(sent).toContain("the host reports completion: A done")
-        }
+        // The tool set changed before the host's answer could be written, so
+        // the call is named with its outcome in the block *and* appears in the
+        // canonical checkpoint: OpenCode's history is never edited, and the
+        // rebuilt program is told the outcome explicitly (SPEC §7.6.4).
+        expect(sent).toContain("<vibe-reconciliation>")
+        expect(sent).toContain("the host reports completion: A done")
+        expect(sent).toContain('"value":"A done"')
         expect(h.entries("call")).toHaveLength(1)
       } finally {
         await h.dispose()

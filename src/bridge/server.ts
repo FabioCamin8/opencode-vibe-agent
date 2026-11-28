@@ -12,6 +12,11 @@
 // generation's own state. A request with no bytes out yet must not be cut by a
 // server-side deadline, so Bun's idle timeout is disabled explicitly and the
 // real disconnect signal is the fence (Oracle review 4, Blocker 1; Paladin L1).
+//
+// The body ceiling is enforced on the streamed bytes, not on a declared length:
+// a chunked upload cannot grow the buffer past the ceiling (Oracle re-check 1
+// #10). A response is `prepared` when it is returned to the runtime and `handed`
+// when its body has been fully read out; neither claims delivery (#8).
 
 import { timingSafeEqual } from "node:crypto"
 import type { LanguageModelV3FunctionTool } from "@ai-sdk/provider"
@@ -116,6 +121,80 @@ function json(status: number, body: unknown): Response {
   })
 }
 
+/**
+ * Reads the body as a stream, counting real bytes. A declared `content-length`
+ * is a hint, never the measurement.
+ */
+async function readBody(
+  request: Request,
+): Promise<{ ok: true; text: string } | { ok: false }> {
+  const body = request.body
+  if (body === null) return { ok: true, text: "" }
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let total = 0
+  let text = ""
+  for (;;) {
+    let chunk: { done: boolean; value?: Uint8Array }
+    try {
+      chunk = await reader.read()
+    } catch {
+      return { ok: false }
+    }
+    if (chunk.done || !chunk.value) break
+    total += chunk.value.byteLength
+    if (total > MAX_BODY_BYTES) {
+      // Refuse at the ceiling instead of buffering the rest.
+      await reader.cancel().catch(() => {})
+      return { ok: false }
+    }
+    text += decoder.decode(chunk.value, { stream: true })
+  }
+  return { ok: true, text: text + decoder.decode() }
+}
+
+/**
+ * Wraps a response so the table learns when its body was fully handed to the
+ * runtime. A cancelled body means the peer never read the whole answer.
+ */
+function handoff(response: Response, on: { handed: () => void; lost: () => void }): Response {
+  const body = response.body
+  if (body === null) {
+    on.handed()
+    return response
+  }
+  const reader = body.getReader()
+  let done = false
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      let next: { done: boolean; value?: Uint8Array }
+      try {
+        next = await reader.read()
+      } catch (error) {
+        controller.error(error)
+        on.lost()
+        return
+      }
+      if (next.done || !next.value) {
+        done = true
+        controller.close()
+        on.handed()
+        return
+      }
+      controller.enqueue(next.value)
+    },
+    cancel(reason) {
+      if (!done) on.lost()
+      return reader.cancel(reason)
+    },
+  })
+  return new Response(stream, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  })
+}
+
 export async function start(options: BridgeOptions): Promise<Bridge> {
   const published = publish(options.tools)
   const byRemote = new Map(published.map((tool) => [tool.remote, tool]))
@@ -149,13 +228,9 @@ export async function start(options: BridgeOptions): Promise<Bridge> {
       await request.body?.cancel().catch(() => {})
       return json(413, { error: "request body too large" })
     }
-    let text: string
-    try {
-      text = await request.text()
-    } catch {
-      return json(400, { error: "unreadable body" })
-    }
-    if (text.length > MAX_BODY_BYTES) return json(413, { error: "request body too large" })
+    const read = await readBody(request)
+    if (!read.ok) return json(413, { error: "request body too large" })
+    const text = read.text
     let body: unknown
     try {
       body = JSON.parse(text) as unknown
@@ -170,7 +245,7 @@ export async function start(options: BridgeOptions): Promise<Bridge> {
     // no request to answer: nothing may be executed for it.
     let aborted = request.signal.aborted
     let call: Call | undefined
-    let answered = false
+    let handed = false
 
     const server = new Server({ name: "opencode", version: "1.0.0" }, { capabilities: { tools: {} } })
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
@@ -216,19 +291,30 @@ export async function start(options: BridgeOptions): Promise<Bridge> {
     // reliable disconnect signal in the Bun runtime (SPEC §7.6).
     request.signal.addEventListener("abort", () => {
       aborted = true
-      if (!call || answered) return
+      if (!call || handed) return
       options.log("warn", "bridge.request.lost", { generation: options.generation, id: call.id })
       call.lost()
     })
     await server.connect(transport)
     try {
       const response = await transport.handleRequest(request, { parsedBody: body })
-      answered = true
-      call?.answered()
-      return response
+      call?.prepared()
+      if (!call) return response
+      const current = call
+      return handoff(response, {
+        handed: () => {
+          handed = true
+          current.handed()
+        },
+        lost: () => {
+          if (handed) return
+          options.log("warn", "bridge.request.lost", { generation: options.generation, id: current.id })
+          current.lost()
+        },
+      })
     } catch (error) {
       // The response never reached the peer: the same rule as a disconnect.
-      if (!answered) call?.lost()
+      if (!handed) call?.lost()
       throw error
     } finally {
       void transport.close().catch(() => {})

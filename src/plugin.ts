@@ -21,7 +21,7 @@ import { Sessions } from "./acp/sessions.ts"
 import { discover, type CatalogModel } from "./catalog.ts"
 import { stopAll } from "./runtime/process.ts"
 import { locate } from "./runtime/locate.ts"
-import { homesRoot, validateLogPath } from "./runtime/home.ts"
+import { dataRoot, homesRoot, validateLogPath } from "./runtime/home.ts"
 import { make as makeRecords, type Storage } from "./sync/record.ts"
 import { makeLog } from "./log.ts"
 
@@ -36,9 +36,12 @@ export default Plugin.define({
   id: "opencode.vibe-agent",
   async setup(ctx) {
     // Diagnostics are off unless a log path is configured, and an unusable path
-    // fails loudly instead of writing somewhere the user did not mean.
+    // fails loudly instead of writing somewhere the user did not mean. The only
+    // permitted destination is `<dataRoot>/logs/` (Oracle re-check 1 #4).
+    const root = dataRoot(process.env)
+    const homes = homesRoot(process.env)
     const logPath = stringOption(ctx.options.logPath)
-    const log = makeLog(logPath === undefined ? {} : { path: validateLogPath(logPath) })
+    const log = makeLog(logPath === undefined ? {} : { path: validateLogPath(logPath, root) })
     const binary = locate({ binary: stringOption(ctx.options.binary) })
     if (!binary) {
       log("warn", "vibe.binary.missing", {
@@ -47,14 +50,13 @@ export default Plugin.define({
     }
     const args = argsOption(ctx.options.args)
     const records = makeRecords(ctx.storage as unknown as Storage)
-    const root = homesRoot(process.env)
     const owner = `setup:${randomUUID()}`
     const sessions = new Sessions({
       binary,
       ...(args ? { args } : {}),
       env: process.env,
       cwd: ctx.location.directory,
-      homesRoot: root,
+      homesRoot: homes,
       records,
       log,
       owner,
@@ -142,23 +144,30 @@ export default Plugin.define({
     const subscription = new AbortController()
     void (async () => {
       try {
+        // Only `session.deleted` is a lifecycle signal this adapter owns. The
+        // execution stop signals carry no execution id, so a delayed event could
+        // fence an unrelated replacement; the abort signal, the next request's
+        // tool results, deletion and dispose are the wired stops (SPEC §7.8,
+        // Oracle re-check 1 #3).
         for await (const event of ctx.event.subscribe({
-          types: ["session.execution.interrupted", "session.execution.failed", "session.deleted"],
+          types: ["session.deleted"],
           signal: subscription.signal,
         })) {
           const data = (event as { data?: { sessionID?: string } }).data
           const sessionID = data?.sessionID
           if (!sessionID) continue
-          if ((event as { type?: string }).type === "session.deleted") await sessions.remove(sessionID)
-          else await sessions.stop(sessionID, (event as { type?: string }).type ?? "execution event")
+          await sessions.remove(sessionID)
         }
       } catch (error) {
         if (!subscription.signal.aborted) log("warn", "events.subscribe.failed", { error: String(error) })
       }
     })()
 
-    // A refresh that starts after teardown must not spawn a child.
+    // A refresh that starts after teardown must not spawn a child, and dispose
+    // joins it so no discovery work survives the plugin (Oracle re-check 1 #6).
     let disposed = false
+    const discovery = new AbortController()
+    let discoveryWork: Promise<void> | undefined
     const refresh = async () => {
       if (!binary || disposed) return
       try {
@@ -170,6 +179,7 @@ export default Plugin.define({
           env: process.env,
           log,
           owner,
+          signal: discovery.signal,
         })
         if (disposed) return
         if (discovered.length === 0) return
@@ -178,14 +188,19 @@ export default Plugin.define({
         await ctx.storage.set(STORAGE_CATALOG, { models: discovered, fetched: Date.now() } as never)
         await ctx.provider.reload()
       } catch (error) {
+        if (disposed || discovery.signal.aborted) return
         log("warn", "catalog.refresh.failed", { error: String(error) })
       }
     }
-    if (!cached || Date.now() - cached.fetched > 6 * 60 * 60 * 1000) void refresh()
+    if (!cached || Date.now() - cached.fetched > 6 * 60 * 60 * 1000) discoveryWork = refresh()
 
     return async () => {
       disposed = true
       subscription.abort()
+      // A discovery child that is still starting is stopped, not awaited
+      // indefinitely; joining it afterwards proves its teardown completed.
+      discovery.abort()
+      await discoveryWork?.catch(() => {})
       await sessions.dispose()
       // A discovery child spawned before the fence is registered under the same
       // owner, so the sweep finishes the teardown the session teardown started.
