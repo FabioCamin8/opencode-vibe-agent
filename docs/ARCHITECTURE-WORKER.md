@@ -1,244 +1,253 @@
-# Vibe Worker Provider — architecture reassessment and v0.1.0 design
+# Vibe Worker Provider: architecture reassessment and v0.1.0 design (revision 2)
 
-Status: **proposed** (owner approved the reduced scope on 2026-11-28; this document is under independent review before the transition).
-Supersedes the MCP-bridge architecture "A" (SPEC v0.3). That implementation stays in Git history at the local tag `mcp-bridge-final`.
+Status: **proposed, revision 2.** The owner approved the reduced scope on 2026-11-28. Revision 1 (`3037460`) got the
+verdict "blocker" in [the Oracle worker review](reviews/2026-11-28-oracle-worker-architecture.md): five blockers, four
+majors and one minor. This revision narrows the design so that each finding is either closed by construction or made
+an explicit, tested refusal.
 
-Evidence: research U (upstream providers), V (Vibe-internal boundary), W (other ACP integrations), X (worker permission
-mapping), POC N1–N3 (native tools over ACP), P1/P2 (isolation, usage), G5 (call-time refusal), and reviews
-re-check 1 and 2.
+This design supersedes MCP-bridge architecture "A" (SPEC v0.3), whose implementation is kept at the local tag
+`mcp-bridge-final`.
+
+Evidence. Prior observations: research U, V, W, X; POC N1–N3, P1/P2; G5. Those are evidence about Vibe 3.1.4 and the
+old configuration only. Everything in this document about the worker is **proposed behaviour** until the W gates (§8)
+pass.
 
 ## 1. Why the bridge architecture is being replaced
 
 | Complexity in the bridge architecture | Cause | In the worker |
 | --- | --- | --- |
-| MCP server, bearer, routes, generations, fencing | Vibe reaches host tools only through MCP inside `run_typescript` (B1, research J) | **gone**: Vibe uses its native tools |
-| Park-and-resume, frozen cohorts, step boundaries | OpenCode executes tools between model steps, while Vibe expects synchronous results | **gone**: tools are provider-executed |
-| Lost-request journal, unknown outcomes, reconciliation | a host call can outlive Vibe's 60 s program budget (B1) | **gone**: native tools have no 60 s cap (N1) |
-| Cross-harness history fingerprinting and durable record | the replacement prompt had to rebuild Vibe's view of host tool results | reduced to "same Vibe session, or a fresh one with a transcript" |
-| Defensive diagnostic log with redaction and containment | it carried bridge bearers and tool data | **gone**: no custom log file |
-| Native-tool denial (`permission = "never"`) | OpenCode had to be the only executor | replaced by **every native action asks OpenCode** |
-| Windows tree cleanup | Vibe leaves orphaned children (N3) | **kept**, simplified to Job-Object-only |
+| MCP server, bearer, routes, generations, fencing | Vibe reaches host tools only through MCP inside `run_typescript`, under a 60 s budget (B1, research J) | gone: Vibe uses its native tools |
+| Park-and-resume, frozen cohorts, step boundaries | OpenCode executes tools between model steps, while Vibe expects synchronous results | gone: tools are provider-executed |
+| Lost-request journal, unknown outcomes, reconciliation | a host call can outlive the 60 s budget | gone: no host tool calls |
+| Cross-harness history fingerprinting and durable record | the replacement prompt had to rebuild Vibe's view | gone: one fresh Vibe session per turn (§3.1) |
+| Diagnostic log sink with redaction and containment | it carried bridge bearers and tool data | gone. A small bounded sanitiser stays at the user-facing error boundary |
+| Native-tool denial | OpenCode had to be the only executor | a small allowed native surface, each effect approved by OpenCode (§4) |
+| Windows tree cleanup | Vibe leaves orphans after cancel (N3) | kept: Job-Object-only, hard kill on every stop |
 
-The table also sorts the complexity by cause. Rows 1–3 come from Vibe's runtime itself (B1, programmatic-only MCP)
-combined with the requirement that OpenCode execute every tool. Rows 4–5 came from the public Plugin API, which has
-no provider-owned execution identity or stop event other than `session.deleted` and `abortSignal`. Row 7 is
-inherent to Vibe on Windows. OpenCode Core services would remove rows 4–5 only partly. No public API change would
-remove rows 1–3, because B1 is a Vibe limit (upstream issue mistralai/mistral-vibe#1692).
+Rows 1–3 come from Vibe's runtime itself (B1 is upstream issue mistralai/mistral-vibe#1692), combined with the
+requirement that OpenCode execute every tool. No OpenCode change removes them. Row 4 came from the public Plugin API,
+which has no provider-owned execution identity. Row 7 is inherent to Vibe on Windows.
 
 ## 2. Comparison with existing integrations
 
-| | Bridge (current) | **Worker (proposed)** | T3 Code | pi-vibe-acp 0.3 | OpenCode #65489 (Antigravity, open) | OpenCode #58782 (Claude Agent, merged) |
+| | Bridge (current) | **Worker (rev. 2)** | T3 Code | pi-vibe-acp 0.3 | OpenCode #65489 (open) | OpenCode #58782 (merged) |
 | --- | --- | --- | --- | --- | --- | --- |
-| Tool owner | OpenCode via MCP | Vibe native | Vibe native | Vibe native | agent native | OpenCode via in-process MCP |
-| Permission | native tools denied | each Vibe request → `permission.assert` | own policy ladder, `allow_once` | auto-approve by default | `permission.assert` per request | OpenCode tools only (`dontAsk`) |
-| Unasked actions | none possible | forced to ask by config (§4) | reads unasked | everything unasked | **open review point** | none |
-| Process | per session, enumeration teardown | per session, Job Object | per thread, kill after 15 s cancel | POSIX group | lazy, SIGTERM | SDK-managed |
-| Recovery | durable journal | none: fresh session + transcript | session/load | session/load gated | new conversation | park/resume |
-| Size (prod) | ~5,050 LOC | target ≤ 1,800 LOC | n/a | n/a (W) | ~1,350 LOC | ~6,900 added |
+| Tool owner | OpenCode via MCP | Vibe native, small allowed set | Vibe native | Vibe native | agent native | OpenCode via in-process MCP |
+| Permission | native denied | allowed set: each effect → OpenCode `assert`, everything else `never` | policy ladder, `allow_once` | auto-approve | `assert` per request | OpenCode tools only |
+| Extensions (MCP, skills, hooks) | n/a | refused in v0.1.0 | user's | user's | CLI's | none |
+| Process | enumeration teardown | Job Object, hard kill | kill after a 15 s cancel | POSIX group | SIGTERM | SDK |
+| History | durable journal | fresh session per turn plus transcript | session/load | session/load | new conversation | park/resume |
 
-Pi offers no capability that OpenCode V2's public Plugin API lacks for this design. Its distinctive mechanism, client
-tools executed by the host, is the path Vibe never calls in ACP mode (W §3; N1 on 3.1.4, pi-vibe-acp on 3.1.5).
-#65489 is the closest template. The worker adopts its shape and closes its open point: anything the agent's own
-settings let it do without asking would not be checked by OpenCode.
+Pi offers no capability that OpenCode V2's public Plugin API lacks for this design (W). #65489 shows the shape of
+forwarding requests. Its internal integration and option fallback are not evidence for this plugin's contract.
 
 ## 3. Worker architecture
 
 ```
-OpenCode session (OMO agent with model vibe-agent/<model>)
-   │  doStream(prompt, abortSignal, headers: session id, request kind)
+OMO agent (model vibe-agent/<model>) ── model.request hook: agent id + kind → provider options
+   │  doStream(prompt, abortSignal, headers: session id)
    ▼
-VibeLanguageModel ──► WorkerSessions (one entry per OpenCode session; in memory)
-                         ├── vibe-acp child in a Job Object (Windows) / process group (POSIX)
-                         ├── ACP ClientSideConnection (initialize, session/new, set_config_option, prompt, cancel)
-                         └── permission handler ──► ctx.permission.assert(sessionID, agent, action, resources)
-   ◄── stream parts: text, reasoning, provider-executed tool-call + tool-result (once each), usage, finish
+VibeLanguageModel ─► Turn (one per admitted primary request)
+                       ├── fresh vibe-acp child in a Job Object, cwd = session location (local only)
+                       ├── ACP: initialize → session/new → set model/thinking/mode → prompt → (cancel)
+                       ├── permission callback ─► acp/permission.ts ─► interruptible assert (Effect API, abortSignal)
+                       └── stream: text, reasoning, provider-executed tool-call (on first sight) + one result, usage, finish
 ```
 
-Modules (target):
-- `plugin.ts`: registration, provider transform, `session.deleted` cleanup, dispose.
-- `catalog.ts`: dynamic models and thinking levels from a short-lived discovery child (kept).
-- `model/language-model.ts`, `model/stream.ts` (from `convert.ts`) and `model/prompt.ts`: AI SDK provider, ACP update → stream parts, prompt text.
-- `acp/client.ts`: thin ACP connection wrapper with a permission callback (kept, simplified).
-- `acp/sessions.ts`: rewritten as `WorkerSessions`, about 300 LOC. It covers lazy start, one in-flight prompt per session, cancel, divergence to a fresh session, and teardown.
-- `acp/permission.ts`: new, about 120 LOC. It maps an ACP permission request to OpenCode's `assert` input and chooses the ACP option.
-- `runtime/locate.ts`, `runtime/job.ts`, `runtime/process.ts` (Job-Object-only), `runtime/home.ts` (worker home): kept and simplified.
-- `config.ts`: constants only.
-
-### 3.1 Sessions and history (no journal)
-- One Vibe ACP session per OpenCode session, keyed by the session header that already exists. Start it lazily on the
-  first primary request, in the session's directory, which is the worktree OpenCode assigned. That gives independent
-  sessions and worktrees.
-- Each turn sends only the user content that is new since the last turn the worker consumed. The worker keeps an
-  in-memory hash of the prompt prefix it has already sent. If OpenCode's history no longer extends that prefix
-  (revert, edit, compaction, model switch into or out of Vibe, or a restart), the worker closes the Vibe session and
-  opens a fresh one. Its first prompt carries a plain transcript of the visible OpenCode history, including earlier
-  Vibe tool calls and results as text. Nothing is replayed or re-executed. `session/load`, fork and synchronized
-  compaction are deferred.
-- Utility requests (title, summary) run as an ephemeral session in the same child, with every permission request
-  rejected.
+### 3.1 Turns, history and retries (M3)
+- **One fresh Vibe ACP session and child per admitted primary turn.** The prompt is a delimited transcript of the
+  visible OpenCode history: system content, then user, assistant and earlier tool results as text, then the new user
+  message.
+  - No warm session state, prefix hashing, `session/load` or fork.
+  - Vibe tool results from earlier turns are text only. Nothing is ever re-sent as a tool RPC.
+  - The cost is a re-read transcript per turn, which is acceptable for OMO task delegation, typically one turn per task.
+- **Retry veto kept.** The `session.hook retry` hook returns `{retry: false}` for this provider. Every model ID
+  registered is a Vibe model, so the decision is made per request (the claude-agent pattern).
+- **No implicit resumption.** If the previous turn of a session ended interrupted (abort, error or crash) after a
+  native call had started, a new turn is admitted only when the request ends with a new user message. Otherwise the
+  stream fails with a clear error. This is in-memory only. After a host restart the transcript rule still prevents tool
+  re-sending, and the model sees the earlier results as text.
+- **Utility requests** (title, summary; request kind comes from the hook) run in their own child. Every native tool
+  there is `permission = "never"`, the refusal path proven in G5, and the permission callback rejects. Utility turns
+  never execute anything.
 
 ### 3.2 Streaming and usage
-- `agent_message_chunk` → text and `agent_thought_chunk` → reasoning. Each Vibe tool call is emitted exactly once as
-  a provider-executed `tool-call` plus `tool-result` (or error) when it reaches `completed`/`failed`. This avoids the
-  duplicate-tool-call bug from #65489 review 1.
-- Usage comes from `PromptResponse.usage`. Vibe's cached-read tokens are reported as cached input. Values are passed
-  through unchanged; the adapter never estimates them.
+- A Vibe tool call is emitted **once** as a provider-executed `tool-call` as soon as its ID and input are known, and
+  once as `tool-result` or error at `completed`/`failed`. Duplicate IDs, out-of-order updates and missing terminal
+  states are handled deterministically: never two calls, and an unterminated call becomes an error at finish. This
+  keeps a pending approval correlated in the UI (B4), and avoids the duplicate-call stop seen in #65489.
+- Usage is `PromptResponse.usage`, passed through unchanged. Missing usage is reported as missing, not as zero.
 
-### 3.3 Cancellation and process cleanup
-- When OpenCode's `abortSignal` fires, the worker sends `session/cancel` and waits for the prompt to settle within a
-  fixed teardown bound. It then **always terminates the child's Job Object** and drops the Vibe session. The next
-  turn starts a fresh child with a transcript (§3.1).
-  - Why always: N3 showed that a cancelled native bash command survives both `session/cancel` and the exit of
-    vibe-acp. Killing the job is the only uniform guarantee.
-  - Cost: Vibe's in-memory context is lost after a cancel.
-- On Windows the child is assigned to a Job Object with `KILL_ON_JOB_CLOSE` right after spawn, before the first ACP
-  message. If the job cannot be created or assigned, the worker **refuses to start** with a clear error. The
-  CIM/PowerShell/taskkill enumeration fallback is removed. On POSIX the child runs in its own process group and is
-  killed with it.
-- `session.deleted` and plugin dispose terminate the session's job. Nothing waits for an unbounded RPC.
+### 3.3 Cancellation and process cleanup (B4, M2)
+- **Abort** sends `session/cancel`, fences the turn so no further permission answer reaches Vibe, interrupts every
+  pending assertion of this turn (§4.3), and then **always terminates the Job Object**. The same applies to stream
+  close, `session.deleted`, plugin dispose and host exit. There is one bounded teardown, and no wait on an unbounded
+  RPC.
+- **Windows containment**:
+  - an unnamed Job Object with `KILL_ON_JOB_CLOSE`, a non-inherited handle and neither breakaway flag;
+  - assignment verified before the first ACP byte is written;
+  - **fail closed** if Bun FFI is unavailable, assignment fails, or a parent job forbids it.
+- Launch race: Bun cannot spawn suspended. The child receives no ACP input, and therefore can run no tool, before
+  assignment is verified. Gate W7 must show that `vibe-acp` creates no child process before its first ACP message
+  (pinned version 3.1.4). If that check fails, a native suspended launcher is required before release.
+- Scope, documented: the job contains the child's process tree, not processes started through another service.
+- POSIX: the child runs in its own process group and is killed with it. Windows 11 is the primary supported platform.
+- The CIM/PowerShell/taskkill enumeration fallback is removed.
 
-### 3.4 Agent instructions
-OpenCode already places AGENTS.md, environment and the OMO agent prompt in the system content of each request. The
-worker sends that content in an `<opencode-system>` block in the first prompt of each Vibe session. Vibe keeps its own
-default system prompt, which describes its native tools. `include_project_context = false`, and no folder is trusted.
-As a result a repository's `.vibe/config.toml`, project skills and prompts never load (G5), and the custom
-`system_prompt_id` file is removed.
+### 3.4 Agent binding and location (M1)
+- The public `model.request` session hook passes the **effective agent ID and request kind** into provider options,
+  as #65489 does. The provider validates them on ingress and binds them to the turn. Every `assert` carries that agent.
+  A request without a valid binding fails closed.
+- The child's cwd is the authoritative session location from `ctx.session.get`. A remote or ambiguous location is
+  refused.
+
+### 3.5 Agent instructions
+OpenCode puts AGENTS.md, environment and the OMO agent prompt in the request's system content, so the transcript's
+system block carries them. Vibe keeps its own default system prompt. `include_project_context = false` and nothing is
+trusted, so a repository `.vibe/` never loads (G5). The read scope of Vibe's built-in lazy AGENTS.md injection with no
+trust is checked in W6 rather than assumed.
 
 ## 4. Permission design (no second permission engine)
 
-Principle: **every Vibe native action that can have an effect raises `session/request_permission`, and OpenCode
-decides it.** The worker translates the request; it never decides. OpenCode's `ctx.permission.assert` evaluates the
-session's agent and session rules, including OMO per-agent maps and saved "always" rules. On `ask` it shows the normal
-approval UI and waits.
+### 4.1 Allowed native surface for v0.1.0 (B1)
+Only these Vibe tools may act, and every effect is decided by OpenCode:
 
-Vibe side, set by the worker:
-- session mode `ask`, `bypass_tool_permissions = false`, never auto-approve;
-- `permission = "ask"` for every native tool;
-- the bash allowlist emptied, with `applied_migrations = ["bash_read_only_defaults_v1"]` so the migration does not
-  refill it (X §2);
-- denylist and sensitive patterns kept;
-- `outside_workdir = "ask"`;
-- `enable_subagents = false`, `enable_background_processes = false`, `auto_worktree = false`, `enable_connectors = false`.
-
-Mapping, as a fixed table in `acp/permission.ts`:
-
-| Vibe request | OpenCode `assert` |
-| --- | --- |
-| bash `command_pattern` parts | action `shell`, one resource per parsed part that Vibe reports (all must pass); a raw command if Vibe gives no parts |
-| `write_file` / `edit` | `edit`, resources = target paths |
-| `read_file`, grep or glob style reads | `read`, resources = paths (`*.env` rules apply naturally) |
-| `outside_directory` scope | `external_directory`, resource = the absolute path, in addition to the tool's own action |
-| `web_fetch` / `url_pattern` | `webfetch`, resource = URL |
-| `web_search` | `websearch` |
-| user-configured Vibe MCP tool | `mcp.<server>.<tool>` |
-| anything unmapped, or a request with no parsable target | **reject** (fail closed) |
-
-Answers:
-- allowed → `allow_once`;
-- denied or rejected → `reject_once`, with OpenCode's message where one exists;
-- abort, ambiguity, or a choice OpenCode cannot express → `cancelled`.
-
-The worker never selects `allow_always`, `allow_always_permanent` or path-scope grants, so nothing persists in Vibe.
-A rejection with feedback ends the step, as OpenCode's own tools do.
-
-Explicitly unsupported (start-up refusal or documented):
-- **The `task` permission and recursive delegation.** Vibe subagents are disabled and the worker exposes no OpenCode
-  tools.
-- **OpenCode's per-tool enable or disable maps** (`tools: { write: false }` style), if v2.4.2 still has them as a
-  separate mechanism from permissions. To be confirmed in review; refuse when present and the worker cannot honour it.
-- **Managed or organisation deployments.** If Vibe reports an applied managed config (research V §6), refuse to
-  start. Never bypass it.
-- **Ungated Vibe internals.** `process.output/write/list/stop` exist only with background processes, which are off.
-  Scratchpad reads are temp-only. `run_typescript`, `search_tool_functions` and `self.sleep` stay Vibe-internal
-  (R8, research V: no independent side effects).
-
-## 5. Vibe home and user configuration
-
-- There is **one** plugin-owned `VIBE_HOME` (`%LOCALAPPDATA%\opencode-vibe-agent\vibe` or `$XDG_DATA_HOME/...`),
-  shared by all worker sessions as `~/.vibe` is shared by Vibe's own CLI. `~/.vibe` is never read or written.
-  Authentication comes from Vibe's own keyring flow (`vibe --setup`), as before (P1).
-- **Policy keys are pinned through Vibe's `VIBE_*` environment layer**, which ranks above user and project config. The
-  home's `config.toml` therefore stays the user's file for Vibe-native configuration such as `[[mcp_servers]]`, and
-  `skills/` holds user skills.
-  - The worker seeds `config.toml` once if it is missing, and never rewrites it.
-  - At each start it parses it with `Bun.TOML.parse`, which adds no dependency. It refuses to start if the file
-    widens permissions: `[tools.*] permission = "always"`, a non-empty bash allowlist, auto-approve or bypass,
-    subagents or background processes enabled, or `include_project_context = true`.
-  - *To verify: which keys the env layer accepts (nested `VIBE_TOOLS__...` names). If a key cannot be pinned through
-    env, it is enforced by that validation instead.*
-- Rollback: delete the plugin and its home directory. OpenCode config changes are only the provider and OMO preset
-  entries documented in the README.
-
-## 6. Removal map (complete cleanup, no flags, no dormant modes)
-
-| Item | Action | Reason |
+| Vibe tool | Vibe setting | OpenCode `assert` |
 | --- | --- | --- |
-| `src/bridge/invocations.ts`, `server.ts`, `result.ts` | remove | MCP bridge gone |
-| `src/sync/decide.ts`, `fingerprint.ts`, `record.ts` | remove | journal and recovery gone; prefix hash moves into sessions (≤ 30 LOC) |
-| `src/log.ts` | remove | no custom log. Errors surface as stream errors; OpenCode's plugin logging is used only if public, otherwise nothing |
-| `src/acp/sessions.ts` | rewrite (~300 LOC) | generations, cohorts, park, fences, reconciliation, utility-lifetime sharing and bearer registry gone |
-| `src/acp/client.ts` | simplify | permission callback delegates to `acp/permission.ts`; keep only the RPCs used |
-| `src/runtime/process.ts` | simplify | Job-Object-only on Windows, process group on POSIX; remove CIM/PowerShell/taskkill enumeration, snapshots and PID-identity checks |
-| `src/runtime/job.ts` | keep | proven launch-time ownership |
-| `src/runtime/home.ts` | simplify | one home; seed and validate the user config; env policy. Remove per-session hashed homes, foreign-content refusal, trust-store deletion, prompt file and generated tool tables. Keep absolute-root, link/reparse-point refusal and the `~/.vibe` guard |
-| `src/runtime/locate.ts`, `src/catalog.ts` | keep | binary lookup, dynamic models |
-| `src/model/*` | adapt | stream mapping for provider-executed parts; prompt = system block, plus a transcript on a fresh session |
-| `src/config.ts` | prune | drop the bridge, MCP, journal, log, prompt and budget constants (`DENIED_NATIVE_TOOLS`, `GONE_TOOL_MESSAGE`, `UNKNOWN_OUTCOME_MESSAGE`, `KIND_HEADER` if unused, ...) |
-| `@modelcontextprotocol/sdk` (+ lockfile entries) | remove | no MCP server |
-| tests `bridge`, `cohort`, `loss`, `recovery`, `log`, `test/lib/bridge.ts` | remove | removed features |
-| tests `turn`, `lifecycle`, `plugin`, `catalog`, `home`, `process`, `locate`, `test/fake/agent.ts`, `test/lib/harness.ts` | adapt | the fake agent emits native tool calls and permission requests |
-| `poc/g5_denial.ts`, `poc/prompt_g5*.txt`, `poc/turn_mcp.py`, `poc/mcp_server.mjs` | remove | bridge-era harnesses; results stay in docs and history |
-| `poc/turn.py`, `turn_native.py`, `probe_home.py`, prompts, logs | keep | evidence for N1–N3/P1 |
-| `docs/SPEC.md` | rewrite as v0.4 (worker) | old §7 bridge semantics are obsolete |
-| `docs/PLAN.md` | rewrite | new plan |
-| `docs/ARCHITECTURE-OPTIONS.md`, research, reviews, `gates/G5.md`, `upstream/ISSUE-DRAFT-B1.md`, `POC.md` | keep, with a "historical, superseded by ARCHITECTURE-WORKER" header where needed | decisions and evidence |
-| README | rewrite | the owner's documentation list |
+| `read_file` | `permission = "ask"` | `read`, resource = the exact file path |
+| `write_file`, `edit` | `permission = "ask"` | `edit`, resource = the exact file path |
+| `bash` / Windows shell | `permission = "ask"`, empty allowlist **via the env layer** (§4.4) | `shell`, resource = the raw command; only under the §4.2 rule |
+| any path outside the workdir | `outside_workdir = "ask"` | `external_directory`, resource = the absolute path, in addition to the tool's own action |
 
-## 7. Functionality lost (accepted by the owner)
+Everything else is `permission = "never"`, using the G5-proven call-time refusal: `grep`, `todo`, `skill`,
+`web_fetch`, `web_search`, `ask_user_question` and `task`.
 
-- OpenCode tool parity: Vibe workers use Vibe's tools, not OpenCode's (no LSP tools, no OpenCode MCP servers, no
-  OpenCode `task` from inside Vibe).
-- OpenCode-side plugins that hook tool execution (`tool.execute.*`) do not see Vibe's native calls. They are
-  displayed only.
-- After a cancel, a revert or edit, or a restart, Vibe starts over from a transcript rather than its own memory.
-- No `session/load`, fork or synchronized compaction. Vibe's own auto-compaction runs inside its session.
-- Vibe-backed orchestration (a Vibe agent delegating to OpenCode agents) is not supported.
+The user-input capability is not advertised. Subagents, background processes, connectors and `auto_worktree` are off.
+The process routes are not reachable without background processes. The surface is verified positively and negatively
+in W6, as a tool inventory plus direct and programmatic refusal.
 
-## 8. Reduced acceptance criteria for v0.1.0 (replace R1–R8 and G5–G7)
+**Runtime-owned state exception (documented).** Vibe's own scratchpad lives in a system temp directory outside the
+workspace and is allowed by Vibe before policy evaluation (`utils.py:285`). It is runtime state, not a workspace
+effect. It is listed as the one explicit exception, and the documentation says that a read-only role can still change
+Vibe's own temporary notes.
 
-- **W1 Install:** ordinary OpenCode V2 plugin install from a path or package; provider `vibe-agent` registered
-  natively, with no wrapper LLM.
-- **W2 Auth and allowance:** Vibe's official authentication only; no token handling. Usage reported from Vibe
-  unchanged. Clear errors when Vibe is not set up or the allowance is exhausted. No paid-API fallback.
-- **W3 Models:** models and thinking levels discovered dynamically; the OMO preset uses discovered IDs.
-- **W4 OMO delegation:** an unchanged OMO Slim orchestrator delegates implementation, exploration and documentation
-  tasks to Vibe-backed agents. Results return, parallel workers run in independent sessions in their own directories,
-  and there is one completion per task.
-- **W5 Streaming:** text, reasoning and Vibe tool calls are displayed once each, with a finish reason and truthful
-  usage.
-- **W6 Permissions:** every effectful native action of the tested kinds (shell, edit or write, read including
-  `*.env`, outside-directory, webfetch) reaches OpenCode. Deny rules (including OMO read-only roles) are refused,
-  `ask` shows the OpenCode prompt, and there is no unasked effect. A hostile `.vibe/config.toml`, AGENTS.md-in-`.vibe`
-  and hostile `VIBE_*` have no effect. A widening user config is refused at start.
-- **W7 Cancellation and cleanup (Windows 11 primary):** cancel during a long native command stops the turn as
-  cancelled and leaves no Vibe, shell or grandchild process. The same holds for session deletion, OpenCode exit and
-  plugin reload.
-- **W8 Isolation and rollback:** the `~/.vibe` hash is unchanged. The user's OpenCode/OMO config is backed up before
-  testing and restored afterwards (docs/CONFIG-CHANGES.md).
-- **W9 Documentation:** the README covers the owner's list, the OMO preset, limitations and differences from Claude Agent.
-- **W10 Code health:** no bridge or recovery remnants. A dead-code and dependency review is done, and before/after
-  metrics are reported. `bun test` and `tsc` are clean.
+### 4.2 Shell, only where it is exactly equivalent (B3)
+An OpenCode `assert` on a raw command string is not the same as OpenCode's own shell checks (scanner, directory
+requests, unverifiable-input refusal). The worker therefore enables shell only for agent rule shapes where the result
+is provably the same:
+- **No pattern-specific `shell` rules.** The effective agent and session rules, read via `ctx.agent.get` and
+  `ctx.session.get`, have a single effect for every command.
+  - Uniform **allow**: every Vibe command is allowed, as in OpenCode. Saved "always" rules are allows and cannot change
+    that.
+  - Uniform **ask**: every command asks. `save` is never supplied, so no new pattern is stored.
+  - Uniform **deny**: the bash tool is set to `never` for that turn.
+- **Any pattern-specific shell rule** in the effective rules: the turn is **refused at start** with an explicit
+  "unsupported for Vibe workers" error naming the agent.
+- Approved commands are not confined by file rules. The documentation says this plainly, as OpenCode's own shell does.
+- **Fallback if W6 cannot demonstrate this**: ship v0.1.0 with shell disabled, and document it.
 
-## 9. Questions for the independent review
+### 4.3 Answers, aborts and late replies (B4)
+- Each request is matched by ACP session and tool-call ID to the call announced in the stream. The target in
+  `_meta.required_permissions` or the tool input must equal the call's own arguments. On any mismatch, missing target
+  or unmapped tool, the answer is `cancelled`.
+- Allowed → `allow_once`. Denied → `reject_once`, and **the turn is stopped** when OpenCode's decision ends the step
+  (a plain rejection). Vibe's fixed `reject_once` feedback cannot carry OpenCode's message; a correction from OpenCode
+  is passed into the transcript of the next turn. The worker never selects `allow_always`, permanent or path-scope
+  options, and never supplies `save`.
+- **Interruptible assertion:** the assertion runs through the public Effect plugin API, interrupted by the turn's
+  abort signal, so the host's finalizer removes the pending approval. **Proof required before interactive `ask` is
+  enabled**:
+  - stop while asking removes the UI request;
+  - parallel approvals are handled;
+  - a late reply reaches no Vibe process (the turn is fenced and the job killed);
+  - no save is persisted.
+  If this proof fails, `ask` effects are refused, as fail-closed "requires approval, unsupported in v0.1.0", and only
+  allow and deny rules work. That is an explicit limitation, not silent bypass.
 
-1. Is "every native action asks, OpenCode decides via `assert`" sufficient and sound? List any Vibe native path in
-   3.1.4 that can still have an effect without `request_permission` under the §4 config.
-2. Bash: is checking each Vibe-reported command part enough, given dialect and parser differences? Should compound or
-   unparsable commands always be asked rather than allowed by a broad OpenCode allow rule?
-3. Is pinning policy through the `VIBE_*` env layer, plus user-config validation, sound? Or should the plugin own
-   `config.toml` and take MCP servers and skills some other way?
-4. Is "always kill the job on cancel" the right simplicity trade-off?
-5. Is the transcript-on-divergence rule safe against re-execution? (Vibe would see earlier tool results as text only.)
-6. Does `assert` called from inside a provider's `doStream` work with OpenCode's runner, without deadlock or a lost
-   prompt?
-7. Is anything in the removal map still needed, or anything kept that is not?
+### 4.4 Home and effective configuration (B2)
+- There is one plugin-owned `VIBE_HOME`. **The plugin owns and generates `config.toml` in full**, as today.
+  - It refuses unexpected executable content: `hooks*`, `plugins/`, `skills/`, `tools/`, `agents/`, `mcp_servers`
+    entries.
+  - Trust files are deleted on start.
+  - The incoming `VIBE_*` variables and interpreter/loader overrides are scrubbed (kept from `home.ts`).
+- **The policy keys are pinned in the child environment**, which ranks above every TOML layer and skips migrations:
+  `VIBE_TOOLS` is a JSON object of tool tables (permissions, an empty bash and Windows-shell allowlist), plus the
+  scalar `VIBE_*` keys from §4.1. No bash allowlist appears in TOML, so neither migration, including the separate `find`
+  insertion, has anything to rewrite.
+  - W6 reads the **effective** settings in the pinned runtime: the shell allowlists, the approval mode selected over
+    ACP, and each tool's permission. It fails if they differ.
+- **Vibe MCP servers, skills, hooks and plugins are not supported in v0.1.0.** They start or read before any approval:
+  hooks and MCP discovery run at session start, and the skill resolver returns ALWAYS. The README explains why, and
+  what a future version would need.
+- `~/.vibe` is never read or written. Authentication is Vibe's own keyring flow.
+- Rollback: remove the plugin and its home.
+
+### 4.5 Managed deployments (B5; owner decision 1)
+The owner set the scope to local, non-managed deployments: *where an applicable policy is detected and cannot be
+respected, fail closed; do not claim support for managed deployments.*
+- After `session/new`, the worker calls Vibe's official `identity/read` and `account/read` ACP extensions. If either
+  reports an organisation or workspace, or a plan the vendor documents as managed, it refuses.
+- No registry, credential store, cache or private endpoint is inspected.
+- Vibe reports no positive "unmanaged" signal, so the README states that an organisation policy applied silently by
+  Vibe is outside the supported scope, and is not detected beyond those signals.
+- This follows the owner's decision. The reviewer's stricter alternative, refusing whenever unmanaged status cannot be
+  proven, would refuse every deployment.
+
+## 5. Removal map (complete cleanup, no flags, no dormant modes)
+
+| Item | Action |
+| --- | --- |
+| `src/bridge/*`, `src/sync/*`, `src/log.ts` | remove |
+| `src/acp/sessions.ts` | replace with `acp/turn.ts`: one turn, one child, fence, teardown |
+| `src/acp/permission.ts` | new: the §4 table, request matching, interruptible assert, answer choice |
+| `src/acp/client.ts` | simplify; keep bounded stderr and error sanitisation at the user boundary |
+| `src/runtime/process.ts` | Job-Object-only and POSIX group. Remove enumeration, snapshots and PID-identity code |
+| `src/runtime/job.ts`, `locate.ts` | keep (provenance and validation) |
+| `src/runtime/home.ts` | keep the guards, scrub and generation. Remove per-session homes, the prompt file and the bridge tool tables. Add the env policy |
+| `src/catalog.ts` | keep, under the same startup restrictions (no-inference discovery) |
+| `src/model/*`, `src/plugin.ts`, `src/config.ts` | adapt and prune: request-kind and agent handoff, retry veto, stream mapping |
+| `@modelcontextprotocol/sdk` and its lockfile entries | remove |
+| tests `bridge`, `cohort`, `loss`, `recovery`, `log`, `test/lib/bridge.ts` | remove |
+| other tests, the fake agent and harness | adapt: native tool calls, permission requests, aborts, duplicates |
+| `poc/g5_denial.ts`, `prompt_g5*.txt`, `turn_mcp.py`, `mcp_server.mjs` | remove (kept under the tag). Sanitised evidence stays in docs |
+| `docs/SPEC.md`, `docs/PLAN.md`, README | rewrite for the worker. Old docs, research and reviews keep a "superseded" header where needed |
+
+Target: about 2,000 production LOC. This is a measurement after cleanup, not a goal pursued at the cost of guards.
+
+## 6. Functionality lost (accepted)
+
+- OpenCode tool parity, OpenCode MCP servers and plugins on tool execution (`tool.execute.*`).
+- Vibe MCP servers, skills, hooks and plugins (v0.1.0).
+- Grep/glob/web tools in Vibe. The worker searches with shell where shell is allowed, otherwise with read.
+- Pattern-specific shell rules for Vibe workers, which are refused.
+- `ask` effects if the interruptible-assert proof fails.
+- Warm Vibe sessions, `session/load`, fork and synchronized compaction.
+- Vibe-backed orchestration and recursive delegation.
+
+## 7. Supported roles
+
+| Role | Rules | Support |
+| --- | --- | --- |
+| Explorer / read-only | read allow; edit deny; shell deny | full |
+| Implementer / fixer | read and edit allow or ask; shell uniform allow or ask | full |
+| Documentation | read and edit per rules; shell any uniform rule | full |
+| Any role | pattern-specific shell rules | refused |
+
+The final role list is confirmed against the pinned OMO Slim preset in W4.
+
+## 8. Acceptance criteria for v0.1.0 (replace R1–R8 and G5–G7)
+
+Each gate needs **new** evidence on the worker; earlier observations are context only.
+
+| Gate | Requirement | Evidence |
+| --- | --- | --- |
+| W1 Install | Ordinary OpenCode V2 install from a path; provider registered natively, no wrapper LLM | real packaged OpenCode on Windows 11 |
+| W2 Auth, allowance, usage | official runtime only; usage passed through, missing ≠ zero; clear setup/quota/rate errors; no paid fallback, no account switching, no retry after an ambiguous effect | one live inference; injected errors in fixtures; static audit of env and endpoint overrides |
+| W3 Models | dynamic models and thinking levels; stale, empty and invalid catalogues handled | live discovery without inference; mocks |
+| W4 OMO delegation | unchanged OMO Slim parent delegates to Vibe workers in two independent locations; read-only role denial honoured; one completion per task | real OpenCode + OMO preset, one real inference path; deterministic worker for parallel timing |
+| W5 Streaming | text, reasoning and tool calls exactly once; failures, missing results, cancellation | mocks plus one real wire trace and host UI |
+| W6 Permissions | effective-config check (allowlists, mode, permissions); tool inventory; direct and programmatic refusal of the "never" set; allow, deny and ask per tool family; external directory; shell rule-shape gate; abort while asking, late reply, no save; hostile project, home and env; refusal of managed identity (mock) and malformed requests | pinned live Vibe plus mocks |
+| W7 Windows lifecycle | no child before the first ACP message; containment of nested children; FFI and assignment refusal; cancel, delete, reload and crash leave no members within a stated bound | real Windows fixtures plus one live native-command cancel |
+| W8 Isolation and rollback | no `~/.vibe` read or write in a controlled fixture profile; OpenCode/OMO config backed up and restored exactly | fixture profile with an access trace; docs/CONFIG-CHANGES.md |
+| W9 Docs | README per owner list, OMO preset, supported tool/platform/role matrix, refusal conditions, differences from Claude Agent | static review |
+| W10 Code health | no bridge or recovery remnants; dead-code and dependency review; before/after metrics; `bun test` + `tsc` clean | static checks |
