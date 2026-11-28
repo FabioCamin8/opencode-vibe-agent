@@ -1,261 +1,273 @@
-// The plugin entry (SPEC §3): provider registration, the language-model hook,
-// the kind header, the error flag, retries off, and cleanup on dispose.
+// The plugin surface (SPEC §3, §9.6): the header handoff, the ingress binding,
+// the retry veto and the model's own refusal of an unbound request.
 //
-// The catalog cache is seeded so no discovery (and therefore no Vibe process)
-// runs: those suites are pure hook wiring. The one discovery test seeds nothing
-// and drives a real scripted fake instead.
+// The host is faked at the narrowest point: the `model.request` hook reads the
+// session, its location and the agent, so that is all the context exposes.
 
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
-import plugin from "../src/plugin.ts"
-import { KIND_HEADER, PACKAGE_NAME, PROVIDER_ID, PROVIDER_PACKAGE, STORAGE_CATALOG } from "../src/config.ts"
-import { AGENT, MemoryStorage } from "./lib/harness.ts"
+import { Effect } from "effect"
+import type { Plugin } from "@opencode/plugin/effect"
+import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { AGENT_HEADER, KIND_HEADER, SESSION_HEADER } from "../src/config.ts"
+import { modelRequest, vetRetry, type ModelRequestEvent } from "../src/plugin.ts"
+import { VibeLanguageModel, readThinking, type Binding } from "../src/model/language-model.ts"
+import { harness, parts, text, userPrompt, waitFor } from "./lib/harness.ts"
 
-interface Hook {
-  readonly name: string
-  readonly handler: (event: Record<string, unknown>) => void
-  readonly filter?: Record<string, unknown>
+interface HostOptions {
+  readonly location?: string
+  readonly workspaceID?: string
+  readonly sessionWorkspaceID?: string
+  readonly sessionFails?: boolean
+  readonly agentFails?: boolean
 }
 
-interface Stub {
-  readonly context: Record<string, unknown>
-  readonly hooks: Hook[]
-  readonly added: Array<{ info: Record<string, unknown>; models: Array<Record<string, unknown>> }>
-  readonly reloads: number
-  readonly storage: MemoryStorage
-  /** The event types setup subscribed to, if it subscribed at all. */
-  readonly subscribed: string[] | undefined
+/** The parts of `Plugin.Context` the handoff reads. */
+interface Host {
+  readonly ctx: Plugin.Context
+  readonly turns: { bind: (sessionID: string, binding: { location: string; agent: string }) => void; unbind: (sessionID: string) => void }
+  readonly bound: Array<{ sessionID: string; location: string }>
+  readonly unbound: string[]
 }
 
-interface StubInput {
-  /** Seed a fresh catalog cache, so setup starts no discovery. Default true. */
-  readonly cached?: boolean
-  readonly options?: Record<string, unknown>
-}
-
-function stub(input: StubInput = {}): Stub {
-  const storage = new MemoryStorage()
-  if (input.cached !== false) {
-    storage.values.set(STORAGE_CATALOG, {
-      models: [
-        { id: "devstral-small", name: "Devstral Small", thinking: ["low", "high"] },
-        { id: "mistral-large", name: "Mistral Large", thinking: [] },
-      ],
-      fetched: Date.now(),
-    })
-  }
-  const hooks: Hook[] = []
-  const added: Stub["added"] = []
-  const state = { reloads: 0, subscribed: undefined as string[] | undefined }
-  const context: Record<string, unknown> = {
-    options: { ...(input.options ?? {}) },
-    location: { directory: process.cwd() },
-    storage,
-    provider: {
-      transform: async (fn: (editor: unknown) => void) => {
-        fn({ add: (entry: (typeof added)[number]) => added.push(entry) })
-      },
-      reload: async () => {
-        state.reloads++
-      },
-    },
-    aisdk: {
-      hook: async (name: string, handler: Hook["handler"], filter?: Record<string, unknown>) => {
-        hooks.push({ name: `aisdk:${name}`, handler, ...(filter ? { filter } : {}) })
-      },
-    },
+function host(options: HostOptions = {}): Host {
+  const bound: Array<{ sessionID: string; location: string }> = []
+  const unbound: string[] = []
+  const ctx = {
+    location: { workspaceID: options.workspaceID ?? "ws-1" },
     session: {
-      hook: async (name: string, handler: Hook["handler"], filter?: Record<string, unknown>) => {
-        hooks.push({ name: `session:${name}`, handler, ...(filter ? { filter } : {}) })
-      },
+      get: () =>
+        Effect.sync(() => {
+          if (options.sessionFails) throw new Error("no such session")
+          return {
+            location: {
+              directory: options.location ?? process.cwd(),
+              ...(options.sessionWorkspaceID === undefined
+                ? {}
+                : { workspaceID: options.sessionWorkspaceID }),
+            },
+          }
+        }),
     },
-    event: {
-      subscribe: async function* (options: { signal: AbortSignal; types?: string[] }) {
-        state.subscribed = options.types
-        await new Promise<void>((resolve) => options.signal.addEventListener("abort", () => resolve()))
-      },
+    agent: {
+      get: () =>
+        Effect.sync(() => {
+          if (options.agentFails) throw new Error("no such agent")
+          return { id: "build" }
+        }),
     },
+  } as unknown as Plugin.Context
+  const turns = {
+    bind: (sessionID: string, binding: { location: string }) => bound.push({ sessionID, location: binding.location }),
+    unbind: (sessionID: string) => unbound.push(sessionID),
   }
+  return { ctx, turns, bound, unbound }
+}
+
+function event(overrides: Partial<ModelRequestEvent> = {}): ModelRequestEvent {
   return {
-    context,
-    hooks,
-    added,
-    storage,
-    get reloads() {
-      return state.reloads
-    },
-    get subscribed() {
-      return state.subscribed
-    },
+    sessionID: "session-1",
+    agent: "build",
+    kind: "primary",
+    headers: {},
+    ...overrides,
   }
 }
 
-describe("plugin", () => {
-  test("registers the provider with cached, dynamically discovered models", async () => {
-    const s = stub()
-    const cleanup = await plugin.setup(s.context as never)
-    try {
-      expect(plugin.id).toBe("opencode.vibe-agent")
-      expect(s.added).toHaveLength(1)
-      const provider = s.added[0]!
-      expect(provider.info.package).toBe(PROVIDER_PACKAGE)
-      expect(provider.info.name).toBe("Vibe Agent")
-      expect(provider.models.map((model) => model.id)).toEqual(["devstral-small", "mistral-large"])
-      // Variants are the advertised thinking levels, in Vibe's order.
-      expect((provider.models[0]!.variants as Array<{ id: string; settings: { thinking: string } }>).map((variant) => variant.id)).toEqual([
-        "low",
-        "high",
-      ])
-      // Text only: attachments are not forwarded and their content never
-      // reaches the model (SPEC §5, §8; Major 12).
-      const capabilities = provider.models[0]!.capabilities as { input: string[]; output: string[]; tools: boolean }
-      expect(capabilities.input).toEqual(["text"])
-      expect(capabilities.output).toEqual(["text"])
-      expect(capabilities.tools).toBe(true)
-      expect(s.reloads).toBe(0)
-    } finally {
-      await cleanup?.()
+describe("the model.request handoff", () => {
+  test("kind and agent travel as provider-scoped headers", async () => {
+    const h = host()
+    const request = event({ kind: "title", agent: "plan" })
+    await Effect.runPromise(modelRequest(h.ctx, new Map<string, Binding>(), h.turns)(request))
+    expect(request.headers).toEqual({ [KIND_HEADER]: "title", [AGENT_HEADER]: "plan" })
+  })
+
+  test("a bound session records its canonical location", async () => {
+    const h = host({ location: process.cwd() })
+    const bindings = new Map<string, Binding>()
+    const request = event()
+    await Effect.runPromise(modelRequest(h.ctx, bindings, h.turns)(request))
+    expect(request.headers[KIND_HEADER]).toBe("primary")
+    expect(request.headers[AGENT_HEADER]).toBe("build")
+    expect(bindings.get("session-1")).toEqual({ kind: "bound", location: process.cwd(), agent: "build" })
+    expect(h.bound).toEqual([{ sessionID: "session-1", location: process.cwd() }])
+  })
+
+  test("a missing location is a recorded refusal, and the session is unbound", async () => {
+    const h = host({ location: "" })
+    const bindings = new Map<string, Binding>()
+    await Effect.runPromise(modelRequest(h.ctx, bindings, h.turns)(event()))
+    const binding = bindings.get("session-1")!
+    expect(binding.kind).toBe("refused")
+    if (binding.kind === "refused") expect(binding.reason).toContain("not an existing local directory")
+    expect(h.bound).toEqual([])
+    expect(h.unbound).toEqual(["session-1"])
+  })
+
+  test("a relative or non-existent location is refused", async () => {
+    for (const location of ["relative/dir", "C:/no/such/directory/at/all"]) {
+      const h = host({ location })
+      const bindings = new Map<string, Binding>()
+      await Effect.runPromise(modelRequest(h.ctx, bindings, h.turns)(event()))
+      expect(bindings.get("session-1")!.kind).toBe("refused")
     }
   })
 
-  test("hooks: language model, kind header, error flag, retries off", async () => {
-    const s = stub()
-    const cleanup = await plugin.setup(s.context as never)
-    try {
-      const byName = (name: string) => s.hooks.find((hook) => hook.name === name)!
-      for (const hook of s.hooks) {
-        if (hook.name.startsWith("session:") || hook.name.startsWith("aisdk:")) {
-          expect(hook.filter).toEqual({ providerID: PROVIDER_ID })
-        }
-      }
-
-      const sdkEvent: Record<string, unknown> = { package: PACKAGE_NAME }
-      byName("aisdk:sdk").handler(sdkEvent)
-      const sdk = sdkEvent.sdk as { languageModel: (id: string) => unknown }
-      expect(typeof sdk.languageModel).toBe("function")
-      expect(sdk.languageModel("devstral-small")).toBeDefined()
-
-      const headers: Record<string, string> = {}
-      byName("session:model.request").handler({ headers, kind: "primary" })
-      expect(headers[KIND_HEADER]).toBe("primary")
-      const utility: Record<string, string> = {}
-      byName("session:model.request").handler({ headers: utility, kind: "title" })
-      expect(utility[KIND_HEADER]).toBe("title")
-
-      const retry: Record<string, unknown> = {}
-      byName("session:retry").handler(retry)
-      expect(retry.decision).toEqual({ retry: false })
-
-      const messages = [
-        {
-          role: "tool",
-          content: [
-            {
-              type: "tool-result",
-              result: { type: "error", value: { error: { type: "aborted" } } },
-            },
-            { type: "tool-result", result: { type: "text", value: "fine" } },
-          ],
-        },
-      ]
-      byName("session:context").handler({ messages })
-      const [errored, ok] = messages[0]!.content as Array<{ providerMetadata?: Record<string, Record<string, unknown>> }>
-      expect(errored!.providerMetadata).toEqual({ [PROVIDER_ID]: { toolError: true, toolAborted: true } })
-      expect(ok!.providerMetadata).toBeUndefined()
-    } finally {
-      await cleanup?.()
-    }
+  test("another workspace is refused as ambiguous", async () => {
+    const h = host({ workspaceID: "ws-1", sessionWorkspaceID: "ws-2" })
+    const bindings = new Map<string, Binding>()
+    await Effect.runPromise(modelRequest(h.ctx, bindings, h.turns)(event()))
+    const binding = bindings.get("session-1")!
+    expect(binding.kind).toBe("refused")
+    if (binding.kind === "refused") expect(binding.reason).toContain("another workspace")
   })
 
-  test("cleanup stops the event subscription", async () => {
-    const s = stub()
-    const cleanup = await plugin.setup(s.context as never)
-    expect(typeof cleanup).toBe("function")
-    // Deletion is the only lifecycle event this adapter owns: the execution
-    // stop signals carry no execution id, so they never fence (SPEC �7.8,
-    // Oracle re-check 1 #3).
-    expect(s.subscribed).toEqual(["session.deleted"])
-    // Nothing was spawned, so cleanup must simply resolve.
-    await cleanup?.()
-    await cleanup?.()
+  test("a session read that fails is a refusal, not a crash", async () => {
+    const h = host({ sessionFails: true })
+    const bindings = new Map<string, Binding>()
+    await Effect.runPromise(modelRequest(h.ctx, bindings, h.turns)(event()))
+    const binding = bindings.get("session-1")!
+    expect(binding.kind).toBe("refused")
+    if (binding.kind === "refused") expect(binding.reason).toContain("binding failed")
+    expect(h.unbound).toEqual(["session-1"])
   })
 
-  test(
-    "dispose joins a discovery child that is still starting",
-    async () => {
-      const dir = mkdtempSync(join(tmpdir(), "vibe-plugin-discovery-"))
-      const scriptPath = join(dir, "script.json")
-      const logPath = join(dir, "fake.jsonl")
-      writeFileSync(scriptPath, JSON.stringify({ stallInitializeMs: 60_000, turns: [[{ text: "never" }]] }), "utf8")
-      writeFileSync(logPath, "", "utf8")
-      const restore = isolateDataRoot(dir)
-      try {
-        const s = stub({
-          cached: false,
-          options: { binary: process.execPath, args: [AGENT, scriptPath, logPath, dir] },
-        })
-        const cleanup = await plugin.setup(s.context as never)
-        // Setup returns while discovery is still handshaking.
-        await waitFor(
-          () => (entries(logPath, "recv").some((entry) => entry.method === "initialize") ? true : undefined),
-          30_000,
-        )
-
-        const started = Date.now()
-        await cleanup?.()
-        // Teardown closes the starting child and joins the work; it never waits
-        // for the stalled handshake (Oracle re-check 1 #6).
-        expect(Date.now() - started).toBeLessThan(20_000)
-        await waitFor(() => (entries(logPath, "stdin-eof").length > 0 ? true : undefined), 30_000)
-        // Nothing was learned, so the cache was never written.
-        expect(s.storage.values.get(STORAGE_CATALOG)).toBeUndefined()
-        expect(entries(logPath, "session-new")).toHaveLength(0)
-      } finally {
-        restore()
-      }
-    },
-    90_000,
-  )
+  test("an unknown agent is a refusal", async () => {
+    const h = host({ agentFails: true })
+    const bindings = new Map<string, Binding>()
+    await Effect.runPromise(modelRequest(h.ctx, bindings, h.turns)(event()))
+    const binding = bindings.get("session-1")!
+    expect(binding.kind).toBe("refused")
+    if (binding.kind === "refused") expect(binding.reason).toContain("binding failed")
+    expect(h.unbound).toEqual(["session-1"])
+  })
 })
 
-/**
- * Points the plugin's data root at `dir` for the duration of a test; the plugin
- * derives it from the environment on every call.
- */
-function isolateDataRoot(dir: string): () => void {
-  const names = ["LOCALAPPDATA", "XDG_DATA_HOME", "HOME", "USERPROFILE"] as const
-  const saved = new Map(names.map((name) => [name, process.env[name]]))
-  for (const name of names) process.env[name] = dir
-  return () => {
-    for (const [name, value] of saved) {
-      if (value === undefined) delete process.env[name]
-      else process.env[name] = value
+describe("the retry veto", () => {
+  test("a Vibe turn is never replayed", async () => {
+    const event: { decision: { retry: boolean; delay?: number } } = { decision: { retry: true, delay: 250 } }
+    await Effect.runPromise(vetRetry()(event))
+    expect(event.decision).toEqual({ retry: false })
+  })
+})
+
+describe("the model's ingress", () => {
+  const allowed = (
+    binding: (sessionID: string) => Binding | undefined,
+    h: ReturnType<typeof harness>,
+    modelID = "test-model",
+  ) => new VibeLanguageModel(modelID, { turns: h.turns, binding })
+
+  async function collect(stream: ReadableStream<LanguageModelV3StreamPart>): Promise<LanguageModelV3StreamPart[]> {
+    const list: LanguageModelV3StreamPart[] = []
+    const reader = stream.getReader()
+    for (;;) {
+      const next = await reader.read()
+      if (next.done) return list
+      list.push(next.value)
     }
   }
-}
 
-function entries(path: string, event: string): Array<Record<string, unknown>> {
-  let text = ""
-  try {
-    text = readFileSync(path, "utf8")
-  } catch {
-    return []
-  }
-  return text
-    .split("\n")
-    .filter((line) => line.trim().length > 0)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((entry) => entry.ev === event)
-}
+  const prompt: LanguageModelV3Prompt = userPrompt("hello")
 
-async function waitFor<T>(probe: () => T | undefined, timeoutMs = 10_000): Promise<T> {
-  const start = Date.now()
-  for (;;) {
-    const value = probe()
-    if (value !== undefined) return value
-    if (Date.now() - start > timeoutMs) throw new Error("waitFor timed out")
-    await new Promise((resolve) => setTimeout(resolve, 10))
+  function headers(overrides: Record<string, string> = {}): Record<string, string> {
+    return {
+      [SESSION_HEADER]: "session-1",
+      [KIND_HEADER]: "primary",
+      [AGENT_HEADER]: "build",
+      ...overrides,
+    }
   }
-}
+
+  test("an unbound request fails closed without a child", async () => {
+    const h = harness({ turns: [[{ text: "never" }]] })
+    const model = allowed(() => undefined, h)
+    const list = await collect((await model.doStream({ prompt, headers: headers() })).stream)
+    expect(parts(list, "error")[0]?.error).toBeInstanceOf(Error)
+    expect(String(parts(list, "error")[0]?.error)).toContain("no bound session location")
+    expect(h.log()).toEqual([])
+    await h.dispose()
+  })
+
+  test("every missing header is refused", async () => {
+    const h = harness({ turns: [[{ text: "never" }]] })
+    const model = allowed(() => ({ kind: "bound", location: h.cwd, agent: "build" }), h)
+    const cases: Array<Record<string, string>> = [
+      { [KIND_HEADER]: "primary", [AGENT_HEADER]: "build" },
+      { [SESSION_HEADER]: "session-1", [AGENT_HEADER]: "build" },
+      { [SESSION_HEADER]: "session-1", [KIND_HEADER]: "primary" },
+      { [SESSION_HEADER]: "session-1", [KIND_HEADER]: "nonsense", [AGENT_HEADER]: "build" },
+    ]
+    for (const header of cases) {
+      const list = await collect((await model.doStream({ prompt, headers: header })).stream)
+      expect(parts(list, "error").length).toBe(1)
+      expect(parts(list, "finish").length).toBe(1)
+    }
+    expect(h.log()).toEqual([])
+    await h.dispose()
+  })
+
+  test("an agent that disagrees with the binding is refused", async () => {
+    const h = harness({ turns: [[{ text: "never" }]] })
+    const model = allowed(() => ({ kind: "bound", location: h.cwd, agent: "plan" }), h)
+    const list = await collect((await model.doStream({ prompt, headers: headers() })).stream)
+    expect(String(parts(list, "error")[0]?.error)).toContain("bound to plan")
+    expect(h.log()).toEqual([])
+    await h.dispose()
+  })
+
+  test("a recorded refusal is reported verbatim", async () => {
+    const h = harness({ turns: [[{ text: "never" }]] })
+    const model = allowed(() => ({ kind: "refused", reason: "vibe-agent: refused for a test" }), h)
+    const list = await collect((await model.doStream({ prompt, headers: headers() })).stream)
+    expect(String(parts(list, "error")[0]?.error)).toContain("refused for a test")
+    await h.dispose()
+  })
+
+  test("a bound request streams the turn, with the model and mode selected", async () => {
+    const h = harness({
+      turns: [[{ text: "hi there" }]],
+      models: [{ id: "test-model", name: "Test", thinking: ["low", "high"] }],
+    })
+    const model = allowed(() => ({ kind: "bound", location: h.cwd, agent: "build" }), h)
+    const list = await collect(
+      (
+        await model.doStream({
+          prompt,
+          headers: headers(),
+          providerOptions: { "vibe-agent": { thinking: "high" } },
+        })
+      ).stream,
+    )
+    expect(text(list)).toBe("hi there")
+    expect(parts(list, "stream-start").length).toBe(1)
+    const config = h.entries("config").map((entry) => [String(entry.configId), String(entry.value)])
+    expect(config).toContainEqual(["thinking", "high"])
+    // Always explicit, whatever the profile defaulted to.
+    expect(config).toContainEqual(["mode", "ask"])
+    await h.dispose()
+  })
+
+  test("cancelling the stream kills the child", async () => {
+    const h = harness({ turns: [[{ afterMs: 60_000 }]], onCancel: "hang" })
+    const model = allowed(() => ({ kind: "bound", location: h.cwd, agent: "build" }), h)
+    const result = await model.doStream({ prompt, headers: headers() })
+    const reader = result.stream.getReader()
+    void reader.read()
+    // Wait until the child is actually mid-prompt: the kill below is what ends it.
+    await waitFor(() => (h.entries("recv").some((entry) => entry.method === "session/prompt") ? true : undefined))
+    const { running } = await import("../src/runtime/process.ts")
+    expect(running()).toBeGreaterThan(0)
+    await reader.cancel()
+    await waitFor(() => (running() === 0 ? true : undefined))
+    await h.dispose()
+  })
+})
+
+describe("the thinking option", () => {
+  test("only a non-empty string is a level", () => {
+    expect(readThinking({ thinking: "high" })).toBe("high")
+    expect(readThinking({ thinking: "" })).toBeUndefined()
+    expect(readThinking({ thinking: 3 })).toBeUndefined()
+    expect(readThinking(undefined)).toBeUndefined()
+  })
+})

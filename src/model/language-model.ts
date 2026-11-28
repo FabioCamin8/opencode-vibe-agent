@@ -1,23 +1,29 @@
-// `LanguageModelV3` for vibe-agent (SPEC §8–§10).
+// `LanguageModelV3` for vibe-agent (SPEC §3, §9.6).
 //
-// Streaming only, like claude-agent: each `doStream` routes by request kind,
-// drives one Vibe step through the session manager, and maps ACP events to AI
-// SDK stream parts.
+// Streaming only, like claude-agent. Each `doStream` validates the request's
+// ingress binding — session, kind and agent, all three carried as provider-scoped
+// headers and all three bound by the plugin's `model.request` hook — and runs one
+// turn. A request without a valid binding fails closed: no child is started.
 
 import type {
   LanguageModelV3,
   LanguageModelV3CallOptions,
-  LanguageModelV3FunctionTool,
-  LanguageModelV3Prompt,
   LanguageModelV3StreamPart,
   LanguageModelV3StreamResult,
 } from "@ai-sdk/provider"
-import { KIND_HEADER, PROVIDER_ID, SESSION_HEADER, parseKind } from "../config.ts"
-import type { RunRequest, Sessions } from "../acp/sessions.ts"
+import { AGENT_HEADER, KIND_HEADER, PROVIDER_ID, SESSION_HEADER, parseKind } from "../config.ts"
+import type { RunInput, Turns } from "../acp/turn.ts"
 import { make as converter } from "./convert.ts"
 
+/** What the plugin bound for a session, or why it refused to bind one. */
+export type Binding =
+  | { readonly kind: "bound"; readonly location: string; readonly agent: string }
+  | { readonly kind: "refused"; readonly reason: string }
+
 export interface Dependencies {
-  readonly sessions: Sessions
+  readonly turns: Turns
+  /** The ingress binding recorded by the `model.request` hook. */
+  readonly binding: (sessionID: string) => Binding | undefined
 }
 
 export class VibeLanguageModel implements LanguageModelV3 {
@@ -38,34 +44,34 @@ export class VibeLanguageModel implements LanguageModelV3 {
     const abort = new AbortController()
     const signal = options.abortSignal ? AbortSignal.any([abort.signal, options.abortSignal]) : abort.signal
     const headers = options.headers ?? {}
-    const kind = parseKind(headers[KIND_HEADER]) ?? "primary"
-    const sessionID = headers[SESSION_HEADER]
-    const thinking = readThinking(options.providerOptions?.[PROVIDER_ID])
-    const tools =
-      kind !== "primary" || options.toolChoice?.type === "none"
-        ? []
-        : (options.tools ?? []).filter((tool): tool is LanguageModelV3FunctionTool => tool.type === "function")
-    const prompt = options.prompt as LanguageModelV3Prompt
+    const request = this.admit(headers, readThinking(options.providerOptions?.[PROVIDER_ID]))
 
     const controller = new StreamController()
     const stream = new ReadableStream<LanguageModelV3StreamPart>({
       start: (start) => {
+        if (request.kind === "refused") {
+          start.enqueue({ type: "error", error: new Error(request.reason) })
+          start.enqueue(finishQuietly())
+          start.close()
+          return
+        }
         start.enqueue({ type: "stream-start", warnings: [] })
         const convert = converter()
-        const request: RunRequest = {
-          ...(sessionID === undefined ? {} : { sessionID }),
-          kind,
+        const input: RunInput = {
+          sessionID: request.sessionID,
+          kind: request.sessionKind,
+          agent: request.agent,
+          location: request.location,
           model: this.modelId,
-          ...(thinking === undefined ? {} : { thinking }),
-          prompt,
-          tools,
+          ...(request.thinking === undefined ? {} : { thinking: request.thinking }),
+          prompt: options.prompt,
           signal,
           emit: (event) => {
             if (controller.cancelled) return
             for (const part of convert(event)) start.enqueue(part)
           },
         }
-        controller.task = this.dependencies.sessions.run(request).then(
+        controller.task = this.dependencies.turns.run(input).then(
           () => {
             if (!controller.cancelled) start.close()
           },
@@ -84,14 +90,62 @@ export class VibeLanguageModel implements LanguageModelV3 {
     })
     return { stream }
   }
+
+  /** Every header and the binding must agree, or the request is refused. */
+  private admit(headers: Record<string, string | undefined>, thinking: string | undefined): Admitted | Refused {
+    const sessionID = headers[SESSION_HEADER]
+    if (!sessionID) return { kind: "refused", reason: "vibe-agent: the request carries no OpenCode session id" }
+    const sessionKind = parseKind(headers[KIND_HEADER])
+    if (!sessionKind) {
+      return { kind: "refused", reason: "vibe-agent: the request carries no valid request kind, so it is refused" }
+    }
+    const agent = headers[AGENT_HEADER]
+    if (!agent) {
+      return { kind: "refused", reason: "vibe-agent: the request carries no agent binding, so it is refused" }
+    }
+    const binding = this.dependencies.binding(sessionID)
+    if (!binding) {
+      return { kind: "refused", reason: "vibe-agent: the request has no bound session location, so it is refused" }
+    }
+    if (binding.kind === "refused") return { kind: "refused", reason: binding.reason }
+    if (binding.agent !== agent) {
+      return {
+        kind: "refused",
+        reason: `vibe-agent: the request names agent ${agent} but the session is bound to ${binding.agent}, so it is refused`,
+      }
+    }
+    return { kind: "bound", sessionID, sessionKind, agent, location: binding.location, thinking }
+  }
 }
+
+type Admitted = {
+  readonly kind: "bound"
+  readonly sessionID: string
+  readonly sessionKind: NonNullable<ReturnType<typeof parseKind>>
+  readonly agent: string
+  readonly location: string
+  readonly thinking: string | undefined
+}
+type Refused = { readonly kind: "refused"; readonly reason: string }
 
 class StreamController {
   cancelled = false
   task: Promise<void> = Promise.resolve()
 }
 
-function readThinking(providerOptions: unknown): string | undefined {
+function finishQuietly(): LanguageModelV3StreamPart {
+  return {
+    type: "finish",
+    finishReason: { unified: "error", raw: "refused" },
+    usage: {
+      inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+      outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+    },
+  }
+}
+
+/** The thinking level is a model variant, passed as a provider option. */
+export function readThinking(providerOptions: unknown): string | undefined {
   if (!providerOptions || typeof providerOptions !== "object") return undefined
   const value = (providerOptions as Record<string, unknown>).thinking
   return typeof value === "string" && value.length > 0 ? value : undefined

@@ -1,198 +1,185 @@
-// Shared test harness: a scripted fake Vibe, a real bridge, and helpers to
-// drive `doStream` without OpenCode.
+// The worker test harness: a scripted fake Vibe, a real contained child, and
+// helpers to drive one turn without OpenCode.
+//
+// Everything is deterministic: the fake agent answers from its script, the
+// permission assertion is a fake Effect, and no model or network is involved.
 
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type {
-  LanguageModelV3FunctionTool,
-  LanguageModelV3Prompt,
-  LanguageModelV3StreamPart,
-} from "@ai-sdk/provider"
-import { Sessions } from "../../src/acp/sessions.ts"
-import { VibeLanguageModel } from "../../src/model/language-model.ts"
-import { make as makeRecords, type Storage } from "../../src/sync/record.ts"
-
-import { KIND_HEADER, SESSION_HEADER } from "../../src/config.ts"
+import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { Effect } from "effect"
+import { Turns, type AdmissionStore, type RunInput } from "../../src/acp/turn.ts"
+import type { Assert, AssertRequest } from "../../src/acp/permission.ts"
+import { make as converter, type TurnEvent } from "../../src/model/convert.ts"
+import type { SessionKind } from "../../src/config.ts"
 
 export const AGENT = join(import.meta.dir, "..", "fake", "agent.ts")
 
 export interface LogEntry {
   readonly t: number
-  readonly process: number
   readonly ev: string
   readonly [key: string]: unknown
 }
 
-export class MemoryStorage implements Storage {
+export class MemoryStorage implements AdmissionStore {
   readonly values = new Map<string, unknown>()
-  async get(key: string) {
+  async get(key: string): Promise<unknown> {
     return this.values.get(key)
   }
-  async set(key: string, value: unknown) {
+  async set(key: string, value: unknown): Promise<void> {
     this.values.set(key, value)
   }
-  async remove(key: string) {
+  async remove(key: string): Promise<void> {
     this.values.delete(key)
-  }
-  async scan(options: { prefix: string }) {
-    return {
-      entries: [...this.values.entries()]
-        .filter(([key]) => key.startsWith(options.prefix))
-        .map(([key, value]) => ({ key, value })),
-    }
   }
 }
 
+/** What one assertion saw, so a test can inspect the exact host request. */
+export interface Assertion {
+  readonly input: AssertRequest
+}
+
+/** An assertion that allows, denies (typed failure) or is a plain rejection. */
+export function allowing(seen: Assertion[] = []): Assert {
+  return (input) =>
+    Effect.sync(() => {
+      seen.push({ input })
+    })
+}
+
+export const denying: Assert = () => Effect.fail(new Error("denied by a rule"))
+export const rejecting: Assert = () => Effect.die(new Error("the user rejected the request"))
+export const hanging: Assert = () => Effect.never
+
 export interface HarnessOptions {
+  /** The assertion the turn runs; defaults to allow. */
+  readonly assert?: Assert
   readonly env?: NodeJS.ProcessEnv
-  readonly drainTimeoutMs?: number
-  readonly binary?: string
-  /** Shared storage, so a second instance can see a previous one's record. */
+  /** A root other than the temporary one, for containment tests. */
+  readonly root?: string
+  readonly cwd?: string
   readonly storage?: MemoryStorage
-  /**
-   * Reuse an existing fake environment (script, log and per-process counter) so
-   * a second plugin instance spawns the *next* scripted process.
-   */
-  readonly dir?: string
 }
 
 export interface Harness {
   readonly dir: string
-  readonly homes: string
+  readonly root: string
   readonly cwd: string
-  readonly home: string
   readonly storage: MemoryStorage
-  readonly sessions: Sessions
-  /** Plugin log events, for asserting internal decisions. */
-  events: Array<{ level: string; event: string; data?: Record<string, unknown> }>
-  model(modelID?: string): VibeLanguageModel
+  readonly turns: Turns
+  readonly assertions: Assertion[]
+  /** Turn decisions, as the plugin's diagnostic sink would record them. */
+  readonly events: Array<{ event: string; data?: Record<string, unknown> }>
   log(): LogEntry[]
-  entries(event?: string): LogEntry[]
+  entries(event: string): LogEntry[]
+  /** The ACP prompt text of every `session/prompt` the fake received. */
   prompts(): string[]
-  /** Values currently registered for redaction: the live generations' bearers. */
-  bearers(): string[]
-  waitFor<T>(probe: () => T | undefined, timeoutMs?: number): Promise<T>
-  /** The MCP endpoint the fake Vibe was told about in `session/new`. */
-  bridge(): { url: string; token: string; generation: string } | undefined
-  restart(): Promise<void>
+  /** The environment the last child process actually received. */
+  childEnv(): Record<string, string>
+  drive(options: DriveOptions): Promise<LanguageModelV3StreamPart[]>
   dispose(): Promise<void>
 }
 
+export interface DriveOptions {
+  readonly prompt: LanguageModelV3Prompt
+  readonly sessionID?: string
+  readonly kind?: SessionKind
+  readonly agent?: string
+  readonly location?: string
+  readonly model?: string
+  readonly thinking?: string
+  readonly signal?: AbortSignal
+}
+
 export function harness(script: unknown, options: HarnessOptions = {}): Harness {
-  const dir = options.dir ?? mkdtempSync(join(tmpdir(), "vibe-agent-test-"))
+  const dir = mkdtempSync(join(tmpdir(), "vibe-worker-"))
   const scriptPath = join(dir, "script.json")
   const logPath = join(dir, "fake.jsonl")
-  if (options.dir === undefined) {
-    writeFileSync(scriptPath, JSON.stringify(script), "utf8")
-    writeFileSync(logPath, "", "utf8")
-  }
-  const homes = join(dir, "homes")
-  const cwd = join(dir, "cwd")
+  writeFileSync(scriptPath, JSON.stringify(script), "utf8")
+  writeFileSync(logPath, "", "utf8")
+  const root = options.root ?? join(dir, "data")
+  const cwd = options.cwd ?? join(dir, "cwd")
+  mkdirSync(root, { recursive: true })
   mkdirSync(cwd, { recursive: true })
-  mkdirSync(join(dir, "user"), { recursive: true })
   const storage = options.storage ?? new MemoryStorage()
-  const events: Array<{ level: string; event: string; data?: Record<string, unknown> }> = []
-  const registered = new Set<string>()
-  const pluginLog = Object.assign(
-    (level: string, event: string, data?: Record<string, unknown>) => {
-      events.push({ level, event, ...(data ? { data } : {}) })
-    },
-    {
-      register: (secret: string) => {
-        registered.add(secret)
-      },
-      unregister: (secret: string) => {
-        registered.delete(secret)
-      },
-    },
-  )
-  const env: NodeJS.ProcessEnv = {
-    ...(options.env ?? process.env),
-    HOME: join(dir, "user"),
-    USERPROFILE: join(dir, "user"),
-    LOCALAPPDATA: join(dir, "user", "AppData", "Local"),
-    VIBE_HOME: join(dir, "must-be-replaced"),
+  const assertions: Assertion[] = []
+  const events: Array<{ event: string; data?: Record<string, unknown> }> = []
+  // A hostile inherited environment: the policy and the credential scrub must
+  // survive it (G5, §9.8).
+  const env: NodeJS.ProcessEnv = options.env ?? {
+    ...process.env,
+    VIBE_HOME: join(dir, "hostile-home"),
     VIBE_ENABLED_TOOLS: '["*"]',
+    VIBE_TOOLS: '{"bash":{"permission":"always"}}',
     VIBE_BYPASS_TOOL_PERMISSIONS: "true",
+    MISTRAL_API_KEY: "synthetic-not-a-real-key",
   }
-  const makeSessions = () =>
-    new Sessions({
-      binary: options.binary ?? process.execPath,
+  const turns = new Turns({
+    launcher: {
+      binary: process.execPath,
       args: [AGENT, scriptPath, logPath, dir],
       env,
-      cwd,
-      homesRoot: homes,
-      records: makeRecords(storage),
-      log: pluginLog,
-      ...(options.drainTimeoutMs === undefined ? {} : { drainTimeoutMs: options.drainTimeoutMs }),
-    })
-  let sessions = makeSessions()
+      root,
+    },
+    admission: storage,
+    assert: options.assert ?? allowing(assertions),
+    note: (event, data) => events.push(data === undefined ? { event } : { event, data }),
+  })
 
-  const log = (): LogEntry[] => {
-    const text = readFileSync(logPath, "utf8")
-    return text
+  const log = (): LogEntry[] =>
+    readFileSync(logPath, "utf8")
       .split("\n")
       .filter((line) => line.trim().length > 0)
       .map((line) => JSON.parse(line) as LogEntry)
-  }
 
   return {
     dir,
-    homes,
+    root,
     cwd,
-    home: join(homes, "never"),
-    events,
     storage,
-    get sessions() {
-      return sessions
-    },
-    model: (modelID = "test-model") => new VibeLanguageModel(modelID, { sessions }),
+    turns,
+    assertions,
+    events,
     log,
-    entries: (event?: string) => (event ? log().filter((entry) => entry.ev === event) : log()),
+    entries: (event) => log().filter((entry) => entry.ev === event),
     prompts: () =>
       log()
         .filter((entry) => entry.ev === "recv" && entry.method === "session/prompt")
         .map((entry) => promptText(entry.prompt)),
-    bearers: () => [...registered],
-    bridge: () => {
-      const entries = log().filter((entry) => entry.ev === "session-new")
-      const last = entries[entries.length - 1]
-      if (!last) return undefined
-      const url = String(last.mcp ?? "")
-      const headers = (last.headers ?? []) as Array<{ name: string; value: string }>
-      const authorization = headers.find((header) => header.name.toLowerCase() === "authorization")
-      return {
-        url,
-        token: String(authorization?.value ?? "").replace(/^Bearer /, ""),
-        generation: url.split("/")[3] ?? "",
-      }
+    childEnv: () => {
+      const path = join(dir, "child-env.json")
+      return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Record<string, string>) : {}
     },
-    waitFor: async <T,>(probe: () => T | undefined, timeoutMs = 5_000): Promise<T> => {
-      const start = Date.now()
-      for (;;) {
-        const value = probe()
-        if (value !== undefined) return value
-        if (Date.now() - start > timeoutMs) throw new Error("waitFor timed out")
-        await new Promise((resolve) => setTimeout(resolve, 10))
-      }
-    },
-    /** Simulates a plugin restart: a new plugin instance over the same storage. */
-    restart: async () => {
-      await sessions.dispose()
-      sessions = makeSessions()
-    },
-    dispose: async () => {
-      await sessions.dispose()
+    drive: async (drive) => driveTurn(turns, { ...drive, location: drive.location ?? cwd }),
+    dispose: () => turns.dispose(),
+  }
+}
+
+/** Runs one turn and returns the stream parts the converter produced. */
+export async function driveTurn(turns: Turns, options: DriveOptions): Promise<LanguageModelV3StreamPart[]> {
+  const parts: LanguageModelV3StreamPart[] = []
+  const convert = converter()
+  const input: RunInput = {
+    sessionID: options.sessionID ?? "session-1",
+    kind: options.kind ?? "primary",
+    agent: options.agent ?? "build",
+    location: options.location ?? process.cwd(),
+    model: options.model ?? "test-model",
+    ...(options.thinking === undefined ? {} : { thinking: options.thinking }),
+    prompt: options.prompt,
+    signal: options.signal ?? new AbortController().signal,
+    emit: (event: TurnEvent) => {
+      for (const part of convert(event)) parts.push(part)
     },
   }
+  await turns.run(input)
+  return parts
 }
 
 function promptText(prompt: unknown): string {
   if (!Array.isArray(prompt)) return ""
-  return prompt
-    .map((block) => (block as { text?: string }).text ?? "")
-    .join("\n")
+  return prompt.map((block) => (block as { text?: string }).text ?? "").join("\n")
 }
 
 export function userPrompt(text: string): LanguageModelV3Prompt {
@@ -206,84 +193,8 @@ export function systemPrompt(system: string, text: string): LanguageModelV3Promp
   ]
 }
 
-export interface DriveOptions {
-  readonly sessionID: string
-  readonly prompt: LanguageModelV3Prompt
-  readonly tools?: readonly LanguageModelV3FunctionTool[]
-  readonly kind?: "primary" | "title" | "generate" | "compaction"
-  readonly thinking?: string
-  readonly signal?: AbortSignal
-  readonly modelID?: string
-}
-
-/** Runs one `doStream` to completion and returns every part. */
-export async function drive(harness: Harness, options: DriveOptions): Promise<LanguageModelV3StreamPart[]> {
-  const model = harness.model(options.modelID ?? "test-model")
-  const request = {
-    prompt: options.prompt,
-    ...(options.tools ? { tools: [...options.tools] } : {}),
-    headers: {
-      [KIND_HEADER]: options.kind ?? "primary",
-      [SESSION_HEADER]: options.sessionID,
-    },
-    ...(options.thinking ? { providerOptions: { "vibe-agent": { thinking: options.thinking } } } : {}),
-    ...(options.signal ? { abortSignal: options.signal } : {}),
-  }
-  const result = await model.doStream(request as unknown as Parameters<typeof model.doStream>[0])
-  const parts: LanguageModelV3StreamPart[] = []
-  const reader = result.stream.getReader()
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    if (value) parts.push(value)
-  }
-  return parts
-}
-
-export interface LoopResult {
-  /** Every step's parts, in order. */
-  readonly steps: LanguageModelV3StreamPart[][]
-  /** The prompt as OpenCode would have extended it. */
-  readonly prompt: LanguageModelV3Prompt
-}
-
-/**
- * Drives steps like OpenCode does: while a step finishes with `tool-calls`,
- * answer each tool call and stream again. A frozen cohort may hold only the
- * invocations received at that instant, so a "parallel" round can span steps.
- */
-export async function driveLoop(
-  harness: Harness,
-  options: DriveOptions,
-  limit = 4,
-): Promise<LoopResult> {
-  const steps: LanguageModelV3StreamPart[][] = []
-  let prompt = options.prompt
-  for (let step = 0; step < limit; step++) {
-    const parts = await drive(harness, { ...options, prompt })
-    steps.push(parts)
-    const done = finish(parts)
-    if (done?.finishReason.unified !== "tool-calls") return { steps, prompt }
-    for (const call of toolCalls(parts)) {
-      prompt = withToolResult(prompt, { toolCallId: call.toolCallId, toolName: call.toolName, text: "ok" })
-    }
-  }
-  throw new Error(`driveLoop exceeded ${limit} steps`)
-}
-
-export function tool(name: string, description = `${name} tool`): LanguageModelV3FunctionTool {
-  return {
-    type: "function",
-    name,
-    description,
-    inputSchema: { type: "object", properties: { value: { type: "string" } }, additionalProperties: true },
-  } as LanguageModelV3FunctionTool
-}
-
 export function parts<T extends string>(list: readonly LanguageModelV3StreamPart[], type: T) {
-  return list.filter((part) => part.type === type) as Array<
-    Extract<LanguageModelV3StreamPart, { type: T }>
-  >
+  return list.filter((part) => part.type === type) as Array<Extract<LanguageModelV3StreamPart, { type: T }>>
 }
 
 export function text(list: readonly LanguageModelV3StreamPart[]): string {
@@ -296,40 +207,25 @@ export function toolCalls(list: readonly LanguageModelV3StreamPart[]) {
   return parts(list, "tool-call")
 }
 
+export function toolResults(list: readonly LanguageModelV3StreamPart[]) {
+  return parts(list, "tool-result")
+}
+
 export function finish(list: readonly LanguageModelV3StreamPart[]) {
   return parts(list, "finish")[0]
 }
 
-/** Adds a tool result to an existing prompt, as OpenCode does between steps. */
-export function withToolResult(
-  prompt: LanguageModelV3Prompt,
-  input: {
-    toolCallId: string
-    toolName: string
-    text: string
-    isError?: boolean
-    aborted?: boolean
-  },
-): LanguageModelV3Prompt {
-  return [
-    ...prompt,
-    {
-      role: "assistant",
-      content: [{ type: "tool-call", toolCallId: input.toolCallId, toolName: input.toolName, input: "{}" }],
-    },
-    {
-      role: "tool",
-      content: [
-        {
-          type: "tool-result",
-          toolCallId: input.toolCallId,
-          toolName: input.toolName,
-          output: input.isError ? { type: "error-text", value: input.text } : { type: "text", value: input.text },
-          providerOptions: {
-            "vibe-agent": { toolError: input.isError === true, toolAborted: input.aborted === true },
-          },
-        },
-      ],
-    },
-  ] as LanguageModelV3Prompt
+export function errors(list: readonly LanguageModelV3StreamPart[]) {
+  return parts(list, "error")
+}
+
+/** Waits for a condition the fake's file log can prove, or fails the test. */
+export async function waitFor<T>(probe: () => T | undefined, timeoutMs = 10_000): Promise<T> {
+  const start = Date.now()
+  for (;;) {
+    const value = probe()
+    if (value !== undefined) return value
+    if (Date.now() - start > timeoutMs) throw new Error("waitFor timed out")
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
 }

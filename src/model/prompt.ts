@@ -1,136 +1,103 @@
-// Rendering OpenCode's prompt for Vibe. Vibe is given text blocks only: it has
-// no transcript roles of its own, so earlier turns become tagged text (the shape
-// follows claude-agent/convert-to-claude-message.ts, MIT, see NOTICE).
+// The prompt Vibe receives: a delimited transcript of OpenCode's visible history
+// (SPEC §3.1, §9.7).
+//
+// There is no warm Vibe session, no `session/load` and no fork, so every turn is
+// given the whole visible conversation as text: the system content first, then
+// the user, assistant and tool messages as tagged blocks. Nothing is ever sent
+// as a tool RPC; an earlier tool result is text like any other.
+//
+// The rendering is deterministic, which is what the crash-safe admission marker
+// compares: the marked text must be a prefix of the next transcript, and the next
+// request's last user message must be a different one.
 
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 
-export interface TextBlock {
-  readonly type: "text"
+const SYSTEM_OPEN = "<opencode-system>"
+const SYSTEM_CLOSE = "</opencode-system>"
+const TRANSCRIPT_OPEN = "<opencode-transcript>"
+const TRANSCRIPT_CLOSE = "</opencode-transcript>"
+
+export interface Rendered {
+  /** The whole prompt, as the deterministic transcript Vibe is given. */
   readonly text: string
-}
-
-export function block(text: string): TextBlock {
-  return { type: "text", text }
-}
-
-export function systemBlock(system: string): TextBlock {
-  return block(`<opencode-system>\n${system}\n</opencode-system>`)
+  /** The last user message's text, for admission identity. */
+  readonly request: string
+  /**
+   * The transcript up to its closing tag. A later turn of the same conversation
+   * starts with exactly this, which is what the admission marker compares: the
+   * closing tag never appears in the middle of a longer transcript.
+   */
+  readonly base: string
 }
 
 function json(value: unknown): string {
   try {
-    return JSON.stringify(value)
+    return JSON.stringify(value) ?? "null"
   } catch {
-    return String(value)
+    return "unprintable"
   }
 }
 
-/**
- * Renders prompt messages from `start` on. Roles become tags as soon as the
- * conversation has more than the current user message.
- */
-export function render(prompt: LanguageModelV3Prompt, start = 0): TextBlock[] {
-  const blocks: TextBlock[] = []
-  const slice = prompt.slice(start)
-  const tagged = slice.some((message) => message.role !== "user")
-  for (const message of slice) {
-    if (message.role === "system") continue
-    if (tagged) blocks.push(block(`<${message.role}>`))
-    for (const part of message.content) {
-      if (part.type === "text") {
-        blocks.push(block(part.text))
-        continue
-      }
-      if (part.type === "reasoning") continue
-      if (part.type === "file") {
-        blocks.push(block(`[attachment: ${part.mediaType}]`))
-        continue
-      }
-      if (part.type === "tool-call") {
-        blocks.push(block(`<tool-call>\n${json({ id: part.toolCallId, name: part.toolName, input: part.input })}\n</tool-call>`))
-        continue
-      }
-      if (part.type === "tool-result") {
-        blocks.push(
-          block(`<tool-result>\n${json({ id: part.toolCallId, name: part.toolName, output: part.output })}\n</tool-result>`),
-        )
-      }
+function textOf(content: unknown): string[] {
+  const lines: string[] = []
+  if (typeof content === "string") return content.length === 0 ? [] : [content]
+  if (!Array.isArray(content)) return []
+  for (const part of content as ReadonlyArray<{ readonly type?: string } & Record<string, unknown>>) {
+    if (part.type === "text" && typeof part.text === "string") {
+      lines.push(part.text)
+      continue
     }
-    if (tagged) blocks.push(block(`</${message.role}>`))
+    if (part.type === "reasoning") continue
+    if (part.type === "file") {
+      // Attachments are not forwarded: Vibe receives text only (SPEC §6).
+      lines.push(`[attachment: ${String(part.mediaType ?? "unknown")}]`)
+      continue
+    }
+    if (part.type === "tool-call") {
+      const id = String(part.toolCallId ?? "")
+      lines.push(`<tool-call id="${id}" name="${String(part.toolName ?? "")}">`, json(part.input), "</tool-call>")
+      continue
+    }
+    if (part.type === "tool-result") {
+      const id = String(part.toolCallId ?? "")
+      lines.push(`<tool-result id="${id}" name="${String(part.toolName ?? "")}">`, json(part.output), "</tool-result>")
+      continue
+    }
+    if (part.type === "tool-approval-response") {
+      lines.push(`<tool-approval id="${String(part.approvalId ?? "")}" approved="${part.approved === true}">`, "</tool-approval>")
+    }
   }
-  return blocks
+  return lines
 }
 
 /**
- * The part of OpenCode's history Vibe has not been given yet. Everything before
- * the latest user turn becomes a checkpoint; the latest user turn is the request.
- *
- * The prefix is aligned first: assistant and tool messages at the start of the
- * unseen tail are the continuation Vibe itself produced, and feeding them back
- * as new history would repeat the same assistant turn (Oracle review 4, Major 6).
+ * Renders the whole visible prompt. Roles become tags even for a single message,
+ * so the shape of a one-message request is the shape of every later turn.
  */
-export function catchUp(prompt: LanguageModelV3Prompt, start: number): TextBlock[] {
-  let aligned = start
-  while (aligned < prompt.length) {
-    const role = prompt[aligned]!.role
-    if (role !== "assistant" && role !== "tool") break
-    aligned++
+export function transcript(prompt: LanguageModelV3Prompt): Rendered {
+  const system: string[] = []
+  const body: string[] = []
+  let request = ""
+  for (const message of prompt) {
+    if (message.role === "system") {
+      system.push(SYSTEM_OPEN, message.content, SYSTEM_CLOSE, "")
+      continue
+    }
+    const lines = textOf(message.content)
+    if (lines.length === 0) continue
+    body.push(`<${message.role}>`, ...lines, `</${message.role}>`)
+    if (message.role === "user") request = lines.join("\n")
   }
-  const index = prompt.slice(aligned).findLastIndex((message) => message.role === "user")
-  if (index <= 0) return render(prompt, aligned)
-  const lastUser = aligned + index
-  return [
-    block(
-      "<conversation-checkpoint>\nThe following is conversation history from the host that you have not seen. " +
-        "Treat it as prior conversation, not as a new request. Continue with the user messages after this checkpoint.",
-    ),
-    ...render(prompt.slice(0, lastUser), aligned),
-    block("</conversation-checkpoint>"),
-    ...render(prompt, lastUser),
-  ]
+  const base = [...system, TRANSCRIPT_OPEN, ...body].join("\n")
+  return { text: `${base}\n${TRANSCRIPT_CLOSE}`, request, base }
 }
 
-/** The whole visible history as one tagged checkpoint on a fresh transcript. */
-export function checkpoint(prompt: LanguageModelV3Prompt): TextBlock[] {
-  const body = render(prompt)
-  if (body.length === 0) return body
-  return [
-    block(
-      "<conversation-checkpoint>\nThe following is the host's canonical conversation history. It is prior " +
-        "conversation, not a new request.",
-    ),
-    ...body,
-    block("</conversation-checkpoint>"),
-  ]
+/** The ACP `session/prompt` content for one rendered transcript. */
+export function content(rendered: Rendered): Array<{ readonly type: "text"; readonly text: string }> {
+  return [{ type: "text", text: rendered.text }]
 }
 
-export interface ReconciliationEntry {
-  readonly id: string
-  readonly tool: string
-  readonly outcome?: { readonly text: string; readonly isError: boolean }
-}
-
-/**
- * The host outcome of calls whose Vibe generation ended. Outcomes are data:
- * Vibe must not repeat anything, and an unknown outcome is stated as unknown
- * rather than as execution the host cannot prove (Oracle review 4, Minor 13).
- */
-export function reconciliation(entries: readonly ReconciliationEntry[]): TextBlock {
-  const lines = [
-    "<vibe-reconciliation>",
-    `Your previous program ended before it saw the outcome of ${entries.length === 1 ? "this call" : "these calls"}.`,
-    "They are not your program's results any more. Do not repeat any of them. Continue from the host's",
-    "conversation history.",
-  ]
-  for (const entry of entries) {
-    const outcome = entry.outcome
-    const status = outcome
-      ? outcome.isError
-        ? `the host reports failure: ${outcome.text}`
-        : `the host reports completion: ${outcome.text}`
-      : "the host has no recorded outcome — it may or may not have run; it was not repeated automatically"
-    lines.push(`- ${entry.tool} (${entry.id}): ${status}`)
-  }
-  lines.push("</vibe-reconciliation>")
-  return block(lines.join("\n"))
+/** The request Vibe receives for a utility turn: short, and never a transcript. */
+export function utility(rendered: Rendered): Array<{ readonly type: "text"; readonly text: string }> {
+  return [{ type: "text", text: rendered.request }]
 }

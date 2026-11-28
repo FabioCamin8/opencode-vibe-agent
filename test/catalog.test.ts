@@ -1,126 +1,88 @@
-// Dynamic catalog discovery (SPEC §6): model ids come from Vibe, never from
-// this repository, and variants are exactly the thinking levels it advertises.
+// Discovery (SPEC §3, §9.8).
+//
+// One throwaway session in an empty directory, with the utility profile, the
+// same generated-home and credential checks as a turn, and a contained child.
+// Nothing here infers: the ids and thinking levels are what Vibe advertises.
 
 import { describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, readFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { discover, ids } from "../src/catalog.ts"
+import { DiscoveryRefused, discover, ids, type CatalogModel } from "../src/catalog.ts"
+import { ContainmentError } from "../src/runtime/process.ts"
+import { UTILITY_TOOL } from "../src/config.ts"
 import { AGENT } from "./lib/harness.ts"
 
-function script(models: unknown, extra: Record<string, unknown> = {}) {
+const MODELS = [
+  { id: "deepseek-v4-1-flash-1017", name: "DeepSeek V4.1 Flash", thinking: ["off", "low", "high", "max"] },
+  { id: "zai-glm-5-3-flash", name: "GLM 5.3 Flash", thinking: ["low", "high", "max"] },
+]
+
+function fixture(script: unknown): { root: string; args: string[]; stateDir: string } {
   const dir = mkdtempSync(join(tmpdir(), "vibe-catalog-"))
-  const path = join(dir, "script.json")
-  const log = join(dir, "fake.jsonl")
-  mkdirSync(join(dir, "cwd"), { recursive: true })
-  Bun.write(path, JSON.stringify({ models, ...extra }))
-  return { dir, path, log }
-}
-
-function entries(log: string, event: string): Array<Record<string, unknown>> {
-  let text = ""
-  try {
-    text = readFileSync(log, "utf8")
-  } catch {
-    return []
-  }
-  return text
-    .split("\n")
-    .filter((line) => line.trim().length > 0)
-    .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((entry) => entry.ev === event)
-}
-
-async function waitFor<T>(probe: () => T | undefined, timeoutMs = 10_000): Promise<T> {
-  const start = Date.now()
-  for (;;) {
-    const value = probe()
-    if (value !== undefined) return value
-    if (Date.now() - start > timeoutMs) throw new Error("waitFor timed out")
-    await new Promise((resolve) => setTimeout(resolve, 10))
+  const scriptPath = join(dir, "script.json")
+  const logPath = join(dir, "fake.jsonl")
+  writeFileSync(scriptPath, JSON.stringify(script), "utf8")
+  writeFileSync(logPath, "", "utf8")
+  return {
+    root: join(dir, "data"),
+    stateDir: dir,
+    args: [AGENT, scriptPath, logPath, dir],
   }
 }
 
-describe("catalog", () => {
-  test(
-    "discovers every advertised model and its thinking levels",
-    async () => {
-      const { dir, path, log } = script(
-        [
-          { id: "devstral-small", name: "Devstral Small", thinking: ["low", "medium", "high"] },
-          { id: "mistral-large", name: "Mistral Large" },
-        ],
-        { initialModels: ["devstral-small"] },
-      )
-      const catalog = await discover({
-        binary: process.execPath,
-        args: [AGENT, path, log, dir],
-        home: join(dir, "home"),
-        root: dir,
-        cwd: join(dir, "cwd"),
-        env: { ...process.env, HOME: dir, USERPROFILE: dir },
-        log: () => {},
-      })
+describe("discover", () => {
+  test("it reports the ids and thinking levels Vibe advertises", async () => {
+    const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+    const catalog: CatalogModel[] = await discover({
+      binary: process.execPath,
+      args: f.args,
+      root: f.root,
+      env: process.env,
+    })
+    expect(ids(catalog)).toEqual(MODELS.map((model) => model.id))
+    expect(catalog[0]!.thinking).toEqual(["off", "low", "high", "max"])
+    expect(catalog[1]!.name).toBe("GLM 5.3 Flash")
+    // The model ids are never hardcoded: they came from the fake's advertisement.
+    expect(catalog.map((model) => model.id)).not.toContain("test-model")
+  })
 
-      expect(ids(catalog)).toEqual(["devstral-small", "mistral-large"])
-      expect(catalog[0]).toEqual({
-        id: "devstral-small",
-        name: "Devstral Small",
-        thinking: ["low", "medium", "high"],
-      })
-      // A model that advertises no levels has no variants.
-      expect(catalog[1]!.thinking).toEqual([])
-    },
-    30_000,
-  )
+  test("the discovery child gets the utility profile and a generated home", async () => {
+    const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+    await discover({ binary: process.execPath, args: f.args, root: f.root, env: process.env })
+    const env = JSON.parse(readFileSync(join(f.stateDir, "child-env.json"), "utf8")) as Record<string, string>
+    expect(JSON.parse(env.VIBE_ENABLED_TOOLS!)).toEqual([UTILITY_TOOL])
+    expect(JSON.parse(env.VIBE_TOOLS!).read_file.permission).toBe("never")
+    expect(env.VIBE_HOME).toBe(join(f.root, "discovery"))
+    expect(existsSync(join(f.root, "discovery", "config.toml"))).toBe(true)
+  })
 
-  test(
-    "variants are exactly what Vibe advertises, not a fixed list",
-    async () => {
-      const { dir, path, log } = script([{ id: "plain", name: "Plain" }])
-      const catalog = await discover({
+  test("a discovery child that cannot be contained is refused", async () => {
+    const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+    await expect(
+      discover({
         binary: process.execPath,
-        args: [AGENT, path, log, dir],
-        home: join(dir, "home"),
-        root: dir,
-        cwd: join(dir, "cwd"),
-        env: { ...process.env, HOME: dir, USERPROFILE: dir },
-        log: () => {},
-      })
-      expect(catalog).toHaveLength(1)
-      expect(catalog[0]!.thinking).toEqual([])
-    },
-    30_000,
-  )
+        args: f.args,
+        root: f.root,
+        env: process.env,
+        seam: { contain: null },
+      }),
+    ).rejects.toThrow(ContainmentError)
+  })
 
-  test(
-    "a stopped discovery closes a starting child instead of waiting for it",
-    async () => {
-      const { dir, path, log } = script([{ id: "slow", name: "Slow" }], { stallInitializeMs: 60_000 })
-      const controller = new AbortController()
-      const running = discover({
-        binary: process.execPath,
-        args: [AGENT, path, log, dir],
-        home: join(dir, "home"),
-        root: dir,
-        cwd: join(dir, "cwd"),
-        env: { ...process.env, HOME: dir, USERPROFILE: dir },
-        log: () => {},
-        signal: controller.signal,
-      })
-      await waitFor(
-        () => (entries(log, "recv").some((entry) => entry.method === "initialize") ? true : undefined),
-        30_000,
-      )
-      const started = Date.now()
-      controller.abort()
-      await expect(running).rejects.toThrow(/discovery was stopped/)
-      // Teardown is a close of the starting child, not a wait for its handshake.
-      expect(Date.now() - started).toBeLessThan(20_000)
-      await waitFor(() => (entries(log, "stdin-eof").length > 0 ? true : undefined), 30_000)
-      // Nothing was discovered: no session was ever created.
-      expect(entries(log, "session-new")).toHaveLength(0)
-    },
-    90_000,
-  )
+  test("an already-aborted discovery does not run", async () => {
+    const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+    const error = await discover({
+      binary: process.execPath,
+      args: f.args,
+      root: f.root,
+      env: process.env,
+      signal: AbortSignal.abort(),
+    }).then(
+      () => undefined,
+      (cause: unknown) => cause,
+    )
+    expect(error).toBeInstanceOf(DiscoveryRefused)
+    expect(String((error as Error).message)).toContain("stopped")
+  })
 })

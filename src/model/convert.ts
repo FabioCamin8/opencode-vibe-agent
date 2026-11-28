@@ -1,19 +1,25 @@
-// ACP turn events → AI SDK v3 stream parts (SPEC §9).
+// Turn events → AI SDK v3 stream parts (SPEC §3.2, §9).
 //
-// Text and reasoning stream as they arrive; bridge invocations become tool-call
-// parts with OpenCode's exact tool name and a JSON-string input; usage is
-// reported per step as a delta against the snapshot at step start.
+// Text and reasoning stream as they arrive. A Vibe tool call becomes one
+// provider-executed `tool-call` part the first time its id and input are known,
+// and one `tool-result` or error when it reaches a terminal state; the call
+// tracker in `acp/turn.ts` owns that bookkeeping. Usage is Vibe's own, passed
+// through, and a missing usage stays missing rather than becoming zero.
 
 import type { LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider"
 
-export type FinishReason = "stop" | "length" | "tool-calls" | "other"
+export type FinishReason = "stop" | "length" | "other"
 
 export type TurnEvent =
   | { readonly type: "text"; readonly text: string }
   | { readonly type: "reasoning"; readonly text: string }
+  | { readonly type: "tool-call"; readonly id: string; readonly tool: string; readonly input: unknown }
   | {
-      readonly type: "tool-calls"
-      readonly calls: ReadonlyArray<{ readonly id: string; readonly tool: string; readonly input: unknown }>
+      readonly type: "tool-result"
+      readonly id: string
+      readonly tool: string
+      readonly text: string
+      readonly isError: boolean
     }
   | { readonly type: "usage"; readonly usage: LanguageModelV3Usage }
   | { readonly type: "finish"; readonly reason: FinishReason; readonly raw: string | undefined }
@@ -45,7 +51,7 @@ export function make(): (event: TurnEvent) => LanguageModelV3StreamPart[] {
   }
 
   return (event) => {
-    if (finished && event.type !== "finish") return []
+    if (finished) return []
     switch (event.type) {
       case "text": {
         if (event.text.length === 0) return []
@@ -59,83 +65,109 @@ export function make(): (event: TurnEvent) => LanguageModelV3StreamPart[] {
         parts.push({ type: "reasoning-delta", id: block!.id, delta: event.text })
         return parts
       }
-      case "tool-calls": {
-        const parts = close()
-        for (const call of event.calls) {
-          parts.push({
+      case "tool-call": {
+        // The host must not execute this: Vibe did, under OpenCode's approval.
+        return [
+          ...close(),
+          {
             type: "tool-call",
-            toolCallId: call.id,
-            toolName: call.tool,
-            input: JSON.stringify(call.input ?? {}),
-          })
-        }
-        return parts
+            toolCallId: event.id,
+            toolName: event.tool,
+            input: JSON.stringify(event.input ?? {}),
+            providerExecuted: true,
+          },
+        ]
+      }
+      case "tool-result": {
+        return [
+          ...close(),
+          {
+            type: "tool-result",
+            toolCallId: event.id,
+            toolName: event.tool,
+            result: event.text,
+            isError: event.isError,
+          },
+        ]
       }
       case "usage": {
         usage = event.usage
         return []
       }
       case "finish": {
-        if (finished) return []
         finished = true
-        const parts = close()
-        parts.push({
-          type: "finish",
-          finishReason: { unified: event.reason, raw: event.raw },
-          usage,
-        })
-        return parts
+        return [...close(), { type: "finish", finishReason: { unified: event.reason, raw: event.raw }, usage }]
       }
     }
   }
 }
 
-export interface UsageSnapshot {
-  /** Undefined means Vibe did not report the field; it never becomes zero. */
+function number(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined
+}
+
+interface Counts {
   readonly input?: number
   readonly cached?: number
   readonly output?: number
-  readonly total?: number
 }
 
-export const ZERO: UsageSnapshot = {}
-
-/** Vibe reports session-cumulative usage; a step reports the difference. */
-export function delta(before: UsageSnapshot, after: UsageSnapshot): LanguageModelV3Usage {
-  const diff = (from: number | undefined, to: number | undefined): number | undefined => {
-    if (to === undefined) return undefined
-    if (from === undefined) return to
-    return Math.max(0, to - from)
-  }
-  const input = diff(before.input, after.input)
-  const cached = diff(before.cached, after.cached)
+function toUsage(counts: Counts): LanguageModelV3Usage {
   return {
     inputTokens: {
-      total: input,
-      noCache: input === undefined || cached === undefined ? undefined : Math.max(0, input - cached),
-      cacheRead: cached,
+      total: counts.input,
+      // A cache read is a subset of the prompt; without both numbers the split
+      // is unknown and stays unknown.
+      noCache: counts.input === undefined || counts.cached === undefined ? undefined : Math.max(0, counts.input - counts.cached),
+      cacheRead: counts.cached,
       cacheWrite: undefined,
     },
-    // Vibe reports one output count. Labelling all of it `text` would be a
-    // claim about a split it never made, so only the total is reported.
-    outputTokens: { total: diff(before.output, after.output), text: undefined, reasoning: undefined },
+    // Vibe reports one output count. Labelling all of it `text` would be a claim
+    // about a split it never made, so only the total is reported.
+    outputTokens: { total: counts.output, text: undefined, reasoning: undefined },
   }
 }
 
 /**
- * Reads `usage_update` (top level + `_meta`) and `PromptResponse.usage`.
- * Unknown fields stay undefined (Oracle review 4, Major 9).
+ * `PromptResponse.usage` (P2: `{inputTokens, outputTokens, totalTokens}`, with
+ * `cachedReadTokens` absent when zero). `undefined` when nothing was reported.
  */
-export function readUsage(update: Record<string, unknown>): UsageSnapshot | undefined {
+export function usageFromResponse(value: unknown): LanguageModelV3Usage | undefined {
+  if (!value || typeof value !== "object") return undefined
+  const usage = value as Record<string, unknown>
+  const counts: Counts = {
+    ...(number(usage.inputTokens) === undefined ? {} : { input: number(usage.inputTokens) }),
+    ...(number(usage.cachedReadTokens) === undefined ? {} : { cached: number(usage.cachedReadTokens) }),
+    ...(number(usage.outputTokens) === undefined ? {} : { output: number(usage.outputTokens) }),
+  }
+  return counts.input === undefined && counts.output === undefined && counts.cached === undefined
+    ? undefined
+    : toUsage(counts)
+}
+
+/**
+ * A `usage_update` notification, whose `_meta` carries the token counts (P2).
+ * Only used as a fallback when the prompt response reported nothing.
+ */
+export function usageFromUpdate(update: Record<string, unknown>): LanguageModelV3Usage | undefined {
   const meta = (update._meta ?? {}) as Record<string, unknown>
-  const number = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : undefined)
-  const prompt = number(meta.promptTokens) ?? number(update.used)
-  const completion = number(meta.completionTokens)
-  if (prompt === undefined && completion === undefined) return undefined
-  return {
-    ...(prompt === undefined ? {} : { input: prompt }),
+  const counts: Counts = {
+    ...(number(meta.promptTokens) === undefined ? {} : { input: number(meta.promptTokens) }),
     ...(number(meta.cachedTokens) === undefined ? {} : { cached: number(meta.cachedTokens) }),
-    ...(completion === undefined ? {} : { output: completion }),
-    ...(number(meta.totalTokens) === undefined ? {} : { total: number(meta.totalTokens) }),
+    ...(number(meta.completionTokens) === undefined ? {} : { output: number(meta.completionTokens) }),
+  }
+  if (counts.input === undefined && counts.output === undefined) return undefined
+  return toUsage(counts)
+}
+
+/** Vibe's `stopReason` in the AI SDK's vocabulary. */
+export function finishReason(stopReason: string | undefined): FinishReason {
+  switch (stopReason) {
+    case "end_turn":
+      return "stop"
+    case "max_tokens":
+      return "length"
+    default:
+      return "other"
   }
 }

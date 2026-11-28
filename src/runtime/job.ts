@@ -1,20 +1,20 @@
-// Windows Job Object containment for one spawned child tree (SPEC §11).
+// Windows Job Object containment for one spawned child tree (SPEC §3.3, §9.8).
 //
 // A parent-chain enumeration cannot prove that a tree is empty: a grandchild
 // whose intermediate parent already exited is invisible, a child spawned after
 // the snapshot is missed, and a recorded pid can be reused by an unrelated
-// process. The preferred ownership model is therefore a Job Object: one per
-// child, created and assigned synchronously right after the spawn and before the
-// first stdin write, with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so that even a
-// hard exit of this process takes the tree with it (Oracle re-check 2,
-// Blocker 1).
+// process. Ownership is therefore a Job Object: one per child, created and
+// assigned synchronously right after the spawn and before the first stdin byte,
+// with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so that even a hard exit of the host
+// takes the tree with it.
 //
-// Everything here is best effort. `bun:ffi`, `CreateJobObjectW` or the
-// assignment can be unavailable, and then the caller falls back to enumeration
-// and reports an *unconfirmed* teardown instead of claiming containment.
-
-import { existsSync, lstatSync } from "node:fs"
-import { isAbsolute, join } from "node:path"
+// The handle is created with no `SECURITY_ATTRIBUTES`, so it is not inherited,
+// and neither breakaway flag is set, so a member cannot leave the job.
+//
+// Everything here can fail: `bun:ffi`, `CreateJobObjectW` or the assignment can
+// be unavailable, and a parent job can forbid a nested one. `contain` then
+// returns `undefined` and the caller refuses to run the child at all. There is
+// no second containment path.
 
 /** One job object: the whole tree this child started. */
 export interface Job {
@@ -54,7 +54,6 @@ interface Binding {
   ) => number
   readonly OpenProcess: (access: number, inherit: number, pid: number) => number
   readonly CloseHandle: (handle: number) => number
-  readonly GetSystemDirectoryW: (buffer: ArrayBuffer, size: number) => number
 }
 
 let binding: Binding | null | undefined
@@ -67,8 +66,8 @@ function kernel32(): Binding | null {
     return binding
   }
   try {
-    // The import is resolved lazily so a runtime without `bun:ffi` (or a
-    // platform without this DLL) simply reports "no containment available".
+    // Resolved lazily so a runtime without `bun:ffi` (or a platform without this
+    // DLL) reports "no containment available" instead of failing to import.
     const { dlopen, FFIType } = require("bun:ffi") as typeof import("bun:ffi")
     const library = dlopen("kernel32.dll", {
       CreateJobObjectW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.ptr },
@@ -84,7 +83,6 @@ function kernel32(): Binding | null {
       },
       OpenProcess: { args: [FFIType.u32, FFIType.i32, FFIType.u32], returns: FFIType.ptr },
       CloseHandle: { args: [FFIType.ptr], returns: FFIType.i32 },
-      GetSystemDirectoryW: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.u32 },
     })
     binding = library.symbols as unknown as Binding
   } catch {
@@ -93,9 +91,10 @@ function kernel32(): Binding | null {
   return binding
 }
 
-/** Test-only reset: the loaded library is cached for the process lifetime. */
-export function __resetForTests(): void {
-  binding = undefined
+/** Whether this build has a usable containment path at all. */
+export function available(): boolean {
+  if (process.platform !== "win32") return true
+  return kernel32() !== null
 }
 
 /**
@@ -160,35 +159,4 @@ export function contain(pid: number | undefined): Job | undefined {
     return undefined
   }
   return job
-}
-
-/**
- * The canonical system directory (`%SystemRoot%\System32`), never a name
- * resolved through `PATH`. The environment value is used only after it is
- * validated as an absolute existing directory; `GetSystemDirectoryW` is the
- * fallback. `undefined` means no trusted system directory is available, and a
- * caller that needs a system tool must report an unconfirmed teardown.
- */
-export function systemDirectory(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  for (const name of ["SystemRoot", "windir"]) {
-    const root = env[name]
-    if (!root || !isAbsolute(root)) continue
-    try {
-      if (!lstatSync(root).isDirectory()) continue
-    } catch {
-      continue
-    }
-    const system = join(root, "System32")
-    if (existsSync(system)) return system
-  }
-  const api = kernel32()
-  if (api === null) return undefined
-  const buffer = new ArrayBuffer(2 * 260)
-  const length = api.GetSystemDirectoryW(buffer, 260)
-  if (length <= 0) return undefined
-  const units = new Uint16Array(buffer, 0, Math.min(length, 260))
-  let text = ""
-  for (const unit of units) text += String.fromCharCode(unit)
-  const directory = text.replace(/\0+$/, "")
-  return isAbsolute(directory) && existsSync(directory) ? directory : undefined
 }

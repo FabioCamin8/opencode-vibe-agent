@@ -1,16 +1,21 @@
-// Dynamic model and thinking discovery (SPEC §6).
+// Dynamic model and thinking discovery (SPEC §3, §9.8).
 //
-// A dedicated `discovery` home runs one throwaway session in an empty directory:
+// A dedicated generated home runs one throwaway session in an empty directory:
 // `session/new`, one `set_config_option(model)` to make Vibe load the remote
 // catalog, then per model its advertised thinking levels. Model ids are never
-// hardcoded here.
+// hardcoded here, and no inference happens: the catalogue is what Vibe offers.
+//
+// The launch path is the turn's, not a second one: the same generated home, the
+// same environment policy, the same credential-origin check and the same
+// contained child. A discovery child that cannot be contained is refused exactly
+// as a turn's is.
 
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { AcpClient, type ConfigOption } from "./acp/client.ts"
-import { childEnv, prepare } from "./runtime/home.ts"
-import type { Log } from "./log.ts"
+import { childEnv, credentialMode, homePath, prepare } from "./runtime/home.ts"
+import type { SpawnSeam } from "./runtime/process.ts"
 
 export interface CatalogModel {
   readonly id: string
@@ -22,85 +27,74 @@ export interface CatalogModel {
 export interface DiscoverInput {
   readonly binary: string
   readonly args?: readonly string[]
-  /** The plugin-owned discovery home; `root` is the data root it must sit in. */
-  readonly home: string
+  /** The plugin's data root; the generated discovery home sits strictly inside. */
   readonly root: string
-  readonly cwd?: string
   readonly env: NodeJS.ProcessEnv
-  readonly log: Log
-  /** The setup that owns the discovery child. */
-  readonly owner?: string
+  readonly seam?: SpawnSeam
   /** Teardown: a starting discovery child is closed instead of awaited. */
   readonly signal?: AbortSignal
 }
 
-export async function discover(input: DiscoverInput): Promise<CatalogModel[]> {
-  const cwd = input.cwd ?? mkdtempSync(join(tmpdir(), "vibe-agent-discovery-"))
-  const stop = input.signal
-  const until = <T,>(value: Promise<T>): Promise<T> => {
-    if (!stop) return value
-    if (stop.aborted) return Promise.reject(new Error("vibe-agent: discovery was stopped"))
-    return new Promise<T>((resolve, reject) => {
-      const listener = () => reject(new Error("vibe-agent: discovery was stopped"))
-      stop.addEventListener("abort", listener, { once: true })
-      void value.then(
-        (result) => {
-          stop.removeEventListener("abort", listener)
-          resolve(result)
-        },
-        (error: unknown) => {
-          stop.removeEventListener("abort", listener)
-          reject(error instanceof Error ? error : new Error(String(error)))
-        },
-      )
-    })
+export class DiscoveryRefused extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "DiscoveryRefused"
   }
-  if (stop?.aborted) throw new Error("vibe-agent: discovery was stopped")
-  await until(prepare({ home: input.home, root: input.root, remotes: [], log: input.log }))
-  if (stop?.aborted) throw new Error("vibe-agent: discovery was stopped")
-  const client = AcpClient.start({
-    binary: input.binary,
-    ...(input.args ? { args: input.args } : {}),
-    ...(input.owner === undefined ? {} : { owner: input.owner }),
-    cwd,
-    env: childEnv(input.env, input.home),
-    log: input.log,
-    onUpdate: () => {},
-  })
-  // Teardown closes a starting client instead of waiting for its handshake.
-  const onAbort = () => {
-    void client.close().catch(() => {})
-  }
-  stop?.addEventListener("abort", onAbort, { once: true })
-  try {
-    await until(client.initialize())
-    const session = await until(client.newSession({ cwd, mcpServers: [] }))
-    let options = session.configOptions ?? []
-    let models = selectValues(options, "model")
-    if (models.length === 0) return []
-    // The first advertisement can predate the remote catalog; one write loads it.
-    const loaded = await until(client.setConfigOption(session.sessionId, "model", models[0]!))
-    options = loaded.configOptions ?? options
-    const refreshed = selectValues(options, "model")
-    if (refreshed.length > 0) models = refreshed
+}
 
-    const catalog: CatalogModel[] = []
-    let current = options
-    for (const id of models) {
-      if (id !== currentModel(current)) {
-        const response = await until(client.setConfigOption(session.sessionId, "model", id))
-        current = response.configOptions ?? current
-      }
-      const name = optionValueName(current, "model", id) ?? id
-      const thinking = selectValues(current, "thinking")
-      catalog.push({ id, name, thinking })
+export async function discover(input: DiscoverInput): Promise<CatalogModel[]> {
+  const cwd = mkdtempSync(join(tmpdir(), "vibe-agent-discovery-"))
+  const home = homePath(input.root, "discovery")
+  try {
+    await prepare({ root: input.root, home, utility: true })
+    const env = childEnv({ base: input.env, home, utility: true })
+    const credential = credentialMode(env)
+    if ("refused" in credential) throw new DiscoveryRefused(credential.refused)
+
+    const client = AcpClient.start({
+      binary: input.binary,
+      ...(input.args ? { args: input.args } : {}),
+      ...(input.seam ? { seam: input.seam } : {}),
+      cwd,
+      env,
+      onUpdate: () => {},
+      // Discovery never prompts, so nothing may ever be approved here.
+      onPermission: async () => "cancelled",
+    })
+    const onAbort = () => {
+      void client.close().catch(() => {})
     }
-    input.log("info", "catalog.discovered", { models: catalog.map((model) => model.id) })
-    return catalog
+    input.signal?.addEventListener("abort", onAbort, { once: true })
+    try {
+      if (input.signal?.aborted) throw new DiscoveryRefused("vibe-agent: discovery was stopped")
+      await client.initialize()
+      const session = await client.newSession(cwd)
+      let options = session.configOptions ?? []
+      let models = selectValues(options, "model")
+      if (models.length === 0) return []
+      // The first advertisement can predate the remote catalog; one write loads it.
+      const loaded = await client.setConfigOption(session.sessionId, "model", models[0]!)
+      options = loaded.configOptions ?? options
+      const refreshed = selectValues(options, "model")
+      if (refreshed.length > 0) models = refreshed
+
+      const catalog: CatalogModel[] = []
+      let current = options
+      for (const id of models) {
+        if (id !== currentModel(current)) {
+          const response = await client.setConfigOption(session.sessionId, "model", id)
+          current = response.configOptions ?? current
+        }
+        const name = optionValueName(current, "model", id) ?? id
+        catalog.push({ id, name, thinking: selectValues(current, "thinking") })
+      }
+      return catalog
+    } finally {
+      input.signal?.removeEventListener("abort", onAbort)
+      await client.close().catch(() => ({ confirmed: false }))
+    }
   } finally {
-    stop?.removeEventListener("abort", onAbort)
-    await client.close().catch(() => {})
-    if (!input.cwd) rmSync(cwd, { recursive: true, force: true })
+    rmSync(cwd, { recursive: true, force: true })
   }
 }
 
@@ -128,7 +122,7 @@ function currentModel(options: readonly ConfigOption[]): string | undefined {
   return typeof found?.currentValue === "string" ? found.currentValue : undefined
 }
 
-/** Model ids of a cached catalog, used to keep the picker stable between runs. */
+/** Model ids of a catalog, used to keep the picker stable between runs. */
 export function ids(catalog: readonly CatalogModel[]): string[] {
   return catalog.map((model) => model.id)
 }

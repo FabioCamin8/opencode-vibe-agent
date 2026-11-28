@@ -1,8 +1,8 @@
-// Shared identifiers and wire constants for the vibe-agent provider.
+// Shared identifiers and constants for the Vibe Worker Provider (SPEC v0.4 §3, §9).
 //
-// SPEC §3–§9. The provider is registered under PROVIDER_ID and its models are
-// served by an installed `vibe-acp`; the package name only has to satisfy the
-// `aisdk:` routing rule, it is never resolved from npm (research A §4.3, K Q1).
+// The provider is registered under PROVIDER_ID, and each of its models is served
+// by an installed `vibe-acp`; the package name only has to satisfy the `aisdk:`
+// routing rule, it is never resolved from npm (research A §4.3, K Q1).
 
 export const PLUGIN_ID = "opencode.vibe-agent"
 export const PROVIDER_ID = "vibe-agent"
@@ -11,11 +11,16 @@ export const PACKAGE_NAME = "opencode-vibe-agent"
 /** `Provider.Info.package`; core strips the prefix before the `sdk` hook sees it. */
 export const PROVIDER_PACKAGE = `aisdk:${PACKAGE_NAME}`
 
+/** Honest client identity: Vibe reports it upstream, so it is never spoofed. */
 export const CLIENT_INFO = { name: "opencode-vibe-agent", version: "0.1.0" } as const
 
-/** Request kind header, mirroring claude-agent's private convention (research A §4.2, K Q2). */
+/**
+ * Provider-scoped request headers. `kind` and `agent` are the public
+ * `model.request` handoff (SPEC §9.6); the session id is set by core itself.
+ * All three are validated on ingress and bound to the turn.
+ */
 export const KIND_HEADER = "x-opencode-vibe-agent-kind"
-/** Set by core itself (research A §5.3). */
+export const AGENT_HEADER = "x-opencode-vibe-agent-agent"
 export const SESSION_HEADER = "x-opencode-session-id"
 
 export type SessionKind = "primary" | "compaction" | "title" | "generate"
@@ -32,57 +37,78 @@ export function parseKind(value: string | undefined): SessionKind | undefined {
   }
 }
 
-/** Alias Vibe gives the bridge MCP server in `session/new`. */
-export const MCP_SERVER = "opencode"
-/** Prefix Vibe puts in front of every MCP tool name to form its display name. */
-export const TOOL_PREFIX = "opencode_"
-/** Route prefix Vibe reports in `_meta.tool_name` (P3: `mcp_opencode.slow`). */
-export const TOOL_ROUTE = `mcp_${MCP_SERVER}`
-export const TOOL_ROUTE_PREFIX = `${TOOL_ROUTE}.`
-
-/** Vibe-facing (display) name of a bridged OpenCode tool. */
-export function toolDisplayName(name: string): string {
-  return TOOL_PREFIX + name
+/** Only a primary request may run with a native tool catalogue (SPEC §3.1). */
+export function isPrimary(kind: SessionKind): boolean {
+  return kind === "primary"
 }
 
-/**
- * Vibe normalizes a server tool's display name to an identifier before it keys
- * the permission table, so the MCP name itself stays identifier-safe. OpenCode
- * tool names are already snake_case; anything else is folded to `_` here so the
- * map back to the exact name stays reversible.
- */
-export function mcpToolName(name: string): string {
-  const safe = name.replace(/[^A-Za-z0-9_-]/g, "_")
-  return safe.length > 0 ? safe : "tool"
-}
-
-/** Storage keys. `PluginHost.storage` namespaces them per plugin (research K Q1). */
+/** Storage keys. `PluginHost.storage` namespaces them per plugin. */
 export const STORAGE_CATALOG = "models"
-export const STORAGE_RECORD_PREFIX = "sessions/"
+export const STORAGE_ADMISSION = "admission/"
 
-/** `system_prompt_id` and the generated prompt file that must exist for it. */
-export const SYSTEM_PROMPT_ID = "opencode"
-
-/**
- * Vibe's own auto-compaction must never lead: OpenCode's compaction owns the
- * context (SPEC §5). "Highest allowed" is not published, and Vibe clamps an
- * out-of-range value to the model's own maximum with a warning, so a value above
- * every catalog context window is the safest reading (see the report).
- */
-export const AUTO_COMPACT_THRESHOLD = 2_000_000
+/** The approval mode every Vibe session is switched to before its prompt. */
+export const APPROVAL_MODE = "ask"
 
 /**
- * Rust builtins Vibe keeps model-visible but must refuse (research J Q1). Gate G5
- * (Vibe 3.1.4) saw exactly these five offered to the model, and each was refused
- * at call time with `approvalSource: never`, also through `run_typescript`
- * (`file_system.*`). `skill` was refused without an entry. It is listed so the
- * denial does not rest on an unconfigured default.
+ * The positive native catalogue (SPEC §9.2). Vibe keeps every other Rust
+ * builtin visible to the model, so this list and the `never` pins are both
+ * needed: the list decides what is offered, the pins decide what can act.
  */
-export const DENIED_NATIVE_TOOLS = ["bash", "read_file", "write_file", "edit", "skill"] as const
+export const ENABLED_TOOLS = ["read_file", "write_file", "edit"] as const
 
-/** Reply for a bridge call whose tool is gone (claude-agent behaviour). */
-export const GONE_TOOL_MESSAGE = "This tool is no longer available."
-/** Reply for an id whose OpenCode outcome was never recorded (SPEC §7.2). */
-export const UNKNOWN_OUTCOME_MESSAGE = "outcome unknown; not re-executed"
-/** Reply after OpenCode cancelled the turn (SPEC §7.7). */
-export const CANCELLED_MESSAGE = "Cancelled by user."
+/**
+ * The utility profile names one harmless entry that does not exist. An empty
+ * `enabled_tools` is the default and therefore not deny-all, so it is never
+ * used for a utility turn (SPEC §9.3).
+ */
+export const UTILITY_TOOL = "vibe_worker_utility_has_no_tool"
+
+/**
+ * Every route pinned to `permission = "never"`. Shell is disabled in v0.1.0
+ * unconditionally (§9.1), the provided/session/project routes are the ones the
+ * reviewer named in B1, and the programmatic surface belongs to them because a
+ * `run_typescript` program is one call that can reach any of them.
+ */
+export const DENIED_ROUTES = [
+  // Native and shell routes.
+  "bash",
+  "git_bash",
+  "powershell",
+  "grep",
+  "skill",
+  "web_fetch",
+  "web_search",
+  "task",
+  "ask_user_question",
+  "todo",
+  // The programmatic surface.
+  "search_tool_functions",
+  "run_typescript",
+  // Provided routes: session, project, worktree, goals, cron, scratchpad.
+  "unified_harness_scratchpad",
+  "cron",
+  "start_session",
+  "list_sessions",
+  "read_session",
+  "send_to_session",
+  "archive_sessions",
+  "restore_sessions",
+  "mark_sessions_seen",
+  "list_projects",
+  "move_to_project",
+  "enter_worktree",
+  "get_goal",
+  "create_goal",
+  "update_goal",
+] as const
+
+/** Provided routes are also published under Vibe's `vibe.<name>` group. */
+export const PROVIDED_GROUP = "vibe"
+
+/** File-tool allowlists stay empty; a non-empty one could lift a `never` pin. */
+export const SHELL_ROUTES = ["bash", "git_bash", "powershell"] as const
+
+/** The generated home is the only Vibe state this plugin owns (SPEC §4.4). */
+export const HOME_DIR = "vibe"
+/** Discovery gets its own generated home so it cannot rewrite a live turn's. */
+export const DISCOVERY_HOME_DIR = "discovery"

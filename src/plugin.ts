@@ -1,29 +1,33 @@
-// The OpenCode V2 plugin entry (SPEC §3).
+// The OpenCode V2 plugin entry (SPEC §3, §9.6).
 //
-// Registers provider `vibe-agent`, supplies its LanguageModelV3 through the
-// `aisdk` `sdk` hook, sets the request-kind header, flags tool errors for the
-// rebuilt history, disables OpenCode retries (as claude-agent does), and stops
-// every child it owns on dispose.
+// Authored against the public *Effect* plugin entry, because that is where the
+// interruptible permission assertion lives: `ctx.permission.assert` returns an
+// Effect, and the turn runs it as a fiber it can interrupt on abort, fencing,
+// disposal and session deletion (SPEC §9.5).
+//
+// What it registers: the provider and its models, the `aisdk` language model, the
+// `model.request` handoff that carries the effective agent and request kind to the
+// provider, the retry veto, `session.deleted`, and a dispose that fences and kills
+// everything this plugin started.
 
-import { Model, Plugin, Provider } from "@opencode/plugin"
-import { randomUUID } from "node:crypto"
-import { join } from "node:path"
+import { Model, Plugin, Provider } from "@opencode/plugin/effect"
+import { Effect, Stream } from "effect"
+import { isAbsolute } from "node:path"
 import {
+  AGENT_HEADER,
   KIND_HEADER,
   PACKAGE_NAME,
+  PLUGIN_ID,
   PROVIDER_ID,
   PROVIDER_NAME,
   PROVIDER_PACKAGE,
   STORAGE_CATALOG,
 } from "./config.ts"
-import { VibeLanguageModel } from "./model/language-model.ts"
-import { Sessions } from "./acp/sessions.ts"
+import { Turns, isDirectory, type AdmissionStore, type TurnOptions } from "./acp/turn.ts"
 import { discover, type CatalogModel } from "./catalog.ts"
-import { stopAll } from "./runtime/process.ts"
+import { VibeLanguageModel, type Binding } from "./model/language-model.ts"
+import { dataRoot } from "./runtime/home.ts"
 import { locate } from "./runtime/locate.ts"
-import { checkLogDestination, dataRoot, homesRoot, validateLogPath } from "./runtime/home.ts"
-import { make as makeRecords, type Storage } from "./sync/record.ts"
-import { makeLog } from "./log.ts"
 
 const PROVIDER = Provider.ID.make(PROVIDER_ID)
 
@@ -32,199 +36,212 @@ interface CatalogCache {
   readonly fetched: number
 }
 
+/** How long a cached catalogue is trusted before discovery runs again. */
+const CATALOG_TTL_MS = 6 * 60 * 60 * 1000
+
 export default Plugin.define({
-  id: "opencode.vibe-agent",
-  async setup(ctx) {
-    // Diagnostics are off unless a log path is configured, and an unusable path
-    // fails loudly instead of writing somewhere the user did not mean. The only
-    // permitted destination is `<dataRoot>/logs/` (Oracle re-check 1 #4).
-    const root = dataRoot(process.env)
-    const homes = homesRoot(process.env)
-    const logPath = stringOption(ctx.options.logPath)
-    const log = makeLog(
-      logPath === undefined
-        ? {}
-        : {
-            path: validateLogPath(logPath, root),
-            // Checked again on every open: the destination can be redirected
-            // after this line (Oracle re-check 2, Blocker 3).
-            guard: (path: string) => checkLogDestination(path, root),
-          },
-    )
-    const binary = locate({ binary: stringOption(ctx.options.binary) })
-    if (!binary) {
-      log("warn", "vibe.binary.missing", {
-        hint: "set the plugin option `binary` to an absolute path, or VIBE_ACP_PATH",
-      })
-    }
-    const args = argsOption(ctx.options.args)
-    const records = makeRecords(ctx.storage as unknown as Storage)
-    const owner = `setup:${randomUUID()}`
-    const sessions = new Sessions({
-      binary,
-      ...(args ? { args } : {}),
-      env: process.env,
-      cwd: ctx.location.directory,
-      homesRoot: homes,
-      records,
-      log,
-      owner,
-    })
+  id: PLUGIN_ID,
+  effect: (ctx) =>
+    Effect.gen(function* () {
+      const options = ctx.options as Record<string, unknown>
+      const binary = locate({ binary: stringOption(options.binary) })
+      const args = argsOption(options.args)
+      const root = dataRoot(process.env)
+      const bindings = new Map<string, Binding>()
 
-    const cached = await readCache(ctx.storage)
-    let catalog: CatalogModel[] = [...(cached?.models ?? [])]
-    await ctx.provider.transform((editor) => {
-      editor.add({
-        info: {
-          ...Provider.Info.empty(PROVIDER),
-          name: PROVIDER_NAME,
-          activation: "auto",
-          package: PROVIDER_PACKAGE,
-        } as unknown as Provider.Info,
-        models: catalog.map((model) => modelInfo(model)) as unknown as Model.Info[],
-      })
-    })
-
-    await ctx.aisdk.hook(
-      "sdk",
-      (event) => {
-        // `event.package` is the stripped package name (research A §4.3).
-        if (event.package !== PACKAGE_NAME) return
-        event.sdk = {
-          languageModel: (modelID: string) => new VibeLanguageModel(modelID, { sessions }),
-        }
-      },
-      { providerID: PROVIDER_ID },
-    )
-
-    await ctx.session.hook(
-      "model.request",
-      (event) => {
-        event.headers[KIND_HEADER] = event.kind
-      },
-      { providerID: PROVIDER_ID },
-    )
-
-    await ctx.session.hook(
-      "context",
-      (event) => {
-        // Preserve the error/abort status the AI SDK would flatten to text; the
-        // rebuilt history renders it as data (SPEC §7.6.4). The provider's own
-        // metadata namespace is merged, never replaced (Oracle review 4,
-        // public-interface paragraph).
-        for (const message of event.messages as unknown as Array<{
-          role?: string
-          content?: unknown
-        }>) {
-          if (!Array.isArray(message.content)) continue
-          for (const part of message.content as Array<{
-            type?: string
-            result?: { type?: string; value?: unknown }
-            providerMetadata?: Record<string, Record<string, unknown>>
-          }>) {
-            if (part.type !== "tool-result") continue
-            if (part.result?.type !== "error") continue
-            const value = part.result.value as { error?: { type?: string } } | undefined
-            const existing = part.providerMetadata?.[PROVIDER_ID] ?? {}
-            part.providerMetadata = {
-              ...part.providerMetadata,
-              [PROVIDER_ID]: {
-                ...existing,
-                toolError: true,
-                toolAborted: value?.error?.type === "aborted",
-              },
-            }
-          }
-        }
-      },
-      { providerID: PROVIDER_ID },
-    )
-
-    await ctx.session.hook(
-      "retry",
-      (event) => {
-        // Vibe's own runtime owns retries; replaying a whole turn here would
-        // re-send tool results (claude-agent does the same).
-        event.decision = { retry: false }
-      },
-      { providerID: PROVIDER_ID },
-    )
-
-    const subscription = new AbortController()
-    void (async () => {
-      try {
-        // Only `session.deleted` is a lifecycle signal this adapter owns. The
-        // execution stop signals carry no execution id, so a delayed event could
-        // fence an unrelated replacement; the abort signal, the next request's
-        // tool results, deletion and dispose are the wired stops (SPEC §7.8,
-        // Oracle re-check 1 #3).
-        for await (const event of ctx.event.subscribe({
-          types: ["session.deleted"],
-          signal: subscription.signal,
-        })) {
-          const data = (event as { data?: { sessionID?: string } }).data
-          const sessionID = data?.sessionID
-          if (!sessionID) continue
-          await sessions.remove(sessionID)
-        }
-      } catch (error) {
-        if (!subscription.signal.aborted) log("warn", "events.subscribe.failed", { error: String(error) })
+      // The host's storage domain is Effect-based; the turn and the admission
+      // marker are plain promises, so this is the one adapter between them.
+      const admission: AdmissionStore = {
+        get: (key) => Effect.runPromise(ctx.storage.get(key)),
+        set: (key, value) => Effect.runPromise(ctx.storage.set(key, value as never)),
+        remove: (key) => Effect.runPromise(ctx.storage.remove(key)),
       }
-    })()
-
-    // A refresh that starts after teardown must not spawn a child, and dispose
-    // joins it so no discovery work survives the plugin (Oracle re-check 1 #6).
-    let disposed = false
-    const discovery = new AbortController()
-    let discoveryWork: Promise<void> | undefined
-    const refresh = async () => {
-      if (!binary || disposed) return
-      try {
-        const discovered = await discover({
+      const turnOptions: TurnOptions = {
+        launcher: {
           binary,
           ...(args ? { args } : {}),
-          home: join(root, "discovery"),
-          root,
           env: process.env,
-          log,
-          owner,
-          signal: discovery.signal,
+          root,
+        },
+        admission,
+        // The public Effect assertion: the turn owns the fiber that runs it.
+        assert: (input) =>
+          ctx.permission.assert(input as unknown as Parameters<typeof ctx.permission.assert>[0]),
+      }
+      const turns = new Turns(turnOptions)
+
+      const cached = yield* Effect.promise(() => readCache(ctx))
+      let catalog: CatalogModel[] = [...(cached?.models ?? [])]
+      yield* ctx.provider.transform((editor) => {
+        editor.add({
+          info: {
+            ...Provider.Info.empty(PROVIDER),
+            name: PROVIDER_NAME,
+            activation: "auto",
+            package: PROVIDER_PACKAGE,
+          } as unknown as Provider.Info,
+          models: catalog.map((model) => modelInfo(model)) as unknown as Model.Info[],
         })
-        if (disposed) return
+      })
+
+      yield* ctx.aisdk.hook(
+        "sdk",
+        (event) => {
+          if (event.package !== PACKAGE_NAME) return Effect.void
+          event.sdk = {
+            languageModel: (modelID: string) =>
+              new VibeLanguageModel(modelID, {
+                turns,
+                binding: (sessionID) => bindings.get(sessionID),
+              }),
+          }
+          return Effect.void
+        },
+        { providerID: PROVIDER_ID },
+      )
+
+      // The public handoff: kind and agent travel as provider-scoped headers, and
+      // the binding is validated here, against this location, before the model
+      // ever sees the request (SPEC §9.6).
+      yield* ctx.session.hook("model.request", modelRequest(ctx, bindings, turns), { providerID: PROVIDER_ID })
+
+      // Vibe's own runtime owns retries; replaying a whole turn here could repeat
+      // an effect whose result never arrived (SPEC §3.1).
+      yield* ctx.session.hook("retry", vetRetry(), { providerID: PROVIDER_ID })
+
+      yield* Effect.forkScoped(
+        ctx.event
+          .subscribe({ types: ["session.deleted"] })
+          .pipe(
+            Stream.runForEach((event) =>
+              Effect.promise(async () => {
+                const data = (event as { data?: { sessionID?: string } }).data
+                const sessionID = data?.sessionID
+                if (!sessionID) return
+                bindings.delete(sessionID)
+                await turns.stop(sessionID, "session deleted")
+              }),
+            ),
+            Effect.catchCause(() => Effect.void),
+          ),
+      )
+
+      // A refresh that starts after teardown must not spawn a child, so the
+      // controller is aborted by the finalizer below (which also joins it).
+      const discovery = new AbortController()
+      const refresh = Effect.gen(function* () {
+        if (!binary) return
+        const discovered = yield* Effect.promise(() =>
+          discover({
+            binary,
+            ...(args ? { args } : {}),
+            root,
+            env: process.env,
+            signal: discovery.signal,
+          }),
+        )
         if (discovered.length === 0) return
         if (JSON.stringify(discovered) === JSON.stringify(catalog)) return
         catalog = discovered
-        await ctx.storage.set(STORAGE_CATALOG, { models: discovered, fetched: Date.now() } as never)
-        await ctx.provider.reload()
-      } catch (error) {
-        if (disposed || discovery.signal.aborted) return
-        log("warn", "catalog.refresh.failed", { error: String(error) })
-      }
-    }
-    if (!cached || Date.now() - cached.fetched > 6 * 60 * 60 * 1000) discoveryWork = refresh()
+        yield* ctx.storage.set(STORAGE_CATALOG, { models: discovered, fetched: Date.now() } as never)
+        yield* ctx.provider.reload()
+      }).pipe(Effect.catchCause(() => Effect.void))
+      // Only a missing or stale cache is refreshed; a fresh one is served as is.
+      if (!cached || Date.now() - cached.fetched > CATALOG_TTL_MS) yield* Effect.forkScoped(refresh)
 
-    return async () => {
-      disposed = true
-      subscription.abort()
-      // A discovery child that is still starting is stopped, not awaited
-      // indefinitely; joining it afterwards proves its teardown completed.
-      discovery.abort()
-      await discoveryWork?.catch(() => {})
-      await sessions.dispose()
-      // A discovery child spawned before the fence is registered under the same
-      // owner, so the sweep finishes the teardown the session teardown started.
-      await stopAll(owner)
-    }
-  },
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(async () => {
+          discovery.abort()
+          await turns.dispose()
+        }),
+      )
+    }).pipe(Effect.orDie),
 })
+
+/**
+ * The `model.request` handoff (SPEC §9.6). It writes the provider-scoped headers,
+ * validates the session's location and agent, and records the binding the model
+ * requires on ingress. The hook cannot fail, so every problem becomes a recorded
+ * refusal that the model turns into a failed stream.
+ */
+export function modelRequest(
+  ctx: Plugin.Context,
+  bindings: Map<string, Binding>,
+  turns: Pick<Turns, "bind" | "unbind">,
+): (event: ModelRequestEvent) => Effect.Effect<void> {
+  return (event) =>
+    Effect.gen(function* () {
+      event.headers[KIND_HEADER] = event.kind
+      event.headers[AGENT_HEADER] = event.agent
+      const binding = yield* bindSession(ctx, String(event.sessionID), String(event.agent))
+      if (binding.kind === "refused") turns.unbind(event.sessionID)
+      else turns.bind(event.sessionID, { location: binding.location, agent: binding.agent })
+      bindings.set(event.sessionID, binding)
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.sync(() => {
+          turns.unbind(event.sessionID)
+          bindings.set(event.sessionID, {
+            kind: "refused",
+            reason: `vibe-agent: the request binding failed (${describe(cause)}), so the request is refused`,
+          })
+        }),
+      ),
+    )
+}
+
+/** The retry veto: a Vibe turn is never replayed by the host (SPEC §3.1). */
+export function vetRetry(): (event: { decision: { retry: boolean; delay?: number } }) => Effect.Effect<void> {
+  return (event) =>
+    Effect.sync(() => {
+      event.decision = { retry: false }
+    })
+}
+
+/** The fields of the public `model.request` hook this plugin reads. */
+export interface ModelRequestEvent {
+  readonly sessionID: string
+  readonly agent: string
+  readonly kind: string
+  readonly headers: Record<string, string>
+}
+
+/**
+ * Validates the ingress binding: the session's own location must be a local,
+ * existing, absolute directory in this workspace, and the agent must exist at this
+ * location. Anything else — missing, invalid, remote or ambiguous — is a refusal.
+ */
+export const bindSession = (ctx: Plugin.Context, sessionID: string, agent: string) =>
+  Effect.gen(function* () {
+    const session = yield* ctx.session.get({ sessionID } as unknown as Parameters<typeof ctx.session.get>[0])
+    const location = session.location
+    if (!location || typeof location.directory !== "string") {
+      return { kind: "refused", reason: "vibe-agent: the session has no location, so the request is refused" } as const
+    }
+    if (!isAbsolute(location.directory) || !isDirectory(location.directory)) {
+      return {
+        kind: "refused",
+        reason: `vibe-agent: the session location ${location.directory} is not an existing local directory, so the request is refused`,
+      } as const
+    }
+    const here = ctx.location
+    if (location.workspaceID !== undefined && here.workspaceID !== undefined && location.workspaceID !== here.workspaceID) {
+      return {
+        kind: "refused",
+        reason: "vibe-agent: the session belongs to another workspace, so the request is refused",
+      } as const
+    }
+    yield* ctx.agent.get({ agentID: agent } as unknown as Parameters<typeof ctx.agent.get>[0])
+    return { kind: "bound", location: location.directory, agent } as const
+  })
 
 function modelInfo(model: CatalogModel): Model.Info {
   const defaults = Model.Info.default(PROVIDER, Model.ID.make(model.id))
   return {
     ...defaults,
     name: model.name,
-    // Vibe offers text prompts; attachments are not forwarded and their content
-    // never reaches the model (SPEC §5, §8; README).
+    // Vibe takes text prompts; attachments are not forwarded and never reach the
+    // model (SPEC §6, README). Its native tools are its own, not OpenCode's.
     capabilities: { ...defaults.capabilities, tools: true, input: ["text"], output: ["text"] },
     // ACP publishes no context window; `usage_update.size` is the compaction
     // budget (P2), not the raw window, so this stays OpenCode's default.
@@ -236,10 +253,8 @@ function modelInfo(model: CatalogModel): Model.Info {
   }
 }
 
-async function readCache(storage: {
-  get: (key: string) => Promise<unknown>
-}): Promise<CatalogCache | undefined> {
-  const value = (await storage.get(STORAGE_CATALOG)) as CatalogCache | undefined
+async function readCache(ctx: Plugin.Context): Promise<CatalogCache | undefined> {
+  const value = (await Effect.runPromise(ctx.storage.get(STORAGE_CATALOG))) as CatalogCache | undefined
   if (!value || !Array.isArray(value.models)) return undefined
   return { models: value.models, fetched: typeof value.fetched === "number" ? value.fetched : 0 }
 }
@@ -252,4 +267,9 @@ function argsOption(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined
   const args = value.filter((entry): entry is string => typeof entry === "string")
   return args.length > 0 ? args : undefined
+}
+
+function describe(cause: unknown): string {
+  const value = cause as { message?: string } | undefined
+  return typeof value?.message === "string" ? value.message : "unknown error"
 }

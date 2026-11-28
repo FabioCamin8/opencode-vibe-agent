@@ -1,508 +1,180 @@
-// doStream behaviour against the scripted fake Vibe (SPEC §7.5, §9).
+// One turn over a real (fake) ACP child: streaming, tool calls, usage, aborts
+// and the process teardown (SPEC §3.2, §3.3, §9.1).
+
 import { describe, expect, test } from "bun:test"
-import {
-  drive,
-  driveLoop,
-  finish,
-  harness,
-  parts,
-  systemPrompt,
-  text,
-  tool,
-  toolCalls,
-  userPrompt,
-  withToolResult,
-} from "./lib/harness.ts"
+import { join } from "node:path"
+import { finish, harness, parts, text, toolCalls, toolResults, userPrompt } from "./lib/harness.ts"
+import { running } from "../src/runtime/process.ts"
 
-describe("turns", () => {
-  test(
-    "one bridge call parks the step and resumes with its result",
-    async () => {
-      const h = harness({
-        turns: [
-          // One Vibe prompt: it parks at the bridge call and keeps streaming
-          // once the host delivers the result through the bridge.
-          [{ text: "before" }, { call: { remote: "read", args: { value: "a" }, as: "first" } }, { text: "after" }],
+describe("a turn", () => {
+  test("streams text and reasoning and reports Vibe's usage unchanged", async () => {
+    const h = harness({
+      turns: [[{ thought: "thinking" }, { text: "hello " }, { text: "world" }]],
+      usage: { inputTokens: 101, outputTokens: 7, totalTokens: 108 },
+    })
+    try {
+      const out = await h.drive({ prompt: userPrompt("hi") })
+      expect(text(out)).toBe("hello world")
+      expect(parts(out, "reasoning-delta").map((part) => part.delta).join("")).toBe("thinking")
+      const done = finish(out)
+      expect(done?.finishReason.unified).toBe("stop")
+      expect(done?.usage.inputTokens.total).toBe(101)
+      expect(done?.usage.outputTokens.total).toBe(7)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a missing usage stays missing instead of becoming zero", async () => {
+    const h = harness({ turns: [[{ text: "ok" }]], usage: null })
+    try {
+      const out = await h.drive({ prompt: userPrompt("hi") })
+      const done = finish(out)
+      expect(done?.usage.inputTokens.total).toBeUndefined()
+      expect(done?.usage.outputTokens.total).toBeUndefined()
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("emits one provider-executed call and one result, ignoring duplicates", async () => {
+    const h = harness({
+      turns: [
+        [
+          { call: { id: "c1", tool: "read_file", input: { file_path: "a.txt" } } },
+          { call: { id: "c1", tool: "read_file", input: { file_path: "a.txt" } } },
+          { update: { id: "c1", status: "completed", text: "contents" } },
+          { update: { id: "c1", status: "completed", text: "contents again" } },
+          { text: "done" },
         ],
-      })
-      try {
-        const first = await drive(h, { sessionID: "s1", prompt: userPrompt("go"), tools: [tool("read")] })
-        expect(text(first)).toBe("before")
-        const calls = toolCalls(first)
-        expect(calls).toHaveLength(1)
-        expect(calls[0]!.toolName).toBe("read")
-        // The delivery id is namespaced by generation and is the OpenCode id.
-        expect(calls[0]!.toolCallId).toMatch(/^vibe:[0-9a-f-]{36}:[0-9a-f-]{36}$/)
-        expect(calls[0]!.input).toBe(JSON.stringify({ value: "a" }))
-        expect(finish(first)!.finishReason).toEqual({ unified: "tool-calls", raw: "tool_calls" })
+      ],
+    })
+    try {
+      const out = await h.drive({ prompt: userPrompt("read a") })
+      const calls = toolCalls(out)
+      expect(calls.length).toBe(1)
+      expect(calls[0]?.toolName).toBe("read_file")
+      expect(calls[0]?.providerExecuted).toBe(true)
+      expect(JSON.parse(calls[0]!.input)).toEqual({ file_path: "a.txt" })
+      const results = toolResults(out)
+      expect(results.length).toBe(1)
+      expect(results[0]?.result).toBe("contents")
+      expect(results[0]?.isError).toBe(false)
+    } finally {
+      await h.dispose()
+    }
+  })
 
-        const second = await drive(h, {
-          sessionID: "s1",
-          prompt: withToolResult(userPrompt("go"), {
-            toolCallId: calls[0]!.toolCallId,
-            toolName: "read",
-            text: "the result",
-          }),
-          tools: [tool("read")],
-        })
-        expect(text(second)).toBe("after")
-        expect(finish(second)!.finishReason.unified).toBe("stop")
-
-        const results = h.entries("result")
-        expect(results).toHaveLength(1)
-        expect(results[0]!.isError).toBe(false)
-        expect(JSON.stringify(results[0]!.result)).toContain("the result")
-      } finally {
-        await h.dispose()
-      }
-    },
-    30_000,
-  )
-
-  test(
-    "identical concurrent calls get distinct ids and run twice",
-    async () => {
-      const h = harness({
-        turns: [
-          [
-            {
-              parallel: [
-                { call: { remote: "read", args: { value: "same" }, as: "a" } },
-                { call: { remote: "read", args: { value: "same" }, as: "b" } },
-              ],
+  test("an update that arrives before its announcement still yields one call", async () => {
+    const h = harness({
+      turns: [
+        [
+          {
+            update: {
+              id: "c9",
+              status: "completed",
+              text: "early",
+              withInput: { tool: "edit", input: { file_path: "b.txt" } },
             },
-          ],
-          [{}],
+          },
+          { update: { id: "c9", status: "completed", text: "early" } },
         ],
-      })
-      try {
-        const run = await driveLoop(h, { sessionID: "s2", prompt: userPrompt("go"), tools: [tool("read")] })
-        const calls = run.steps.flatMap((step) => toolCalls(step))
-        expect(calls).toHaveLength(2)
-        expect(new Set(calls.map((call) => call.toolCallId)).size).toBe(2)
-        // The bridge executed both requests; nothing was deduped by name+args.
-        expect(h.entries("call")).toHaveLength(2)
-      } finally {
-        await h.dispose()
-      }
-    },
-    30_000,
-  )
+      ],
+    })
+    try {
+      const out = await h.drive({ prompt: userPrompt("edit b") })
+      expect(toolCalls(out).length).toBe(1)
+      expect(toolResults(out).length).toBe(1)
+      expect(toolResults(out)[0]?.result).toBe("early")
+    } finally {
+      await h.dispose()
+    }
+  })
 
-  test(
-    "a parallel round of three executes every call exactly once",
-    async () => {
-      const h = harness({
-        turns: [
-          [
-            {
-              parallel: [
-                { call: { remote: "a", args: { value: "1" }, as: "a" } },
-                { call: { remote: "b", args: { value: "2" }, as: "b" } },
-                { call: { remote: "c", args: { value: "3" }, as: "c" } },
-              ],
-            },
-          ],
-          [{}],
+  test("an unterminated call becomes an error at finish", async () => {
+    const h = harness({
+      turns: [[{ call: { id: "c2", tool: "write_file", input: { file_path: "c.txt" } } }, { text: "no result" }]],
+    })
+    try {
+      const out = await h.drive({ prompt: userPrompt("write c") })
+      expect(toolCalls(out).length).toBe(1)
+      const results = toolResults(out)
+      expect(results.length).toBe(1)
+      expect(results[0]?.isError).toBe(true)
+      expect(String(results[0]?.result)).toContain("without a result")
+      expect(finish(out)?.finishReason.unified).toBe("stop")
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a failed call is reported as an error with Vibe's message", async () => {
+    const h = harness({
+      turns: [
+        [
+          { call: { id: "c3", tool: "read_file", input: { file_path: "missing.txt" } } },
+          { update: { id: "c3", status: "failed", error: "ENOENT: no such file" } },
         ],
-      })
-      try {
-        const run = await driveLoop(h, {
-          sessionID: "s3",
-          prompt: userPrompt("go"),
-          tools: [tool("a"), tool("b"), tool("c")],
-        })
-        const calls = run.steps.flatMap((step) => toolCalls(step))
-        // Every request is executed exactly once and carries its own id; the
-        // cohort is what was received at the instant the step woke (SPEC §7.4),
-        // so a round can legitimately span steps.
-        expect(calls.map((call) => call.toolName).sort()).toEqual(["a", "b", "c"])
-        expect(new Set(calls.map((call) => call.toolCallId)).size).toBe(3)
-        expect(h.entries("call")).toHaveLength(3)
-        for (const step of run.steps) expect(parts(step, "finish")).toHaveLength(1)
-      } finally {
-        await h.dispose()
+      ],
+    })
+    try {
+      const out = await h.drive({ prompt: userPrompt("read missing") })
+      const results = toolResults(out)
+      expect(results[0]?.isError).toBe(true)
+      expect(String(results[0]?.result)).toContain("ENOENT")
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("abort fences the turn and kills the contained child", async () => {
+    const h = harness({ turns: [[{ text: "started" }]], onCancel: "hang" })
+    const controller = new AbortController()
+    try {
+      const pending = h.drive({ prompt: userPrompt("long"), signal: controller.signal })
+      // Wait until the child is actually inside its prompt.
+      const start = Date.now()
+      while (h.entries("hang").length === 0 && Date.now() - start < 10_000) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
       }
-    },
-    30_000,
-  )
+      expect(h.entries("hang").length).toBeGreaterThan(0)
+      controller.abort()
+      const out = await pending
+      expect(finish(out)?.finishReason.unified).toBe("other")
+      expect(finish(out)?.finishReason.raw).toBeDefined()
+      expect(running()).toBe(0)
+    } finally {
+      await h.dispose()
+    }
+  })
 
-  test(
-    "a call that arrives after the cohort waits for the next step",
-    async () => {
-      // The first call parks the step; the second arrives 150 ms later, while no
-      // doStream is active, so it queues for the next one (SPEC §7.5).
-      const h = harness({
-        turns: [
-          [
-            {
-              parallel: [
-                { call: { remote: "a", args: { value: "1" }, as: "a" } },
-                { afterMs: 150, call: { remote: "b", args: { value: "2" }, as: "b" } },
-              ],
-            },
-          ],
-          [{ text: "done" }],
-        ],
-      })
-      try {
-        const first = await drive(h, {
-          sessionID: "s4",
-          prompt: userPrompt("go"),
-          tools: [tool("a"), tool("b")],
-        })
-        const calls = toolCalls(first)
-        expect(calls).toHaveLength(1)
-        expect(calls[0]!.toolName).toBe("a")
+  test("the child runs in the bound session location and receives the scrub", async () => {
+    const h = harness({ turns: [[{ text: "ok" }]] })
+    try {
+      await h.drive({ prompt: userPrompt("hi") })
+      const created = h.entries("recv").find((entry) => entry.method === "session/new")
+      expect(created?.cwd).toBe(h.cwd)
+      expect(created?.mcpServers).toEqual([])
+      const env = h.childEnv()
+      expect(env.MISTRAL_API_KEY).toBeUndefined()
+      expect(env.VIBE_HOME).toBe(join(h.root, "vibe"))
+      expect(env.VIBE_TOOLS).toContain('"never"')
+    } finally {
+      await h.dispose()
+    }
+  })
 
-        await h.waitFor(() => (h.entries("call").length >= 2 ? true : undefined))
-
-        const prompt = withToolResult(userPrompt("go"), {
-          toolCallId: calls[0]!.toolCallId,
-          toolName: "a",
-          text: "first done",
-        })
-        const second = await drive(h, { sessionID: "s4", prompt, tools: [tool("a"), tool("b")] })
-        // The queued call is emitted before the next result arrives.
-        const queued = toolCalls(second)
-        expect(queued).toHaveLength(1)
-        expect(queued[0]!.toolName).toBe("b")
-        expect(finish(second)!.finishReason.unified).toBe("tool-calls")
-      } finally {
-        await h.dispose()
-      }
-    },
-    30_000,
-  )
-
-  test(
-    "text, reasoning, usage and an unknown tool name map to stream parts",
-    async () => {
-      const h = harness({
-        turns: [[{ thought: "hmm" }, { text: "hello" }, { usage: { used: 40, _meta: { promptTokens: 30, completionTokens: 5, totalTokens: 35 } } }]],
-      })
-      try {
-        const partsList = await drive(h, { sessionID: "s5", prompt: userPrompt("hi") })
-        expect(parts(partsList, "reasoning-delta").map((part) => part.delta).join("")).toBe("hmm")
-        expect(text(partsList)).toBe("hello")
-        const done = finish(partsList)!
-        expect(done.finishReason).toEqual({ unified: "stop", raw: "end_turn" })
-        // Usage is a per-step delta against the step's start snapshot.
-        expect(done.usage.inputTokens.total).toBe(30)
-        expect(done.usage.outputTokens.total).toBe(5)
-        // The reported output is not split into text and reasoning by us.
-        expect(done.usage.outputTokens.text).toBeUndefined()
-        expect(done.usage.outputTokens.reasoning).toBeUndefined()
-      } finally {
-        await h.dispose()
-      }
-    },
-    30_000,
-  )
-
-  test(
-    "a call to an unpublished remote name is refused and never executed",
-    async () => {
-      const h = harness({ turns: [[{ call: { remote: "nope", args: {}, as: "x" } }]] })
-      try {
-        await drive(h, { sessionID: "s6", prompt: userPrompt("go"), tools: [tool("read")] })
-        await h.waitFor(() => (h.entries("result").length > 0 ? true : undefined))
-        const result = h.entries("result")[0]!
-        expect(result.isError).toBe(true)
-        expect(JSON.stringify(result.result)).toContain("This tool is no longer available.")
-      } finally {
-        await h.dispose()
-      }
-    },
-    30_000,
-  )
-
-  test(
-    "the first primary request runs with the selected model and variant",
-    async () => {
-      const h = harness({
-        models: [
-          { id: "m1", name: "M1", thinking: ["low", "high"] },
-          { id: "m2", name: "M2", thinking: ["low", "high"] },
-        ],
-        defaultModel: "m1",
-        turns: [[{ text: "answered" }]],
-      })
-      try {
-        const list = await drive(h, {
-          sessionID: "s7",
-          prompt: userPrompt("go"),
-          tools: [tool("read")],
-          modelID: "m2",
-          thinking: "high",
-        })
-        expect(text(list)).toBe("answered")
-        const written = h.entries("config").map((entry) => [entry.configId, entry.value])
-        // Both controls are written before the prompt, from ACP's own options.
-        expect(written).toEqual([
-          ["model", "m2"],
-          ["thinking", "high"],
-        ])
-        const order = h.log().map((entry) => `${entry.ev}:${String(entry.method ?? entry.configId ?? "")}`)
-        const prompt = order.indexOf("recv:session/prompt")
-        expect(prompt).toBeGreaterThan(order.indexOf("config:model"))
-        expect(prompt).toBeGreaterThan(order.indexOf("config:thinking"))
-      } finally {
-        await h.dispose()
-      }
-    },
-    30_000,
-  )
-
-  test(
-    "removing the reasoning variant restores the level the runtime reported",
-    async () => {
-      const h = harness({
-        models: [{ id: "m1", name: "M1", thinking: ["low", "high"] }],
-        defaultModel: "m1",
-        turns: [[{ text: "one" }], [{ text: "two" }]],
-      })
-      try {
-        await drive(h, { sessionID: "s8", prompt: userPrompt("go"), modelID: "m1", thinking: "high" })
-        // The same session, now with the variant removed by the host.
-        const second = await drive(h, {
-          sessionID: "s8",
-          prompt: [
-            { role: "user", content: [{ type: "text", text: "go" }] },
-            { role: "assistant", content: [{ type: "text", text: "one" }] },
-            { role: "user", content: [{ type: "text", text: "again" }] },
-          ],
-          modelID: "m1",
-        })
-        expect(text(second)).toBe("two")
-        const written = h.entries("config").map((entry) => [entry.configId, entry.value])
-        // `low` is the level ACP reported before the override; removing the
-        // variant writes it back instead of leaving `high` in effect.
-        expect(written).toEqual([
-          ["thinking", "high"],
-          ["thinking", "low"],
-        ])
-      } finally {
-        await h.dispose()
-      }
-    },
-    30_000,
-  )
-
-  test(
-    "overlapping utility requests keep their own output and one process",
-    async () => {
-      const h = harness({ turns: [[{ text: "title text" }], [{ text: "summary text" }]] })
-      try {
-        const [title, summary] = await Promise.all([
-          drive(h, { sessionID: "u1", kind: "title", prompt: userPrompt("name this") }),
-          drive(h, { sessionID: "u2", kind: "generate", prompt: userPrompt("summarise this") }),
-        ])
-        // Per-request routing: no output is shared or lost.
-        expect(new Set([text(title), text(summary)])).toEqual(new Set(["title text", "summary text"]))
-        expect(finish(title)!.finishReason.unified).toBe("stop")
-        expect(finish(summary)!.finishReason.unified).toBe("stop")
-        // One shared utility process, one throwaway session per request.
-        const servers = h.entries("session-new")
-        expect(servers).toHaveLength(2)
-        expect(new Set(servers.map((entry) => entry.process)).size).toBe(1)
-        expect(h.entries("session-close")).toHaveLength(2)
-        // A utility request never publishes tools.
-        expect(h.entries("call")).toHaveLength(0)
-      } finally {
-        await h.dispose()
-      }
-    },
-    45_000,
-  )
-
-  test(
-    "each parked step reports only its own usage",
-    async () => {
-      const h = harness({
-        turns: [
-          [
-            { usage: { used: 110, _meta: { promptTokens: 100, completionTokens: 10, totalTokens: 110 } } },
-            { call: { remote: "read", args: { value: "a" }, as: "first" } },
-            { usage: { used: 160, _meta: { promptTokens: 140, completionTokens: 20, totalTokens: 160 } } },
-            { text: "done" },
-          ],
-        ],
-      })
-      try {
-        const tools = [tool("read")]
-        const first = await drive(h, { sessionID: "s8", prompt: userPrompt("go"), tools })
-        const firstCalls = toolCalls(first)
-        expect(firstCalls).toHaveLength(1)
-        expect(finish(first)!.usage.inputTokens.total).toBe(100)
-        expect(finish(first)!.usage.outputTokens.total).toBe(10)
-
-        const second = await drive(h, {
-          sessionID: "s8",
-          prompt: withToolResult(userPrompt("go"), {
-            toolCallId: firstCalls[0]!.toolCallId,
-            toolName: "read",
-            text: "ok",
-          }),
-          tools,
-        })
-        expect(text(second)).toBe("done")
-        // The second step reports the difference, not the lifetime total.
-        expect(finish(second)!.usage.inputTokens.total).toBe(40)
-        expect(finish(second)!.usage.outputTokens.total).toBe(10)
-      } finally {
-        await h.dispose()
-      }
-    },
-    30_000,
-  )
-
-  test(
-    "a resident session continues with only the new user input",
-    async () => {
-      const h = harness({ turns: [[{ text: "first" }], [{ text: "second" }]] })
-      try {
-        const tools = [tool("read")]
-        await drive(h, { sessionID: "s9", prompt: userPrompt("one"), tools })
-        const second = await drive(h, {
-          sessionID: "s9",
-          prompt: [
-            { role: "user", content: [{ type: "text", text: "one" }] },
-            { role: "assistant", content: [{ type: "text", text: "first" }] },
-            { role: "user", content: [{ type: "text", text: "two" }] },
-          ],
-          tools,
-        })
-        expect(text(second)).toBe("second")
-        // The same generation is reused: no second session was created.
-        expect(h.entries("session-new")).toHaveLength(1)
-        expect(h.prompts().at(-1)).toContain("two")
-        expect(h.prompts().at(-1)).not.toContain("one")
-      } finally {
-        await h.dispose()
-      }
-    },
-    30_000,
-  )
-
-  test(
-    "changed history while parked replaces the generation instead of feeding the old one",
-    async () => {
-      const h = harness({
-        processes: [
-          { turns: [[{ call: { remote: "read", args: { value: "a" }, as: "first" } }]] },
-          { turns: [[{ text: "rebuilt" }]] },
-        ],
-      })
-      try {
-        const tools = [tool("read")]
-        const first = await drive(h, { sessionID: "s10", prompt: userPrompt("go"), tools })
-        const calls = toolCalls(first)
-        expect(calls).toHaveLength(1)
-
-        const second = await drive(h, {
-          sessionID: "s10",
-          prompt: withToolResult(userPrompt("a different question"), {
-            toolCallId: calls[0]!.toolCallId,
-            toolName: "read",
-            text: "A done",
-          }),
-          tools,
-        })
-        expect(text(second)).toBe("rebuilt")
-        expect(h.entries("session-new")).toHaveLength(2)
-        expect(h.entries("session-load")).toHaveLength(0)
-        const sent = h.prompts().at(-1) ?? ""
-        expect(sent).toContain("a different question")
-        expect(sent).toContain("A done")
-        // The parked program was closed, never fed the new history.
-        expect(toolCalls(second)).toHaveLength(0)
-      } finally {
-        await h.dispose()
-      }
-    },
-    45_000,
-  )
-
-  test(
-    "a changed system prompt rebuilds the transcript",
-    async () => {
-      const h = harness({
-        processes: [
-          { turns: [[{ call: { remote: "read", args: { value: "a" }, as: "first" } }]] },
-          { turns: [[{ text: "after system change" }]] },
-        ],
-      })
-      try {
-        const tools = [tool("read")]
-        const first = await drive(h, {
-          sessionID: "s11",
-          prompt: systemPrompt("You are terse.", "go"),
-          tools,
-        })
-        const calls = toolCalls(first)
-        expect(calls).toHaveLength(1)
-
-        const second = await drive(h, {
-          sessionID: "s11",
-          prompt: withToolResult(systemPrompt("You are verbose.", "go"), {
-            toolCallId: calls[0]!.toolCallId,
-            toolName: "read",
-            text: "A done",
-          }),
-          tools,
-        })
-        expect(text(second)).toBe("after system change")
-        expect(h.entries("session-new")).toHaveLength(2)
-        expect(h.entries("session-load")).toHaveLength(0)
-        const sent = h.prompts().at(-1) ?? ""
-        expect(sent).toContain("You are verbose.")
-        expect(sent).not.toContain("You are terse.")
-      } finally {
-        await h.dispose()
-      }
-    },
-    45_000,
-  )
-
-  test(
-    "changed tools while parked close the old generation and reconcile it",
-    async () => {
-      const h = harness({
-        processes: [
-          { turns: [[{ call: { remote: "read", args: { value: "a" }, as: "first" } }]] },
-          { turns: [[{ text: "with new tools" }]] },
-        ],
-      })
-      try {
-        const first = await drive(h, { sessionID: "s12", prompt: userPrompt("go"), tools: [tool("read")] })
-        const calls = toolCalls(first)
-        expect(calls).toHaveLength(1)
-
-        const second = await drive(h, {
-          sessionID: "s12",
-          prompt: withToolResult(userPrompt("go"), {
-            toolCallId: calls[0]!.toolCallId,
-            toolName: "read",
-            text: "A done",
-          }),
-          tools: [tool("read"), tool("write")],
-        })
-        expect(text(second)).toBe("with new tools")
-        expect(h.entries("session-new")).toHaveLength(2)
-        const sent = h.prompts().at(-1) ?? ""
-        // The tool set changed before the host's answer could be written, so
-        // the call is named with its outcome in the block *and* appears in the
-        // canonical checkpoint: OpenCode's history is never edited, and the
-        // rebuilt program is told the outcome explicitly (SPEC §7.6.4).
-        expect(sent).toContain("<vibe-reconciliation>")
-        expect(sent).toContain("the host reports completion: A done")
-        expect(sent).toContain('"value":"A done"')
-        expect(h.entries("call")).toHaveLength(1)
-      } finally {
-        await h.dispose()
-      }
-    },
-    45_000,
-  )
+  test("initialize advertises no client capability", async () => {
+    const h = harness({ turns: [[{ text: "ok" }]] })
+    try {
+      await h.drive({ prompt: userPrompt("hi") })
+      const hello = h.entries("recv").find((entry) => entry.method === "initialize")
+      expect(hello?.capabilities).toEqual({})
+    } finally {
+      await h.dispose()
+    }
+  })
 })
+
+
+
