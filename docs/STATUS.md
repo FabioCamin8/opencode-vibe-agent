@@ -67,3 +67,9 @@ don't leak to other sessions or ~/.vibe/config.toml. Models must NOT be hardcode
 ## BLOCKER B1 (2026-11-28): Vibe 3.1.4 caps every host (MCP) tool call at 60 s — see docs/POC.md P3
 Affects mission requirements: long-running tool, OpenCode permission prompts, OMO delegation (task), park-and-resume in general.
 Implementation of the ACP+MCP provider is PAUSED beyond PoC until resolved. Steps taken per mission §11: reproduced live; source-confirmed (programmatic-only MCP exposure + hardcoded 60 s program budget). Next: independent challenge of diagnosis (gpt-6.2-sol medium + opus-5-5 medium) and feasibility research of the official app-server client-tools path (600 s, tools/cancel, callId correlation) — then owner decision.
+
+## In flight (2026-11-28)
+- Research F (Vibe glm-5-3-flash, thinking max): app-server client-tools feasibility -> docs/research/F-vibe-app-server.md
+- Oracle review (codex gpt-6.2-sol medium) and Council review (claude-opus-5-5 medium): challenge B1 diagnosis, choose resolution, review SPEC.
+## Next action
+Integrate F + both reviews; escalate B1 to owner with options and recommendation (mission §11). No further allowance-consuming PoC runs until direction is chosen.
