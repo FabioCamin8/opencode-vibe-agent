@@ -429,25 +429,25 @@ describe("the assertion and the answer", () => {
     const requests: AssertRequest[] = [
       { sessionID: "s1", agent: "build", action: "read", resources: ["a.txt"] },
     ]
-    const outcome = await decide(allow, requests, () => {})
+    const outcome = await decide(allow, requests, new Set())
     expect(outcome).toBe("allowed")
     expect(seen[0]).toEqual(requests[0]!)
   })
 
   test("a typed failure is a denial and answers reject_once", async () => {
     const requests: AssertRequest[] = [{ sessionID: "s1", action: "read", resources: ["a.txt"] }]
-    expect(await decide(deny, requests, () => {})).toBe("denied")
+    expect(await decide(deny, requests, new Set())).toBe("denied")
     expect(answer(INSIDE_OPTIONS, "denied")).toEqual({ optionId: "reject_once" })
   })
 
   test("a defect is a plain rejection, which ends the step", async () => {
     const requests: AssertRequest[] = [{ sessionID: "s1", action: "read", resources: ["a.txt"] }]
-    expect(await decide(reject, requests, () => {})).toBe("rejected")
+    expect(await decide(reject, requests, new Set())).toBe("rejected")
     expect(answer(INSIDE_OPTIONS, "rejected")).toEqual({ optionId: "reject_once" })
   })
 
   test("the whole chain is one fiber, and a fence interrupts it once", async () => {
-    const fibers: Array<Fiber.Fiber<void, unknown>> = []
+    const fibers = new Set<Fiber.Fiber<void, unknown>>()
     let finalizers = 0
     const hanging: Assert = () =>
       Effect.never.pipe(
@@ -463,14 +463,16 @@ describe("the assertion and the answer", () => {
         { sessionID: "s1", action: "external_directory", resources: ["/elsewhere/*"] },
         { sessionID: "s1", action: "edit", resources: ["/elsewhere/a.txt"] },
       ],
-      (fiber) => fibers.push(fiber),
+      fibers,
     )
-    while (fibers.length === 0) await new Promise((resolve) => setTimeout(resolve, 5))
+    while (fibers.size === 0) await new Promise((resolve) => setTimeout(resolve, 5))
     // One fiber for both checks: the external-directory assertion and the file
     // assertion are interrupted together, not one after the other.
-    expect(fibers.length).toBe(1)
-    await Effect.runPromise(Fiber.interrupt(fibers[0]!))
+    expect(fibers.size).toBe(1)
+    await Effect.runPromise(Fiber.interrupt([...fibers][0]!))
     expect(await pending).toBe("interrupted")
+    // Only the completing fiber deregisters itself, and it has.
+    expect(fibers.size).toBe(0)
     expect(finalizers).toBe(1)
     expect(answer(OUTSIDE_OPTIONS, "interrupted")).toBe("cancelled")
   })

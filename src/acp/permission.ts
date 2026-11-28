@@ -293,22 +293,30 @@ export type Outcome = "allowed" | "denied" | "rejected" | "interrupted"
  * A typed failure is a denied request (a rule, or a rejection with feedback); a
  * defect is OpenCode's plain rejection, which ends the step; an interrupt means
  * the turn was fenced while the assertion was pending.
+ *
+ * The fiber is registered in the turn's own set before it is awaited and removed
+ * from it when this call returns — only the completing fiber leaves the set, so an
+ * overlapping assertion stays reachable by the fence.
  */
 export async function decide(
   assert: Assert,
   requests: ReadonlyArray<AssertRequest>,
-  register: (fiber: Fiber.Fiber<void, unknown>) => void,
+  fibers: Set<Fiber.Fiber<void, unknown>>,
 ): Promise<Outcome> {
   const chain = Effect.gen(function* () {
     for (const request of requests) yield* assert(request)
   })
   const fiber = Effect.runFork(chain)
-  register(fiber)
-  const exit = await Effect.runPromise(Fiber.await(fiber))
-  if (Exit.isSuccess(exit)) return "allowed"
-  if (Cause.hasInterrupts(exit.cause)) return "interrupted"
-  if (Cause.hasDies(exit.cause)) return "rejected"
-  return "denied"
+  fibers.add(fiber)
+  try {
+    const exit = await Effect.runPromise(Fiber.await(fiber))
+    if (Exit.isSuccess(exit)) return "allowed"
+    if (Cause.hasInterrupts(exit.cause)) return "interrupted"
+    if (Cause.hasDies(exit.cause)) return "rejected"
+    return "denied"
+  } finally {
+    fibers.delete(fiber)
+  }
 }
 
 /**

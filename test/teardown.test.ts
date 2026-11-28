@@ -73,6 +73,53 @@ describe("the fence", () => {
     expect(running()).toBe(0)
   })
 
+  test("two overlapping assertions are both joined, and each deregisters itself", async () => {
+    // The first assertion completes; the second is still pending. A registry that
+    // is cleared by the first completion would lose the second, and the fence would
+    // then interrupt nothing (R4).
+    const started: string[] = []
+    let finalizers = 0
+    const h = harness(
+      {
+        turns: [
+          [
+            { call: { id: "c1", tool: "read_file", input: { filePath: "a.txt", offset: null, limit: 2000 } } },
+            { call: { id: "c2", tool: "read_file", input: { filePath: "b.txt", offset: null, limit: 2000 } } },
+            { permissions: [{ id: "c1" }, { id: "c2" }] },
+          ],
+        ],
+      },
+      {
+        assert: (input) => {
+          const target = String(input.resources[0])
+          return Effect.sync(() => {
+            started.push(target)
+          }).pipe(
+            Effect.andThen(target === "a.txt" ? Effect.void : Effect.never),
+            Effect.ensuring(
+              Effect.promise(async () => {
+                // Delayed on purpose: the fence has to *join* the finalizer, not
+                // merely request the interrupt.
+                await new Promise((resolve) => setTimeout(resolve, 50))
+                finalizers += 1
+              }),
+            ),
+          )
+        },
+      },
+    )
+    const turn = h.drive({ prompt: userPrompt("read both") }).catch(() => [])
+    await waitFor(() => (started.length >= 2 ? true : undefined))
+    // The first assertion has completed and deregistered; the second is outstanding.
+    await waitFor(() => (finalizers >= 1 ? true : undefined))
+    await h.turns.stop("session-1", "session deleted")
+    await turn
+    // Joined before the fence returned, so both finalizers have run.
+    expect(finalizers).toBe(2)
+    expect(running()).toBe(0)
+    await h.dispose()
+  })
+
   test("an aborted turn joins the assertion fiber it interrupts", async () => {
     const seen: AssertRequest[] = []
     let finalizers = 0
@@ -125,12 +172,12 @@ describe.skipIf(!WINDOWS)("the Windows job handle", () => {
   test("a teardown that cannot prove the tree is gone fails the turn and keeps the marker", async () => {
     const unprovable = unprovableJob()
     const h = harness({ turns: [[{ text: "ok" }]] }, { contain: () => unprovable.job })
-    const error = await h
-      .drive({ prompt: userPrompt("hello") })
-      .then(() => undefined)
-      .catch((cause: unknown) => cause)
+    const { parts, error } = await h.settle({ prompt: userPrompt("hello") })
     expect(error).toBeInstanceOf(TurnRefused)
     expect(String((error as Error).message)).toContain("could not be confirmed gone")
+    // The terminal success is withheld until the tree is confirmed gone: an
+    // unconfirmed teardown emits the error, never a successful finish (R6).
+    expect(parts.filter((part) => part.type === "finish")).toEqual([])
     // Kill-on-close remains the guarantee, so the handle is not released.
     expect(unprovable.closed()).toBe(0)
     expect(h.events.some((event) => event.event === "teardown.unconfirmed")).toBe(true)

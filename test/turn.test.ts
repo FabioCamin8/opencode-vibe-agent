@@ -223,6 +223,26 @@ describe("a turn", () => {
     }
   })
 
+  test("a utility session's file ask is refused at the callback, with no assertion", async () => {
+    // A title request must never reach the file-policy path, even when Vibe
+    // announces a perfectly valid call and asks for it (R5, SPEC §9.3).
+    const h = harness({
+      turns: [
+        [
+          { call: { id: "c1", tool: "write_file", input: { filePath: "new.txt", content: "alpha\n" } } },
+          { permission: { id: "c1" } },
+        ],
+      ],
+    })
+    try {
+      await h.drive({ prompt: userPrompt("a title"), kind: "title" })
+      expect(h.entries("permission-answer")[0]!.answer).toEqual({ outcome: { outcome: "cancelled" } })
+      expect(h.assertions).toEqual([])
+    } finally {
+      await h.dispose()
+    }
+  })
+
   test("initialize advertises no client capability", async () => {
     const h = harness({ turns: [[{ text: "ok" }]] })
     try {

@@ -157,6 +157,46 @@ describe("in a turn", () => {
     await h.dispose()
   })
 
+  test("a truncated turn keeps the marker", async () => {
+    // `max_tokens` is not a completion: the answer was cut off mid-work.
+    const h = harness({ turns: [[{ text: "partial" }, { stop: "max_tokens" }]] })
+    const parts = await h.drive({ prompt: first })
+    expect(parts.filter((part) => part.type === "finish")[0]?.finishReason).toEqual({
+      unified: "length",
+      raw: "max_tokens",
+    })
+    expect(h.storage.values.has(KEY)).toBe(true)
+    await h.dispose()
+  })
+
+  test("a refused turn keeps the marker", async () => {
+    const h = harness({ turns: [[{ text: "no" }, { stop: "refusal" }]] })
+    const parts = await h.drive({ prompt: first })
+    expect(parts.filter((part) => part.type === "finish")[0]?.finishReason).toEqual({
+      unified: "other",
+      raw: "refusal",
+    })
+    expect(h.storage.values.has(KEY)).toBe(true)
+    await h.dispose()
+  })
+
+  test("an unfinished call keeps the marker even on end_turn", async () => {
+    // Vibe says end_turn, but a call it announced never reached a terminal state,
+    // so its effect is unaccounted for.
+    const h = harness({
+      turns: [
+        [
+          { call: { id: "c2", tool: "write_file", input: { filePath: "c.txt", content: "c\n" } } },
+          { text: "no result" },
+        ],
+      ],
+    })
+    const parts = await h.drive({ prompt: first })
+    expect(parts.filter((part) => part.type === "finish")[0]?.finishReason.unified).toBe("stop")
+    expect(h.storage.values.has(KEY)).toBe(true)
+    await h.dispose()
+  })
+
   test("a refusal names the one action that continues the session", async () => {
     const storage = new MemoryStorage()
     storage.values.set(KEY, marker(first))

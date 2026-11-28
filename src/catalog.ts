@@ -15,7 +15,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { AcpClient, type ConfigOption } from "./acp/client.ts"
 import { childEnv, credentialMode, homePath, prepare } from "./runtime/home.ts"
-import type { SpawnSeam } from "./runtime/process.ts"
+import type { SpawnSeam, Teardown } from "./runtime/process.ts"
 
 export interface CatalogModel {
   readonly id: string
@@ -71,12 +71,13 @@ export async function discover(input: DiscoverInput): Promise<CatalogModel[]> {
       const session = await client.newSession(cwd)
       let options = session.configOptions ?? []
       let models = selectValues(options, "model")
-      if (models.length === 0) return []
       // The first advertisement can predate the remote catalog; one write loads it.
-      const loaded = await client.setConfigOption(session.sessionId, "model", models[0]!)
-      options = loaded.configOptions ?? options
-      const refreshed = selectValues(options, "model")
-      if (refreshed.length > 0) models = refreshed
+      const loaded = models.length === 0 ? undefined : await client.setConfigOption(session.sessionId, "model", models[0]!)
+      if (loaded) {
+        options = loaded.configOptions ?? options
+        const refreshed = selectValues(options, "model")
+        if (refreshed.length > 0) models = refreshed
+      }
 
       const catalog: CatalogModel[] = []
       let current = options
@@ -88,10 +89,13 @@ export async function discover(input: DiscoverInput): Promise<CatalogModel[]> {
         const name = optionValueName(current, "model", id) ?? id
         catalog.push({ id, name, thinking: selectValues(current, "thinking") })
       }
+      // Confirmed before the catalogue is handed back: an unproven teardown is an
+      // error here, never a discarded note. The `finally` close is a no-op then.
+      await confirmedGone(client)
       return catalog
     } finally {
       input.signal?.removeEventListener("abort", onAbort)
-      await client.close().catch(() => ({ confirmed: false }))
+      await client.close().catch(() => {})
     }
   } finally {
     rmSync(cwd, { recursive: true, force: true })
@@ -100,6 +104,20 @@ export async function discover(input: DiscoverInput): Promise<CatalogModel[]> {
 
 function option(options: readonly ConfigOption[], id: string): ConfigOption | undefined {
   return options.find((candidate) => candidate.id === id)
+}
+
+/**
+ * Closes the discovery child and refuses when its tree cannot be proven gone: the
+ * catalogue would otherwise describe a session whose orphan is still running.
+ */
+async function confirmedGone(client: AcpClient): Promise<void> {
+  const teardown: Teardown | undefined = await client.close().catch(() => undefined)
+  if (teardown && !teardown.confirmed) {
+    throw new DiscoveryRefused(
+      `vibe-agent: the discovery process tree could not be confirmed gone (${teardown.note ?? "unknown reason"}). ` +
+        "The Job Object's kill-on-close remains in effect.",
+    )
+  }
 }
 
 function selectValues(options: readonly ConfigOption[], id: string): string[] {

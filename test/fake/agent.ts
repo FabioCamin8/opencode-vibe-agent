@@ -13,6 +13,7 @@
 //     "initialModels": ["m1"],        // advertised before the first model write
 //     "identity": { "id": "user-1" }, // identity/read answer
 //     "account": { "status": "ready", "plan": { "kind": "chat", ... }, "apiKey": null },
+//     "accountByModel": { "m1": { ... } },  // account/read answer for the *current* model
 //     "failIdentity": true,           // identity/read answers an error
 //     "failAccount": true,            // account/read answers an error
 //     "onCancel": "hang" | "answer",  // what a running prompt does when cancelled
@@ -26,6 +27,7 @@
 //   { "update": { "id": "c1", "status": "completed", "text": "ok" } }
 //   { "usage": { "promptTokens": 10, "completionTokens": 2 } }
 //   { "permission": { "id": "c1", "tool": "write_file", "options": [...] } }
+//   { "permissions": [{ "id": "c1" }, { "id": "c2" }] }   // concurrent asks
 //   { "afterMs": 20 } | { "stop": "cancelled" }
 
 import { appendFileSync, writeFileSync } from "node:fs"
@@ -48,6 +50,12 @@ interface Step {
     readonly tool?: string
     readonly options?: ReadonlyArray<{ readonly optionId: string; readonly kind?: string; readonly name?: string }>
   }
+  /** Several asks in flight at once, which is how a real turn overlaps them. */
+  readonly permissions?: ReadonlyArray<{
+    readonly id?: string
+    readonly tool?: string
+    readonly options?: ReadonlyArray<{ readonly optionId: string; readonly kind?: string; readonly name?: string }>
+  }>
   readonly afterMs?: number
   readonly stop?: string
 }
@@ -57,6 +65,8 @@ interface Script {
   readonly initialModels?: readonly string[]
   readonly identity?: Record<string, unknown>
   readonly account?: Record<string, unknown>
+  /** The answer for the model currently selected, as the real runtime builds it. */
+  readonly accountByModel?: Readonly<Record<string, Record<string, unknown>>>
   readonly failIdentity?: boolean
   readonly failAccount?: boolean
   readonly onCancel?: "hang" | "answer"
@@ -233,32 +243,48 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string): Promise<
       continue
     }
     if (step.permission) {
-      const permission = step.permission
-      // Vibe sends the call id and nothing else; the client must have seen the
-      // announcement to know what the request means.
-      const params = {
-        sessionId,
-        toolCall: { toolCallId: permission.id ?? "call-1" },
-        options: permission.options ?? [
-          { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
-          { optionId: "allow_always", name: "Allow for remainder of this session", kind: "allow_always" },
-          { optionId: "allow_always_permanent", name: "Always allow", kind: "allow_always" },
-          { optionId: "reject_once", name: "Deny", kind: "reject_once" },
-        ],
-      }
-      try {
-        const answer = (await requestClient("session/request_permission", params)) as {
-          outcome?: { outcome?: string; optionId?: string }
-        }
-        log({ ev: "permission-answer", id: permission.id, answer })
-      } catch (error) {
-        log({ ev: "permission-error", id: permission.id, error: String(error) })
-      }
+      await ask(step.permission, sessionId)
+      continue
+    }
+    if (step.permissions) {
+      // Concurrent asks: the client's answers must not be serialised away.
+      await Promise.all(step.permissions.map((permission) => ask(permission, sessionId)))
       continue
     }
     if (step.stop !== undefined) return step.stop
   }
   return "end_turn"
+}
+
+/** One `session/request_permission`, answered or logged as failed. */
+async function ask(
+  permission: Readonly<{
+    readonly id?: string
+    readonly tool?: string
+    readonly options?: ReadonlyArray<{ readonly optionId: string; readonly kind?: string; readonly name?: string }>
+  }>,
+  sessionId: string,
+): Promise<void> {
+  // Vibe sends the call id and nothing else; the client must have seen the
+  // announcement to know what the request means.
+  const params = {
+    sessionId,
+    toolCall: { toolCallId: permission.id ?? "call-1" },
+    options: permission.options ?? [
+      { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+      { optionId: "allow_always", name: "Allow for remainder of this session", kind: "allow_always" },
+      { optionId: "allow_always_permanent", name: "Always allow", kind: "allow_always" },
+      { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+    ],
+  }
+  try {
+    const answer = (await requestClient("session/request_permission", params)) as {
+      outcome?: { outcome?: string; optionId?: string }
+    }
+    log({ ev: "permission-answer", id: permission.id, answer })
+  } catch (error) {
+    log({ ev: "permission-error", id: permission.id, error: String(error) })
+  }
 }
 
 async function handle(line: string): Promise<void> {
@@ -349,18 +375,22 @@ async function handle(line: string): Promise<void> {
       return
     }
     case "account/read": {
-      log({ ev: "recv", method, sessionId: params.sessionId })
+      log({ ev: "recv", method, sessionId: params.sessionId, model: currentModel })
       if (script.failAccount) {
         send({ id, error: { code: -32000, message: "account unavailable" } })
         return
       }
+      // Vibe builds the view from the session's *active* model, so a per-model
+      // answer is what a stale lookup would read from the previous selection.
+      const byModel = script.accountByModel?.[currentModel]
       send({
         id,
-        result: script.account ?? {
-          status: "ready",
-          plan: { kind: "chat", name: "PRO", title: "Pro" },
-          apiKey: null,
-        },
+        result: byModel ??
+          script.account ?? {
+            status: "ready",
+            plan: { kind: "chat", name: "PRO", title: "Pro" },
+            apiKey: null,
+          },
       })
       return
     }

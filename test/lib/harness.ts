@@ -81,6 +81,8 @@ export interface Harness {
   /** The environment the last child process actually received. */
   childEnv(): Record<string, string>
   drive(options: DriveOptions): Promise<LanguageModelV3StreamPart[]>
+  /** Runs one turn and returns the parts it emitted, even when the turn throws. */
+  settle(options: DriveOptions): Promise<Settled>
   dispose(): Promise<void>
 }
 
@@ -156,12 +158,26 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
       return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Record<string, string>) : {}
     },
     drive: async (drive) => driveTurn(turns, { ...drive, location: drive.location ?? cwd }),
+    settle: (drive) => settleTurn(turns, { ...drive, location: drive.location ?? cwd }),
     dispose: () => turns.dispose(),
   }
 }
 
+/** What one turn settled with: its stream parts and the error, if any. */
+export interface Settled {
+  readonly parts: LanguageModelV3StreamPart[]
+  readonly error: unknown
+}
+
 /** Runs one turn and returns the stream parts the converter produced. */
 export async function driveTurn(turns: Turns, options: DriveOptions): Promise<LanguageModelV3StreamPart[]> {
+  const { parts, error } = await settleTurn(turns, options)
+  if (error !== undefined) throw error
+  return parts
+}
+
+/** Runs one turn without throwing, so a failed turn's stream can be inspected. */
+export async function settleTurn(turns: Turns, options: DriveOptions): Promise<Settled> {
   const parts: LanguageModelV3StreamPart[] = []
   const convert = converter()
   const binding: TurnBinding = {
@@ -181,8 +197,13 @@ export async function driveTurn(turns: Turns, options: DriveOptions): Promise<La
       for (const part of convert(event)) parts.push(part)
     },
   }
-  await turns.run(input)
-  return parts
+  let error: unknown
+  try {
+    await turns.run(input)
+  } catch (cause) {
+    error = cause
+  }
+  return { parts, error }
 }
 
 function promptText(prompt: unknown): string {

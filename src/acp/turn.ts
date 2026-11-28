@@ -1,18 +1,25 @@
 // One admitted turn: one fresh child, one fresh Vibe session (SPEC §3.1, §9).
 //
 // A turn is the unit of ownership. It starts a contained `vibe-acp`, opens one
-// ACP session in the location its binding pinned, establishes the managed-policy
-// answer and the allowance, sets model, thinking and mode, records the
-// crash-safe admission marker, and prompts. Everything a turn starts is fenced
-// and killed by the same object: abort, stream close, `session.deleted` and
-// dispose all funnel into `fence()`, which stops admission, interrupts the turn's
-// one assertion fiber — joined, so its finalizer runs — sends `session/cancel`,
-// and then always kills the job.
+// ACP session in the location its binding pinned, selects model, thinking and
+// approval mode, establishes the managed-policy answer and the allowance, records
+// the crash-safe admission marker, and prompts. Everything a turn starts is fenced
+// and killed by the same object: abort, stream close, `session.deleted`, dispose
+// and every other terminal path funnel into `joinFibers()` — which interrupts and
+// joins the turn's outstanding assertion fibers, so their finalizers run — and
+// then into `fence()`/`teardown()`, which cancel and always kill the job.
+//
+// Authorization is OpenCode's own (SPEC §9.5): `ctx.permission.assert` evaluates
+// the host's effective policy and may publish OpenCode's own approval prompt. The
+// plugin neither evaluates rules nor suppresses a prompt; the packaged-host proof
+// that the prompt and its finalizer survive interruption is the W6 gate, not yet
+// run.
 //
 // Utility turns (title, compaction, generate) run in their own child, in a
 // generated home that refuses every route, in an empty scratch directory, with a
-// permission callback that answers nothing, so they cannot execute anything
-// (SPEC §9.3). They have live records too, so a fence reaches them.
+// permission callback that rejects every request without asserting anything, so
+// they cannot execute anything (SPEC §9.3). They have live records too, so a fence
+// reaches them.
 
 import { createHash, randomUUID } from "node:crypto"
 import { mkdtempSync, rmSync, statSync } from "node:fs"
@@ -191,6 +198,14 @@ export class TurnRefused extends Error {
  */
 const SUBSCRIPTION_PLAN = "chat"
 
+/**
+ * The only ACP stop reason that ends a turn on its own terms. `max_tokens` is a
+ * truncated answer, `refusal` is a refusal, `cancelled` was cancelled and
+ * `max_turn_requests` hit a limit: each can leave work unaccounted, so none of
+ * them may clear the admission marker.
+ */
+const CLEAN_STOPS: ReadonlySet<string> = new Set(["end_turn"])
+
 export class Turns {
   private readonly live = new Map<string, Live>()
   /** Utility turns, per session, so a fence and dispose can reach them too. */
@@ -316,50 +331,78 @@ export class Turns {
     input.signal.addEventListener("abort", onAbort, { once: true })
     let client: AcpClient | undefined
     let failure: unknown
+    let response: PromptResponse | undefined
     let clean = false
     try {
       client = await this.open(live, input, { utility: false, cwd: live.binding.location })
       const session = await client.newSession(live.binding.location)
       live.acp = session.sessionId
-      const account = await this.policy(client, live.acp, live.fenced)
+      // The final model, thinking level and approval mode are selected *first*:
+      // Vibe's account answer describes the session's active model, so a read
+      // before the selection describes the previous model (§9.9).
       await this.controls(client, session.sessionId, session.configOptions ?? [], input, live.fenced)
-      // The allowance is decided for the model that will actually run, and only
-      // then; a plan that cannot be established never reaches a prompt.
+      await this.identity(client, live.acp, live.fenced)
+      const account = await this.account(client, live.acp, live.fenced)
       this.allowance(account)
       if (live.fenced.value) return
       // The marker goes down before the first byte that can cause an effect.
       await this.options.admission.set(STORAGE_ADMISSION + sessionID, markerOf(live.turnID, rendered))
       if (live.fenced.value) return
-      const response = await client.prompt(live.acp, content(rendered) as unknown as Array<Record<string, unknown>>)
-      this.finish(live, response)
-      clean = !live.fenced.value
+      response = await client.prompt(live.acp, content(rendered) as unknown as Array<Record<string, unknown>>)
+      clean = this.cleanResponse(live, response)
     } catch (error) {
       failure = error
     } finally {
       input.signal.removeEventListener("abort", onAbort)
-      if (live.fenced.value) this.stopped(live, "cancelled")
+      // Every terminal path joins the outstanding assertions before the tree goes.
+      await this.joinFibers(live)
+      if (live.fenced.value) clean = false
       const teardown = await this.teardown(live, client)
       // Kill-on-close is the last-resort guarantee, so an unconfirmed teardown is
       // reported and the turn fails rather than pretending the tree is gone. It
       // also keeps the marker: the effects of this turn are still unaccounted.
       if (teardown && !teardown.confirmed) {
         this.note("teardown.unconfirmed", { sessionID, note: teardown.note })
+        clean = false
         if (failure === undefined) {
           failure = new TurnRefused(
             `vibe-agent: the Vibe process tree could not be confirmed gone (${teardown.note ?? "unknown reason"}), ` +
               "so the turn did not complete cleanly. The Job Object's kill-on-close remains in effect.",
           )
         }
-        clean = false
       }
-      // Cleared only after a confirmed clean completion, never earlier.
-      if (clean) await this.options.admission.remove(STORAGE_ADMISSION + sessionID).catch(() => {})
+      if (failure !== undefined) {
+        // The error is this turn's terminal event; a fence also reports why the
+        // stream was cut, so the host sees a well-formed finish.
+        if (live.fenced.value) this.stopped(live, "cancelled")
+      } else if (live.fenced.value) {
+        this.stopped(live, "cancelled")
+      } else if (response !== undefined) {
+        // The terminal success is emitted only now, with the tree confirmed gone.
+        this.finish(live, response)
+        // Cleared only after a confirmed clean completion, never earlier.
+        if (clean) await this.options.admission.remove(STORAGE_ADMISSION + sessionID).catch(() => {})
+      }
     }
+    // A fenced turn was cancelled by the host: the stream already reported that,
+    // and the cancellation is not a failure of the turn.
     if (live.fenced.value) return
     if (failure !== undefined) throw failure
   }
 
-  /** The utility profile: own home, empty cwd, a callback that answers nothing. */
+  /**
+   * Whether a resolved prompt is a clean completion (§9.7): Vibe reported
+   * `end_turn`, every announced call settled, and the turn was not fenced. A
+   * cancellation, a refusal, a truncated answer and an unfinished call all keep
+   * the marker, because each can leave an effect unaccounted.
+   */
+  private cleanResponse(live: Live, response: PromptResponse): boolean {
+    if (live.fenced.value) return false
+    if (live.open.size > 0) return false
+    return CLEAN_STOPS.has(String(response.stopReason))
+  }
+
+  /** The utility profile: own home, empty cwd, a callback that rejects every ask. */
   private async utilityTurn(input: RunInput): Promise<void> {
     const sessionID = input.binding.sessionID
     this.launchable(sessionID)
@@ -371,22 +414,45 @@ export class Turns {
       }
       input.signal.addEventListener("abort", onAbort, { once: true })
       let client: AcpClient | undefined
+      let failure: unknown
+      let response: PromptResponse | undefined
       try {
         client = await this.open(live, input, { utility: true, cwd: this.utilityDirectory() })
         const session = await client.newSession(this.utilityDirectory())
         live.acp = session.sessionId
-        const account = await this.policy(client, live.acp, live.fenced)
+        // Same order as a primary turn: the selection first, then the allowance,
+        // which is decided for the model that will actually run.
         await this.controls(client, session.sessionId, session.configOptions ?? [], input, live.fenced)
-        // A title or compaction request is inference too: the allowance is checked
-        // before its prompt exactly as a primary turn's is.
+        await this.identity(client, live.acp, live.fenced)
+        const account = await this.account(client, live.acp, live.fenced)
         this.allowance(account)
-        if (live.fenced.value) return this.stopped(live, "cancelled")
-        const response = await client.prompt(live.acp, utility(rendered) as unknown as Array<Record<string, unknown>>)
-        this.finish(live, response)
+        if (live.fenced.value) return
+        response = await client.prompt(live.acp, utility(rendered) as unknown as Array<Record<string, unknown>>)
+      } catch (error) {
+        failure = error
       } finally {
         input.signal.removeEventListener("abort", onAbort)
-        await this.teardown(live, client)
+        await this.joinFibers(live)
+        const teardown = await this.teardown(live, client)
+        // A utility child that cannot be proven gone is reported, never dropped:
+        // the caller asked for a result, not for a best effort.
+        if (teardown && !teardown.confirmed && failure === undefined) {
+          this.note("teardown.unconfirmed", { sessionID, note: teardown.note })
+          failure = new TurnRefused(
+            `vibe-agent: the Vibe process tree for this ${live.binding.kind} request could not be confirmed gone ` +
+              `(${teardown.note ?? "unknown reason"}). The Job Object's kill-on-close remains in effect.`,
+          )
+        }
+        if (failure !== undefined) {
+          if (live.fenced.value) this.stopped(live, "cancelled")
+        } else if (live.fenced.value) {
+          this.stopped(live, "cancelled")
+        } else if (response !== undefined) {
+          // Emitted only after the teardown above was confirmed.
+          this.finish(live, response)
+        }
       }
+      if (failure !== undefined) throw failure
     })()
     live.done = started.catch(() => {})
     // Registered so a fence and dispose can reach this child too.
@@ -445,7 +511,9 @@ export class Turns {
       env,
       ...(launcher.seam ? { seam: launcher.seam } : {}),
       onUpdate: (notification) => this.update(live, notification.sessionId, notification.update),
-      onPermission: (request) => this.permission(live, request),
+      // A utility session may never ask: its callback rejects every request at
+      // entry, with no assertion and no child-side effect (§9.3).
+      onPermission: options.utility ? rejectPermission : (request) => this.permission(live, request),
     })
     live.client = client
     await client.initialize()
@@ -454,21 +522,15 @@ export class Turns {
   }
 
   /**
-   * The managed-policy gate (§9.9): both official extensions must answer, and
-   * neither may report an organisation, a workspace or a status Vibe documents as
-   * managed. A failure of either call is a refusal, not a default. The account
-   * answer is returned so the allowance check can read it once the model is set.
+   * The managed-policy gate (§9.9): `identity/read` must answer, and it may not
+   * report an organisation or a workspace. A failure is a refusal, not a default.
+   * It is read after the model selection, in the same pass as the account, so both
+   * answers describe the session the turn will actually use.
    */
-  private async policy(
-    client: AcpClient,
-    acp: string,
-    fenced: { readonly value: boolean },
-  ): Promise<Record<string, unknown>> {
+  private async identity(client: AcpClient, acp: string, fenced: { readonly value: boolean }): Promise<void> {
     let identity: Record<string, unknown>
-    let account: Record<string, unknown>
     try {
       identity = await client.readIdentity(acp)
-      account = await client.readAccount(acp)
     } catch (error) {
       if (fenced.value) throw new TurnRefused("vibe-agent: the turn was fenced")
       throw new TurnRefused(
@@ -487,23 +549,67 @@ export class Turns {
     if (typeof identity.id !== "string" || identity.id.length === 0) {
       throw new TurnRefused("vibe-agent: Vibe's identity/read answer carries no identity, so the turn is refused")
     }
+  }
+
+  /**
+   * The account answer for the model that has just been selected (§9.9). Vibe
+   * builds it from the session's *active* model: `AccountView.status` is `ready`
+   * only when that model's provider backend is Vibe's Mistral inference backend
+   * (`.upstream/mistral-vibe/vibe/app_server/_account.py:402-404`, which returns an
+   * `UNAVAILABLE` view when `is_active_model_mistral()` is false, and `:414-421`,
+   * the only place a `READY` view is built). Reading it before the selection would
+   * describe the model the session started on, so the order is part of the gate.
+   */
+  private async account(
+    client: AcpClient,
+    acp: string,
+    fenced: { readonly value: boolean },
+  ): Promise<Record<string, unknown>> {
+    let account: Record<string, unknown>
+    try {
+      account = await client.readAccount(acp)
+    } catch (error) {
+      if (fenced.value) throw new TurnRefused("vibe-agent: the turn was fenced")
+      throw new TurnRefused(
+        `vibe-agent: the managed-policy check failed, so the turn is refused (${sanitize(error, 400)})`,
+      )
+    }
     if (account.status !== "ready") {
       throw new TurnRefused(
         `vibe-agent: Vibe reports the account status ` +
-          `${typeof account.status === "string" ? account.status : "unknown"}, so the turn is refused ` +
-          "before any inference.",
+          `${typeof account.status === "string" ? `\`${account.status}\`` : "unknown"} for the selected model, so the ` +
+          "turn is refused before any inference. Vibe answers `unavailable` when the selected model's provider is " +
+          "not its Mistral inference backend, when no Mistral provider is configured, or when the account read " +
+          "failed; `unauthorized` and `missing_key` mean the credential was rejected or absent.",
       )
     }
     return account
   }
 
   /**
-   * The allowance gate (B3, SPEC §9.8): only Vibe's own sign-in with the
-   * subscription chat plan may reach inference. Vibe reports the plan kind and
-   * whether the active credential is an API key in `account/read`; anything else —
-   * an API plan, Mistral Code, an unknown or missing plan, an API key material in
-   * the view — is refused here, after the final model is selected and before any
-   * prompt. There is no fallback: this plugin never bills the API allowance.
+   * The allowance gate (§9.9): only Vibe's own sign-in with the subscription chat
+   * plan may reach inference. Vibe reports the plan kind and, for an API-key
+   * credential, an `apiKey` view in `account/read`; anything else — an API plan,
+   * Mistral Code, an unknown or missing plan, an API key in the view — is refused
+   * here, after the final model is selected and before any prompt. There is no
+   * fallback: this plugin never bills the API allowance.
+   *
+   * The positive signal is limited, and this is the exact limit:
+   * - `apiKey` is positive evidence of an API key. `_api_key`
+   *   (`_account.py:470-478`) returns the key only when the resolved credential
+   *   snapshot's kind is `api_key` and its header starts with `Bearer `, and
+   *   `_credentials_port.py:10` lists exactly three kinds: `api_key`,
+   *   `oauth_access_token` and `oidc_id_token`. So `apiKey` present means the
+   *   active credential is an API key.
+   * - `apiKey` *absent* is not positive evidence of a user token: a `Bearer`-less
+   *   api_key snapshot is absent from the view too. No ACP-visible field names the
+   *   credential kind, so the plugin cannot certify the official sign-in
+   *   positively; the README states that limit.
+   * - The plan family is not evidence either: plan kind `chat` covers every Vibe
+   *   subscription tier including the free tier, and the credential scope
+   *   `_KEY_SCOPES` maps a chat-scoped API key to the same `vibe` scope. What this
+   *   gate checks is the plan family, not the remaining allowance, which Vibe
+   *   enforces itself.
    */
   private allowance(account: Record<string, unknown>): void {
     const plan = account.plan
@@ -516,8 +622,7 @@ export class Turns {
           "Sign in with `vibe --setup` on a Vibe subscription account and retry.",
       )
     }
-    // Vibe's own answer for the credential: an API key view is present only when
-    // the active credential *is* an API key (`_api_key`: None for a user token).
+    // The one positive credential signal Vibe's ACP answer carries: an API key.
     if (account.apiKey !== undefined && account.apiKey !== null) {
       throw new TurnRefused(
         "vibe-agent: Vibe reports an API key as the active credential, so the turn is refused. " +
@@ -696,8 +801,7 @@ export class Turns {
       resources: [...check.resources],
       metadata: { provider: binding.provider, tool: mapping.tool, target: mapping.target },
     }))
-    const outcome = await decide(this.options.assert, asserts, (fiber) => live.fibers.add(fiber))
-    live.fibers.clear()
+    const outcome = await decide(this.options.assert, asserts, live.fibers)
     if (outcome === "interrupted" || live.fenced.value) return "cancelled"
     if (outcome === "rejected") {
       // A plain rejection ends the step: fence the turn before answering, so the
@@ -711,20 +815,28 @@ export class Turns {
   // ------------------------------------------------------------------- fencing
 
   /**
-   * Stops admission, interrupts and *joins* the turn's assertion fiber — whose
-   * finalizer is what removes a pending approval from the host's UI — sends
-   * `session/cancel`, and kills the child's tree. Idempotent, and the only stop a
-   * turn has.
+   * Interrupts and *joins* every outstanding assertion fiber of this turn — their
+   * finalizers are what remove a pending approval from the host's UI. It is the
+   * one fence every terminal path runs: a clean finish, a prompt failure, abort,
+   * `session.deleted`, dispose, and an ACP close that surfaces as a failed prompt.
+   * Only the fiber that completes deregisters itself (`decide`), so an overlapping
+   * assertion stays reachable here. Idempotent.
+   */
+  private async joinFibers(live: Live): Promise<void> {
+    const fibers = [...live.fibers]
+    live.fibers.clear()
+    await Promise.all(fibers.map((fiber) => Effect.runPromise(Fiber.interrupt(fiber)).catch(() => undefined)))
+  }
+
+  /**
+   * Stops admission, joins the turn's assertion fibers, sends `session/cancel`, and
+   * kills the child's tree. Idempotent, and the only stop a turn has.
    */
   private async fence(live: Live, reason: string): Promise<void> {
     if (live.fenced.value) return
     live.fenced.value = true
     this.note("turn.fenced", { sessionID: live.binding.sessionID, reason })
-    const fibers = [...live.fibers]
-    live.fibers.clear()
-    // Joined, not fire-and-forget: the fence is complete only when the assertion's
-    // finalizer has run, on every exit including an unexpected ACP closure.
-    await Promise.all(fibers.map((fiber) => Effect.runPromise(Fiber.interrupt(fiber)).catch(() => undefined)))
+    await this.joinFibers(live)
     const client = live.client
     if (!client) return
     if (live.acp !== "") void client.cancel(live.acp)
@@ -754,6 +866,14 @@ function liveFor(input: RunInput): Live {
     acp: "",
     done: Promise.resolve(),
   }
+}
+
+/**
+ * The permission callback of a utility session: every request is cancelled at
+ * entry — not mapped, not asserted, and never reaching the host (§9.3).
+ */
+async function rejectPermission(): Promise<PermissionAnswer> {
+  return "cancelled"
 }
 
 function option(options: ReadonlyArray<ConfigOption>, id: string): ConfigOption | undefined {

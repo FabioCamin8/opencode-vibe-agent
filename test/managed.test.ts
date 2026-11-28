@@ -1,20 +1,29 @@
 // The managed-policy gate (SPEC §9.9) and the allowance gate (SPEC §9.8, B3).
 //
-// `identity/read` and `account/read` are called before the first prompt. An
-// organisation, a workspace, a status Vibe reports as not ready, a plan that is
-// not the subscription chat plan, an API key as the active credential, or a
-// failure of either call refuses the turn: the default is never "managed policy
-// probably does not apply" and never "the API allowance is close enough".
+// `identity/read` and `account/read` are called after the final model is selected
+// and before the first prompt. An organisation, a workspace, a status Vibe reports
+// as not ready for the *selected* model, a plan that is not the subscription chat
+// plan, an API key as the active credential, or a failure of either call refuses
+// the turn: the default is never "managed policy probably does not apply", never
+// "the account answer for the previous model is close enough" and never "the API
+// allowance is close enough".
+//
+// Vibe builds `AccountView` from the session's active model, so these fixtures give
+// the fake a per-model answer: a read ordered before the selection would see the
+// model the session started on.
 
 import { describe, expect, test } from "bun:test"
 import { STORAGE_ADMISSION } from "../src/config.ts"
 import { TurnRefused } from "../src/acp/turn.ts"
-import { harness, userPrompt } from "./lib/harness.ts"
+import { harness, userPrompt, type LogEntry } from "./lib/harness.ts"
 
 const PROMPT = userPrompt("do the thing")
 
 /** The account a subscription account reports: chat plan, no API key. */
 const CHAT = { status: "ready", plan: { kind: "chat", name: "PRO", title: "Pro" }, apiKey: null }
+
+/** What Vibe reports when the selected model is not on its Mistral backend. */
+const NOT_MISTRAL = { status: "unavailable", plan: CHAT.plan, apiKey: null }
 
 async function refusal(script: unknown): Promise<string> {
   const h = harness({ turns: [[{ text: "should never run" }]], ...(script as object) })
@@ -31,6 +40,11 @@ async function refusal(script: unknown): Promise<string> {
   expect(h.storage.values.has(STORAGE_ADMISSION + "session-1")).toBe(false)
   await h.dispose()
   return message
+}
+
+/** The position of the first entry matching `probe`, or -1. */
+function index(log: LogEntry[], probe: (entry: LogEntry) => boolean): number {
+  return log.findIndex(probe)
 }
 
 describe("the managed-policy gate", () => {
@@ -132,6 +146,63 @@ describe("the allowance gate (B3)", () => {
     expect(h.entries("recv").filter((entry) => entry.method === "session/prompt")).toEqual([])
     expect(h.storage.values.size).toBe(0)
     await h.dispose()
+  })
+
+  test("the account is read for the final model, after the selection and before the prompt", async () => {
+    const h = harness({
+      turns: [[{ text: "done" }]],
+      models: [
+        { id: "other-model", name: "Other" },
+        { id: "test-model", name: "Test", thinking: ["low"] },
+      ],
+      // The model the session starts on reports a non-ready status; the selected
+      // one is the subscription account. A read ordered before the selection would
+      // see the first answer and refuse a turn that is allowed.
+      accountByModel: { "other-model": { status: "suspended" }, "test-model": CHAT },
+    })
+    const out = await h.drive({ prompt: PROMPT, model: "test-model" })
+    expect(out.length).toBeGreaterThan(0)
+    const log = h.log()
+    const selection = index(log, (entry) => entry.ev === "config" && entry.configId === "model")
+    const read = index(log, (entry) => entry.ev === "recv" && entry.method === "account/read")
+    const prompt = index(log, (entry) => entry.ev === "recv" && entry.method === "session/prompt")
+    expect(selection).toBeGreaterThanOrEqual(0)
+    expect(selection).toBeLessThan(read)
+    expect(read).toBeLessThan(prompt)
+    // The fake reports the model the read was answered for.
+    expect(h.entries("recv").find((entry) => entry.method === "account/read")!.model).toBe("test-model")
+    await h.dispose()
+  })
+
+  test("a refusal for the final model is not masked by the initial model's answer", async () => {
+    const h = harness({
+      turns: [[{ text: "never" }]],
+      models: [
+        { id: "other-model", name: "Other" },
+        { id: "test-model", name: "Test", thinking: ["low"] },
+      ],
+      // The reverse of the stale case: the initial model is allowed, the selected
+      // one is not. A read ordered before the selection would admit this turn.
+      accountByModel: { "other-model": CHAT, "test-model": { status: "unauthorized" } },
+    })
+    await expect(h.drive({ prompt: PROMPT, model: "test-model" })).rejects.toThrow(/`unauthorized`/)
+    expect(h.entries("recv").filter((entry) => entry.method === "session/prompt")).toEqual([])
+    expect(h.storage.values.size).toBe(0)
+    await h.dispose()
+  })
+
+  test("a final model that is not on Vibe's Mistral provider is refused", async () => {
+    // Vibe answers `unavailable` for the account when the selected model's provider
+    // backend is not Mistral (`_account.py:402`), whatever the plan says.
+    const message = await refusal({
+      models: [
+        { id: "other-model", name: "Other" },
+        { id: "test-model", name: "Test", thinking: ["low"] },
+      ],
+      accountByModel: { "other-model": CHAT, "test-model": NOT_MISTRAL },
+    })
+    expect(message).toContain("`unavailable`")
+    expect(message).toContain("not its Mistral inference backend")
   })
 })
 

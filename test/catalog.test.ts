@@ -9,7 +9,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DiscoveryRefused, discover, type CatalogModel } from "../src/catalog.ts"
-import { ContainmentError } from "../src/runtime/process.ts"
+import { ContainmentError, stopAll } from "../src/runtime/process.ts"
 import { UTILITY_TOOL } from "../src/config.ts"
 import { AGENT } from "./lib/harness.ts"
 
@@ -85,4 +85,32 @@ describe("discover", () => {
     expect(error).toBeInstanceOf(DiscoveryRefused)
     expect(String((error as Error).message)).toContain("stopped")
   })
+
+  // Last in the file: an unprovable teardown deliberately keeps its registration,
+  // so it must not colour another test's process accounting. The job reports
+  // nothing about its members, which is what an unconfirmed kill looks like.
+  test.skipIf(process.platform !== "win32")(
+    "a discovery child whose tree cannot be proven gone is an error",
+    async () => {
+      const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+      let active: number | undefined = undefined
+      const job = { active: () => active, terminate: () => {}, close: () => {} }
+      const error = await discover({
+        binary: process.execPath,
+        args: f.args,
+        root: f.root,
+        env: process.env,
+        seam: { contain: () => job },
+      }).then(
+        () => undefined,
+        (cause: unknown) => cause,
+      )
+      expect(error).toBeInstanceOf(DiscoveryRefused)
+      expect(String((error as Error).message)).toContain("could not be confirmed gone")
+      // Once the job reports itself empty, the retained registration is released,
+      // so this fixture cannot colour another file's process accounting.
+      active = 0
+      await stopAll()
+    },
+  )
 })
