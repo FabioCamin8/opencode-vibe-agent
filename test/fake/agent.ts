@@ -28,10 +28,19 @@
 //   { "usage": { "promptTokens": 10, "completionTokens": 2 } }
 //   { "permission": { "id": "c1", "tool": "write_file", "options": [...] } }
 //   { "permissions": [{ "id": "c1" }, { "id": "c2" }] }   // concurrent asks
+//   { "backgroundPermission": { "id": "c1" } }  // ask, without waiting for the answer
+//   { "failPrompt": "message" }      // answer the in-flight prompt with an error
 //   { "afterMs": 20 } | { "stop": "cancelled" }
 
 import { appendFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+
+/** One `session/request_permission` the script asks for. */
+interface Ask {
+  readonly id?: string
+  readonly tool?: string
+  readonly options?: ReadonlyArray<{ readonly optionId: string; readonly kind?: string; readonly name?: string }>
+}
 
 interface Step {
   readonly text?: string
@@ -45,17 +54,16 @@ interface Step {
     readonly withInput?: { readonly tool: string; readonly input: unknown }
   }
   readonly usage?: Record<string, unknown>
-  readonly permission?: {
-    readonly id?: string
-    readonly tool?: string
-    readonly options?: ReadonlyArray<{ readonly optionId: string; readonly kind?: string; readonly name?: string }>
-  }
+  readonly permission?: Ask
   /** Several asks in flight at once, which is how a real turn overlaps them. */
-  readonly permissions?: ReadonlyArray<{
-    readonly id?: string
-    readonly tool?: string
-    readonly options?: ReadonlyArray<{ readonly optionId: string; readonly kind?: string; readonly name?: string }>
-  }>
+  readonly permissions?: ReadonlyArray<Ask>
+  /**
+   * An ask that is *not* awaited, so the script can end the prompt while the
+   * approval is still outstanding - the overlap the join has to survive.
+   */
+  readonly backgroundPermission?: Ask
+  /** Answer the in-flight `session/prompt` with an error, mid-script. */
+  readonly failPrompt?: string
   readonly afterMs?: number
   readonly stop?: string
 }
@@ -183,7 +191,7 @@ function configOptions(): unknown[] {
 }
 
 /** A prompt that is cancelled either answers cancelled or is only ended by a kill. */
-async function runSteps(steps: ReadonlyArray<Step>, sessionId: string): Promise<string> {
+async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId: number | undefined): Promise<string> {
   for (const step of steps) {
     if (cancelled && script.onCancel !== "hang") return "cancelled"
     if (step.afterMs !== undefined) await delay(step.afterMs)
@@ -246,6 +254,18 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string): Promise<
       await ask(step.permission, sessionId)
       continue
     }
+    if (step.backgroundPermission) {
+      // Deliberately not awaited: the ask must still be outstanding when the next
+      // step ends the prompt, which is the overlap under test.
+      void ask(step.backgroundPermission, sessionId)
+      continue
+    }
+    if (step.failPrompt !== undefined) {
+      // The prompt fails while an approval is pending, so the turn reaches its
+      // finally with a fiber the fence is already joining.
+      send({ id: promptId, error: { code: -32000, message: step.failPrompt } })
+      continue
+    }
     if (step.permissions) {
       // Concurrent asks: the client's answers must not be serialised away.
       await Promise.all(step.permissions.map((permission) => ask(permission, sessionId)))
@@ -257,14 +277,7 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string): Promise<
 }
 
 /** One `session/request_permission`, answered or logged as failed. */
-async function ask(
-  permission: Readonly<{
-    readonly id?: string
-    readonly tool?: string
-    readonly options?: ReadonlyArray<{ readonly optionId: string; readonly kind?: string; readonly name?: string }>
-  }>,
-  sessionId: string,
-): Promise<void> {
+async function ask(permission: Ask, sessionId: string): Promise<void> {
   // Vibe sends the call id and nothing else; the client must have seen the
   // announcement to know what the request means.
   const params = {
@@ -348,7 +361,7 @@ async function handle(line: string): Promise<void> {
     case "session/prompt": {
       cancelled = false
       log({ ev: "recv", method, prompt: params.prompt })
-      const stopReason = await runSteps(turns.shift() ?? [], String(params.sessionId))
+      const stopReason = await runSteps(turns.shift() ?? [], String(params.sessionId), id)
       if (script.onCancel === "hang") {
         // The fixture Vibe never answers and never exits: only the job kill ends
         // it, which is what the cancel and abort tests measure.

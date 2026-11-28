@@ -130,11 +130,19 @@ interface Live {
   readonly emit: (event: TurnEvent) => void
   readonly fenced: { value: boolean }
   readonly finished: { value: boolean }
+  /** Permission admission: open only once the marker and the policy checks are in place. */
+  readonly admitting: { value: boolean }
+  /** Set when the turn starts closing: every later ask is cancelled, never asserted. */
+  readonly closing: { value: boolean }
   readonly calls: Map<string, Call>
   readonly announced: Set<string>
   readonly settled: Set<string>
   readonly open: Map<string, Call>
   readonly fibers: Set<Fiber.Fiber<void, unknown>>
+  /** The turn's one join: every terminal path awaits this exact promise. */
+  join?: Promise<void>
+  /** The turn's one stop: a second fence awaits it instead of returning early. */
+  stop?: Promise<void>
   client?: AcpClient
   acp: string
   usage?: ReturnType<typeof usageFromResponse>
@@ -361,6 +369,9 @@ export class Turns {
       // The marker goes down before the first byte that can cause an effect.
       await this.options.admission.set(STORAGE_ADMISSION + sessionID, markerOf(live.turnID, rendered))
       if (live.fenced.value) return
+      // Admission opens only now: the policy checks passed and the durable marker is
+      // in place, so an approval the host grants belongs to a turn that owns it.
+      live.admitting.value = true
       response = await client.prompt(live.acp, content(rendered) as unknown as Array<Record<string, unknown>>)
       clean = this.cleanResponse(live, response)
     } catch (error) {
@@ -812,7 +823,10 @@ export class Turns {
    * turn.
    */
   private async permission(live: Live, request: PermissionRequest): Promise<PermissionAnswer> {
-    if (live.fenced.value) return "cancelled"
+    // Closed before the turn has admitted the request (policy checks and the durable
+    // marker) and from the instant it starts closing: a request the host would judge
+    // while nothing is waiting for it is cancelled instead of asserted.
+    if (!live.admitting.value || live.closing.value || live.fenced.value) return "cancelled"
     const binding = live.binding
     const mapping = map({
       request,
@@ -856,10 +870,23 @@ export class Turns {
    * finalizers are what remove a pending approval from the host's UI. It is the
    * one fence every terminal path runs: a clean finish, a prompt failure, abort,
    * `session.deleted`, dispose, and an ACP close that surfaces as a failed prompt.
-   * Only the fiber that completes deregisters itself (`decide`), so an overlapping
-   * assertion stays reachable here. Idempotent.
+   *
+   * Two invariants make that hold under overlapping terminal paths. Admission
+   * closes first, in the same tick as the call, so no new request can be asserted
+   * while the drain runs; and the drain itself is one promise per turn, created
+   * once and awaited by every caller — a second path can neither start a second
+   * drain nor return before the first one's finalizers have run. Only the fiber
+   * that completes deregisters itself (`decide`), so an overlapping assertion stays
+   * reachable here.
    */
-  private async joinFibers(live: Live): Promise<void> {
+  private joinFibers(live: Live): Promise<void> {
+    live.closing.value = true
+    live.join ??= this.drain(live)
+    return live.join
+  }
+
+  /** The one drain: interrupts the fibers registered at this instant and awaits them. */
+  private async drain(live: Live): Promise<void> {
     const fibers = [...live.fibers]
     live.fibers.clear()
     await Promise.all(fibers.map((fiber) => Effect.runPromise(Fiber.interrupt(fiber)).catch(() => undefined)))
@@ -867,10 +894,18 @@ export class Turns {
 
   /**
    * Stops admission, joins the turn's assertion fibers, sends `session/cancel`, and
-   * kills the child's tree. Idempotent, and the only stop a turn has.
+   * kills the child's tree. Idempotent by memoisation: every path that fences the
+   * same turn awaits the same stop, so none of them can return before the join and
+   * the close have completed — an overlapping abort and a prompt that fails on the
+   * closed connection are one stop, not two.
    */
-  private async fence(live: Live, reason: string): Promise<void> {
-    if (live.fenced.value) return
+  private fence(live: Live, reason: string): Promise<void> {
+    live.stop ??= this.stopping(live, reason)
+    return live.stop
+  }
+
+  /** The one stop of a turn; `fence` is its only caller. */
+  private async stopping(live: Live, reason: string): Promise<void> {
     live.fenced.value = true
     this.note("turn.fenced", { sessionID: live.binding.sessionID, reason })
     await this.joinFibers(live)
@@ -895,6 +930,8 @@ function liveFor(input: RunInput): Live {
     emit: input.emit,
     fenced: { value: false },
     finished: { value: false },
+    admitting: { value: false },
+    closing: { value: false },
     calls: new Map(),
     announced: new Set(),
     settled: new Set(),

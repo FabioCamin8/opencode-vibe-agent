@@ -120,6 +120,58 @@ describe("the fence", () => {
     await h.dispose()
   })
 
+  test("an abort and a prompt failure share one join and wait for its delayed finalizer", async () => {
+    // Two terminal paths overlap: the abort fences the turn, and the prompt fails on
+    // its own while the approval is still outstanding. Both must await *the same*
+    // join, so neither the turn nor the stop can complete before the finalizer ran.
+    let starts = 0
+    let finalizedAt = 0
+    const h = harness(
+      {
+        turns: [
+          [
+            { call: { id: "c1", tool: "read_file", input: { filePath: "a.txt", offset: null, limit: 2000 } } },
+            { backgroundPermission: { id: "c1" } },
+            // Lands inside the drain window: the finalizer below is slower than this.
+            { afterMs: 80 },
+            { failPrompt: "the runtime ended the prompt" },
+          ],
+        ],
+        // The child keeps the ask outstanding until the job kill ends it.
+        onCancel: "hang",
+      },
+      {
+        assert: () =>
+          Effect.sync(() => {
+            starts += 1
+          }).pipe(
+            Effect.andThen(Effect.never),
+            Effect.ensuring(
+              Effect.promise(async () => {
+                await new Promise((resolve) => setTimeout(resolve, 250))
+                finalizedAt = Date.now()
+              }),
+            ),
+          ),
+      },
+    )
+    const abort = new AbortController()
+    const turn = h.drive({ prompt: userPrompt("read"), signal: abort.signal })
+    await waitFor(() => (starts > 0 ? true : undefined))
+    abort.abort()
+    const settledAt = await turn.then(
+      () => Date.now(),
+      () => Date.now(),
+    )
+    // The finalizer ran, and the turn could not settle before it did.
+    expect(finalizedAt).toBeGreaterThan(0)
+    expect(settledAt).toBeGreaterThanOrEqual(finalizedAt)
+    // One ask, asserted once: a second path never re-opened admission.
+    expect(starts).toBe(1)
+    expect(running()).toBe(0)
+    await h.dispose()
+  })
+
   test("an aborted turn joins the assertion fiber it interrupts", async () => {
     const seen: AssertRequest[] = []
     let finalizers = 0
