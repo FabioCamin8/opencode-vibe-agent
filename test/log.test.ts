@@ -2,10 +2,22 @@
 // scrubbed of the credentials the adapter knows about.
 
 import { describe, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { MAX_LINE, MAX_PENDING, makeLog, redact, silent } from "../src/log.ts"
+import { UnsafeLogError, checkLogDestination } from "../src/runtime/home.ts"
 
 const BEARER = "9f2b7c14-0a52-4f3d-9a51-0d1c4b7e5a63"
 
@@ -139,3 +151,116 @@ async function waitForLines(path: string, done: (lines: Line[]) => boolean, time
     await new Promise((resolve) => setTimeout(resolve, 20))
   }
 }
+
+describe("log destination", () => {
+  /** Reads the file once it exists: the logger's queue is not observable. */
+  async function waitForFile(path: string, timeoutMs = 5_000): Promise<string> {
+    const start = Date.now()
+    for (;;) {
+      try {
+        return readFileSync(path, "utf8")
+      } catch {
+        if (Date.now() - start > timeoutMs) throw new Error("waitForFile timed out")
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+    }
+  }
+
+  /** Gives a refused write the same chance a written one gets. */
+  function settle() {
+    return new Promise<void>((resolve) => setTimeout(resolve, 300))
+  }
+
+  /** The guard the plugin installs: checked before every open. */
+  function guarded(path: string, root: string) {
+    return makeLog({ path, guard: (candidate) => checkLogDestination(candidate, root) })
+  }
+
+  test("a redirected logs directory is refused and never written through", async () => {
+    const root = tempDir()
+    const elsewhere = tempDir()
+    mkdirSync(root, { recursive: true })
+    // `<dataRoot>/logs` is a junction: every containment check on the log path
+    // still passes lexically, but the append would land elsewhere.
+    symlinkSync(elsewhere, join(root, "logs"), process.platform === "win32" ? "junction" : "dir")
+    try {
+      const path = join(root, "logs", "vibe.log")
+      expect(() => checkLogDestination(path, root)).toThrow(UnsafeLogError)
+      const log = guarded(path, root)
+      log("info", "bridge.started", { url: "http://127.0.0.1:1/mcp" })
+      log("warn", "again", {})
+      await settle()
+      expect(readdirSync(elsewhere)).toHaveLength(0)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      rmSync(elsewhere, { recursive: true, force: true })
+    }
+  })
+
+  test("a linked log file is refused and its target is untouched", async () => {
+    const root = tempDir()
+    const target = tempDir()
+    mkdirSync(join(root, "logs"), { recursive: true })
+    const outside = join(target, "precious.txt")
+    writeFileSync(outside, "keep\n", "utf8")
+    const path = join(root, "logs", "vibe.log")
+    // A file symlink needs a privilege Windows does not grant here; a junction
+    // is the same kind of redirect and is refused the same way.
+    symlinkSync(
+      process.platform === "win32" ? target : outside,
+      path,
+      process.platform === "win32" ? "junction" : "file",
+    )
+    try {
+      expect(() => checkLogDestination(path, root)).toThrow(UnsafeLogError)
+      const log = guarded(path, root)
+      log("warn", "child.stderr", { error: "leaked" })
+      await settle()
+      expect(readFileSync(outside, "utf8")).toBe("keep\n")
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      rmSync(target, { recursive: true, force: true })
+    }
+  })
+
+  test("a hard-linked log file is refused", async () => {
+    const root = tempDir()
+    mkdirSync(join(root, "logs"), { recursive: true })
+    const path = join(root, "logs", "vibe.log")
+    const alias = join(root, "logs", "alias.log")
+    writeFileSync(path, "", "utf8")
+    linkSync(path, alias)
+    try {
+      expect(statSync(path).nlink).toBeGreaterThan(1)
+      expect(() => checkLogDestination(path, root)).toThrow(UnsafeLogError)
+      const log = guarded(path, root)
+      log("warn", "child.stderr", { error: "leaked" })
+      await settle()
+      expect(readFileSync(path, "utf8")).toBe("")
+      expect(readFileSync(alias, "utf8")).toBe("")
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test("a fresh destination is created private and is re-checked on the next open", async () => {
+    const root = tempDir()
+    const path = join(root, "logs", "vibe.log")
+    try {
+      const log = guarded(path, root)
+      log("info", "first")
+      expect(await waitForFile(path)).toContain("first")
+      if (process.platform !== "win32") expect(statSync(path).mode & 0o077).toBe(0)
+      // The directory is replaced after the first line: the next open refuses.
+      const elsewhere = tempDir()
+      rmSync(join(root, "logs"), { recursive: true, force: true })
+      symlinkSync(elsewhere, join(root, "logs"), process.platform === "win32" ? "junction" : "dir")
+      log("info", "second")
+      await settle()
+      expect(readdirSync(elsewhere)).toHaveLength(0)
+      rmSync(elsewhere, { recursive: true, force: true })
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})

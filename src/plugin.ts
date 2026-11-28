@@ -21,7 +21,7 @@ import { Sessions } from "./acp/sessions.ts"
 import { discover, type CatalogModel } from "./catalog.ts"
 import { stopAll } from "./runtime/process.ts"
 import { locate } from "./runtime/locate.ts"
-import { dataRoot, homesRoot, validateLogPath } from "./runtime/home.ts"
+import { checkLogDestination, dataRoot, homesRoot, validateLogPath } from "./runtime/home.ts"
 import { make as makeRecords, type Storage } from "./sync/record.ts"
 import { makeLog } from "./log.ts"
 
@@ -41,7 +41,16 @@ export default Plugin.define({
     const root = dataRoot(process.env)
     const homes = homesRoot(process.env)
     const logPath = stringOption(ctx.options.logPath)
-    const log = makeLog(logPath === undefined ? {} : { path: validateLogPath(logPath, root) })
+    const log = makeLog(
+      logPath === undefined
+        ? {}
+        : {
+            path: validateLogPath(logPath, root),
+            // Checked again on every open: the destination can be redirected
+            // after this line (Oracle re-check 2, Blocker 3).
+            guard: (path: string) => checkLogDestination(path, root),
+          },
+    )
     const binary = locate({ binary: stringOption(ctx.options.binary) })
     if (!binary) {
       log("warn", "vibe.binary.missing", {

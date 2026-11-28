@@ -168,6 +168,13 @@ export class UnsafeHomeError extends HomeError {
   }
 }
 
+export class UnsafeLogError extends HomeError {
+  constructor(path: string, reason: string) {
+    super(`Refusing to write the diagnostic log to ${path}: ${reason}.`)
+    this.name = "UnsafeLogError"
+  }
+}
+
 function exists(path: string): boolean {
   try {
     lstatSync(path)
@@ -421,4 +428,74 @@ export function validateLogPath(path: string, root: string): string {
   }
   if (isUserVibeHome(path)) throw new HomeError(`The logPath option may not be inside ~/.vibe: ${path}`)
   return path
+}
+
+/**
+ * The destination check, run before *every* open of the log file (Oracle
+ * re-check 2, Blocker 3). The lexical check in `validateLogPath` cannot see a
+ * `logs` directory that was redirected after it ran, a link planted at the log
+ * file itself, or a second name for the same inode, and an append through any of
+ * those writes somewhere the plugin never containment-checked.
+ *
+ * Runs synchronously: it is a handful of `lstat` calls on a path whose ancestry
+ * was already validated, and the caller awaits the write itself.
+ */
+export function checkLogDestination(path: string, root: string): void {
+  if (!isAbsolute(path)) throw new UnsafeLogError(path, "the path is not absolute")
+  if (!isAbsolute(root)) throw new UnsafeLogError(path, `the data root ${root} is not absolute`)
+  assertRoot(root, path)
+  const logs = logsRoot(root)
+  if (!inside(logs, path)) throw new UnsafeLogError(path, `it is not inside ${logs}`)
+  // Every component below the data root, starting with `logs` itself: a link or
+  // a junction anywhere here redirects the append.
+  assertLogDirectory(logs, path)
+  const parts = relative(resolve(logs), resolve(path)).split(sep).filter(Boolean)
+  let current = resolve(logs)
+  for (const [index, part] of parts.entries()) {
+    current = join(current, part)
+    if (index < parts.length - 1) {
+      if (!exists(current)) return
+      assertLogDirectory(current, path)
+      continue
+    }
+    assertLogFile(current, path, logs)
+  }
+}
+
+/** One directory between the data root and the log file. */
+function assertLogDirectory(directory: string, path: string) {
+  if (!exists(directory)) return
+  const stats = lstatSync(directory)
+  if (isLink(directory)) throw new UnsafeLogError(path, `${directory} is a link or reparse point`)
+  if (!stats.isDirectory()) throw new UnsafeLogError(path, `${directory} is not a plain directory`)
+  let real: string
+  try {
+    real = realpathSync.native(directory)
+  } catch {
+    real = realpathSync(directory)
+  }
+  if (!samePath(real, directory)) throw new UnsafeLogError(path, `${directory} resolves to ${real}`)
+}
+
+/** The leaf: a plain file, one name, this user's, not writable by others. */
+function assertLogFile(file: string, path: string, logs: string) {
+  if (!exists(file)) return
+  if (isLink(file)) throw new UnsafeLogError(path, `${file} is a link or reparse point`)
+  const stats = lstatSync(file)
+  if (!stats.isDirectory() && !stats.isFile()) {
+    throw new UnsafeLogError(path, `${file} is not a regular file`)
+  }
+  if (stats.isDirectory()) throw new UnsafeLogError(path, `${file} is a directory`)
+  if (stats.nlink > 1) {
+    // Another name for the same inode is another writer's file too.
+    throw new UnsafeLogError(path, `${file} has ${stats.nlink} links`)
+  }
+  const uid = process.getuid?.()
+  if (uid !== undefined && stats.uid !== uid) {
+    throw new UnsafeLogError(path, `${file} is owned by uid ${stats.uid}`)
+  }
+  if ((stats.mode & 0o022) !== 0 && process.platform !== "win32") {
+    throw new UnsafeLogError(path, `${file} is writable by other users`)
+  }
+  if (!inside(logs, file)) throw new UnsafeLogError(path, `${file} is outside ${logs}`)
 }
