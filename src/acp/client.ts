@@ -210,14 +210,14 @@ export class AcpClient {
     }
   }
 
-  async close(): Promise<void> {
+  async close(): Promise<{ confirmed: boolean; note?: string }> {
     this.closing = true
     try {
       this.connection.close()
     } catch {
       // Already closed.
     }
-    await stop(this.child)
+    return stop(this.child)
   }
 
   private get agent() {

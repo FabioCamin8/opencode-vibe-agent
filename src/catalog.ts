@@ -28,6 +28,8 @@ export interface DiscoverInput {
   readonly cwd?: string
   readonly env: NodeJS.ProcessEnv
   readonly log: Log
+  /** The setup that owns the discovery child. */
+  readonly owner?: string
 }
 
 export async function discover(input: DiscoverInput): Promise<CatalogModel[]> {
@@ -36,6 +38,7 @@ export async function discover(input: DiscoverInput): Promise<CatalogModel[]> {
   const client = await AcpClient.start({
     binary: input.binary,
     ...(input.args ? { args: input.args } : {}),
+    ...(input.owner === undefined ? {} : { owner: input.owner }),
     cwd,
     env: childEnv(input.env, input.home),
     log: input.log,

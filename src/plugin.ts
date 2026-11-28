@@ -19,6 +19,7 @@ import {
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { Sessions } from "./acp/sessions.ts"
 import { discover, type CatalogModel } from "./catalog.ts"
+import { stopAll } from "./runtime/process.ts"
 import { locate } from "./runtime/locate.ts"
 import { homesRoot, validateLogPath } from "./runtime/home.ts"
 import { make as makeRecords, type Storage } from "./sync/record.ts"
@@ -168,6 +169,7 @@ export default Plugin.define({
           root,
           env: process.env,
           log,
+          owner,
         })
         if (disposed) return
         if (discovered.length === 0) return
@@ -185,6 +187,9 @@ export default Plugin.define({
       disposed = true
       subscription.abort()
       await sessions.dispose()
+      // A discovery child spawned before the fence is registered under the same
+      // owner, so the sweep finishes the teardown the session teardown started.
+      await stopAll(owner)
     }
   },
 })

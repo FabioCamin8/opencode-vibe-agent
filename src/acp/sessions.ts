@@ -80,6 +80,10 @@ class Live {
   config: readonly ConfigOption[] = []
   model?: string
   thinking?: string
+  /** The level the runtime reports for the current model before any override. */
+  thinkingBase?: string
+  /** A reasoning override is in effect and must be cleared when it is removed. */
+  thinkingOverride = false
   /** Cumulative usage Vibe reported for this session. */
   usage: UsageSnapshot = { ...ZERO }
   /** Cumulative usage already reported to OpenCode. */
@@ -198,7 +202,10 @@ export class Sessions {
         // Best effort.
       }
     }
-    await stopAll(this.options.owner)
+    const teardowns = await stopAll(this.options.owner).catch(() => new Map())
+    for (const [, result] of teardowns) {
+      if (!result.confirmed) this.log("warn", "vibe.teardown.unconfirmed", { note: result.note })
+    }
   }
 
   private entry(sessionID: string): Entry {
@@ -499,7 +506,7 @@ export class Sessions {
     entry.table.setStatus(live.id, "retired")
     entry.table.releaseGeneration(live.id, RELEASED_MESSAGE)
     await live.bridge?.close().catch(() => {})
-    await live.client?.close().catch(() => {})
+    await this.teardown(entry, live)
     return undefined
   }
 
@@ -727,8 +734,23 @@ export class Sessions {
     else entry.table.releaseGeneration(live.id, RELEASED_MESSAGE)
     entry.table.setStatus(live.id, "retired")
     await live.bridge?.close().catch(() => {})
-    await live.client?.close().catch(() => {})
+    await this.teardown(entry, live)
     if (entry.live === live) entry.live = undefined
+  }
+
+  /**
+   * Stops the runtime child and records a teardown that could not be confirmed,
+   * so a surviving process is visible in the log rather than silent.
+   */
+  private async teardown(entry: Entry, live: Live): Promise<void> {
+    const result = await live.client?.close().catch(() => undefined)
+    if (result && !result.confirmed) {
+      this.log("warn", "vibe.teardown.unconfirmed", {
+        sessionID: entry.id,
+        generation: live.id,
+        note: result.note,
+      })
+    }
   }
 
   /** Bounded drain; the timer is always cleared. */
@@ -875,17 +897,28 @@ export class Sessions {
     // Initialize from the options ACP actually reports, never from the request:
     // the cache must not claim a setting that was never written.
     if (live.model === undefined) live.model = optionValue(live.config, "model")
+    if (live.thinkingBase === undefined && !live.thinkingOverride) {
+      live.thinkingBase = optionValue(live.config, "thinking")
+    }
     if (model && model !== live.model) {
       const response = await this.setControl(live, "model", model)
       live.model = model
       if (response.configOptions) live.config = response.configOptions
-      // The runtime resets the dependent option when the model changes.
+      // The runtime resets the dependent option when the model changes, so the
+      // baseline for the new model is whatever it now reports.
       live.thinking = optionValue(live.config, "thinking")
+      live.thinkingBase = live.thinking
+      live.thinkingOverride = false
     }
-    const target = thinking ?? optionValue(live.config, "thinking")
+    // ACP publishes no default marker for a select option: the value the
+    // runtime reported when the generation opened is the resolved default, and
+    // removing the OpenCode variant restores it instead of leaving the last
+    // override in effect.
+    const target = thinking ?? (live.thinkingOverride ? live.thinkingBase : live.thinking)
     if (target && target !== live.thinking) {
       const response = await this.setControl(live, "thinking", target)
       live.thinking = target
+      live.thinkingOverride = thinking !== undefined
       if (response.configOptions) live.config = response.configOptions
     }
   }
@@ -1051,6 +1084,8 @@ export class Sessions {
         state.client = undefined
       }
       await prepare({ home, root: this.options.homesRoot, remotes: [], log: this.log })
+      // Teardown can start while the home is being prepared.
+      if (this.disposed) throw new Error("vibe-agent: the plugin is shutting down")
       const client = await AcpClient.start({
         binary: this.options.binary ?? "",
         ...(this.options.args ? { args: this.options.args } : {}),

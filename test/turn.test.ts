@@ -255,6 +255,41 @@ describe("turns", () => {
   )
 
   test(
+    "removing the reasoning variant restores the level the runtime reported",
+    async () => {
+      const h = harness({
+        models: [{ id: "m1", name: "M1", thinking: ["low", "high"] }],
+        defaultModel: "m1",
+        turns: [[{ text: "one" }], [{ text: "two" }]],
+      })
+      try {
+        await drive(h, { sessionID: "s8", prompt: userPrompt("go"), modelID: "m1", thinking: "high" })
+        // The same session, now with the variant removed by the host.
+        const second = await drive(h, {
+          sessionID: "s8",
+          prompt: [
+            { role: "user", content: [{ type: "text", text: "go" }] },
+            { role: "assistant", content: [{ type: "text", text: "one" }] },
+            { role: "user", content: [{ type: "text", text: "again" }] },
+          ],
+          modelID: "m1",
+        })
+        expect(text(second)).toBe("two")
+        const written = h.entries("config").map((entry) => [entry.configId, entry.value])
+        // `low` is the level ACP reported before the override; removing the
+        // variant writes it back instead of leaving `high` in effect.
+        expect(written).toEqual([
+          ["thinking", "high"],
+          ["thinking", "low"],
+        ])
+      } finally {
+        await h.dispose()
+      }
+    },
+    30_000,
+  )
+
+  test(
     "overlapping utility requests keep their own output and one process",
     async () => {
       const h = harness({ turns: [[{ text: "title text" }], [{ text: "summary text" }]] })
