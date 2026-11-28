@@ -21,7 +21,7 @@ Mission: native Mistral Vibe provider plugin for OpenCode V2 via official Vibe A
 Upstream clones go to `.upstream/` (gitignored, untrusted).
 
 ## Next action
-Synthesize A–E into docs/SPEC.md + docs/PLAN.md, then architecture review (Codex gpt-6.2-sol medium + Claude Opus 5.5 medium), then PoC.
+SPEC.md v0.1 + PLAN.md drafted (2026-11-28). Waiting for research C (reuse), then fold C into SPEC §16/§3 and run checkpoint-1 reviews (Codex gpt-6.2-sol medium + Claude opus-5-5 medium).
 
 ## Policy facts (orchestrator-verified 2026-11-28 via TinyFish fetch of the r/MistralAI "Official / Mistral Team" post, published 2026-11-23)
 - From billing cycle starting **2026-12-01**, usage via non-Mistral products/harnesses counts toward the API allowance, not the Vibe allowance.
