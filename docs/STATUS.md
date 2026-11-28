@@ -73,8 +73,11 @@ Implementation of the ACP+MCP provider is PAUSED beyond PoC until resolved. Step
 - Extra risks raised: host tool calls are effects inside `run_typescript` programs (parking mid-program, 60 s clock keeps running, replay on resume is hard); one process per session vs Vibe rate limits; double permission prompts (Vibe tool_modes must auto-approve bridge tools so OpenCode stays the only gate); SPEC §7 `tool_timeout_sec` claim is wrong (the program budget wins).
 - [VERIFIED-SOURCE, orchestrator] App-server client tools are programmatic too: `ClientToolDefinitionParams` has no model_access field (vibe/app_server/_connection_protocol.py:53-58); `_runtime.py` ~1240-1260 builds `ClientToolDefinition` without it and requires a declared Agent Plugin, with no changes allowed while sessions are active; dataclass default `model_access="programmatic"` (vibe/app_server/_client_provided_tools.py:81). => option (c) most likely hits the same 60 s budget.
 
+## Oracle review (codex gpt-6.2-sol medium) — DONE 2026-11-28 -> docs/reviews/2026-11-28-oracle-spec-b1.md
+- B1 confirmed; app-server documented client tools inherit it; agent socket is hidden/experimental/Unix-only. Recommends (e) upstream issue with implementation paused; (a) acceptable only as a restricted PoC.
+- SPEC corrections required: batch boundary + stable invocation id before parallel/non-idempotent tools (Vibe reconnect retry); system_prompt_id template fallback; disable Vibe subagents/background processes/project-context explicitly; helper kinds in disposable state; Windows cleanup bound to plugin disposal; usage per session generation.
+
 ## In flight (2026-11-28)
 - Research F (Vibe glm-5-3-flash, thinking max): app-server client-tools feasibility -> docs/research/F-vibe-app-server.md
-- Oracle review (codex gpt-6.2-sol medium): challenge B1 diagnosis, choose resolution, review SPEC.
 ## Next action
 Integrate F + both reviews; escalate B1 to owner with options and recommendation (mission §11). No further allowance-consuming PoC runs until direction is chosen.
