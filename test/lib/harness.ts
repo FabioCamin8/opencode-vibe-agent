@@ -70,6 +70,8 @@ export interface Harness {
   log(): LogEntry[]
   entries(event?: string): LogEntry[]
   prompts(): string[]
+  /** Values currently registered for redaction: the live generations' bearers. */
+  bearers(): string[]
   waitFor<T>(probe: () => T | undefined, timeoutMs?: number): Promise<T>
   /** The MCP endpoint the fake Vibe was told about in `session/new`. */
   bridge(): { url: string; token: string; generation: string } | undefined
@@ -91,6 +93,20 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
   mkdirSync(join(dir, "user"), { recursive: true })
   const storage = options.storage ?? new MemoryStorage()
   const events: Array<{ level: string; event: string; data?: Record<string, unknown> }> = []
+  const registered = new Set<string>()
+  const pluginLog = Object.assign(
+    (level: string, event: string, data?: Record<string, unknown>) => {
+      events.push({ level, event, ...(data ? { data } : {}) })
+    },
+    {
+      register: (secret: string) => {
+        registered.add(secret)
+      },
+      unregister: (secret: string) => {
+        registered.delete(secret)
+      },
+    },
+  )
   const env: NodeJS.ProcessEnv = {
     ...(options.env ?? process.env),
     HOME: join(dir, "user"),
@@ -108,9 +124,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
       cwd,
       homesRoot: homes,
       records: makeRecords(storage),
-      log: (level, event, data) => {
-        events.push({ level, event, ...(data ? { data } : {}) })
-      },
+      log: pluginLog,
       ...(options.drainTimeoutMs === undefined ? {} : { drainTimeoutMs: options.drainTimeoutMs }),
     })
   let sessions = makeSessions()
@@ -140,6 +154,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
       log()
         .filter((entry) => entry.ev === "recv" && entry.method === "session/prompt")
         .map((entry) => promptText(entry.prompt)),
+    bearers: () => [...registered],
     bridge: () => {
       const entries = log().filter((entry) => entry.ev === "session-new")
       const last = entries[entries.length - 1]

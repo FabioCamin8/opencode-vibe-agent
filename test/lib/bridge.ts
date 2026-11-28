@@ -66,19 +66,54 @@ export async function status(input: { url: string; token?: string; body?: unknow
  * One raw HTTP request with full control over `Host`, `Origin` and the
  * `Authorization` header. Bun's `fetch` cannot set some of those, and a real
  * hostile client is not limited to what `fetch` allows.
+ *
+ * `chunked` switches to `fetch` with a stream body: Bun then sends
+ * `Transfer-Encoding: chunked` and no length at all, so only the server's own
+ * byte count can stop the upload. `Host` and `Origin` cannot be set that way;
+ * the socket form is the one to use for those.
  */
 export async function raw(input: {
   url: string
   method?: string
   headers?: Record<string, string>
   body?: string
+  chunked?: boolean
+  /** Bytes per chunk when chunked. */
+  chunkSize?: number
 }): Promise<{ status: number; text: string }> {
   const url = new URL(input.url)
+  const body = input.body ?? ""
+  if (input.chunked) {
+    const size = input.chunkSize ?? 256 * 1024
+    let sent = 0
+    const encoder = new TextEncoder()
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent >= body.length) {
+          controller.close()
+          return
+        }
+        controller.enqueue(encoder.encode(body.slice(sent, sent + size)))
+        sent += size
+      },
+    })
+    const authorization = input.headers?.authorization ?? input.headers?.Authorization
+    const response = await fetch(input.url, {
+      method: input.method ?? "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        ...(authorization === undefined ? {} : { authorization }),
+      },
+      body: stream,
+      duplex: "half",
+    } as RequestInit)
+    return { status: response.status, text: await response.text() }
+  }
   const socket = await new Promise<import("node:net").Socket>((resolve, reject) => {
     const connection = netConnect(Number(url.port), url.hostname, () => resolve(connection))
     connection.once("error", reject)
   })
-  const body = input.body ?? ""
   const headers = [
     `${input.method ?? "POST"} ${url.pathname} HTTP/1.1`,
     ...Object.entries(input.headers ?? { host: url.host }).map(([name, value]) => `${name}: ${value}`),
@@ -103,6 +138,6 @@ export async function raw(input: {
     }, 5_000)
     timer.unref?.()
   })
-  const status = Number(answer.split("\r\n")[0]?.split(" ")[1] ?? 0)
-  return { status, text: answer }
+  const code = Number(answer.split("\r\n")[0]?.split(" ")[1] ?? 0)
+  return { status: code, text: answer }
 }

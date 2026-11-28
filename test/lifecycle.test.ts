@@ -345,6 +345,36 @@ describe("lifecycle", () => {
   )
 
   test(
+    "a retired generation's bearer is no longer registered for redaction",
+    async () => {
+      const h = harness({
+        processes: [{ turns: [[{ text: "first" }]] }, { turns: [[{ text: "second" }]] }],
+      })
+      try {
+        const tools = [tool("read")]
+        await drive(h, { sessionID: "s1", prompt: userPrompt("one"), tools })
+        const retired = h.bridge()!.token
+        expect(h.bearers()).toEqual([retired])
+
+        await h.sessions.stop("s1", "user stop")
+        // The route and its credential are gone; only live generations are
+        // registered (Oracle re-check 1 #10).
+        expect(h.bearers()).toEqual([])
+
+        await drive(h, { sessionID: "s1", prompt: userPrompt("two"), tools })
+        expect(h.bearers()).toHaveLength(1)
+        expect(h.bearers()).not.toContain(retired)
+
+        await h.dispose()
+        expect(h.bearers()).toEqual([])
+      } finally {
+        await h.dispose()
+      }
+    },
+    45_000,
+  )
+
+  test(
     "a restart at a clean boundary resumes with session/load",
     async () => {
       const h = harness({

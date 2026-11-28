@@ -374,6 +374,34 @@ describe("bridge endpoint", () => {
   )
 
   test(
+    "a chunked upload past the streamed ceiling is refused by the count, not a header",
+    async () => {
+      const h = harness({ turns: [[{ call: { remote: "read", args: { value: "a" }, as: "first" } }]] })
+      try {
+        await drive(h, { sessionID: "s1", prompt: userPrompt("go"), tools: [tool("read")] })
+        const bridge = h.bridge()!
+        // No `content-length` at all: only the bytes that actually arrive can
+        // stop this body (Oracle re-check 1 #10).
+        const padding = "a".repeat(16 * 1024 * 1024 + 64 * 1024)
+        const refused = await raw({
+          url: bridge.url,
+          headers: { host: new URL(bridge.url).host, authorization: `Bearer ${bridge.token}` },
+          body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read","arguments":{"value":"${padding}"}}}`,
+          chunked: true,
+          chunkSize: 256 * 1024,
+        })
+        expect(refused.status).toBe(413)
+        expect(refused.text).toContain("too large")
+        // Only the cohort call from the prompt ran.
+        expect(h.entries("call")).toHaveLength(1)
+      } finally {
+        await h.dispose()
+      }
+    },
+    60_000,
+  )
+
+  test(
     "a parked request survives past Bun's ten-second idle deadline",
     async () => {
       const h = harness({
