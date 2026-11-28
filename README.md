@@ -9,11 +9,12 @@ session in the bound session directory, and pins Vibe's tool policy so that Vibe
 Vibe is told `allow_once` or `reject_once`. No shell, no MCP server, no client filesystem or terminal capability.
 The plugin never reads or copies a credential and never touches `~/.vibe`.
 
-OpenCode's answer has to be a decision, not a question: **an `ask` rule is refused in v0.1.0**, because no packaged
-host has yet proven the approval prompt. Set an `allow` or a `deny` rule for `read`, `edit` and
-`external_directory`; a turn whose rules ask for one of them is refused before any child starts. Only the
-subscription chat plan on Vibe's own sign-in may reach inference: an API key, the API plan or Mistral Code is
-refused, never billed by this plugin.
+Authorization is OpenCode's own: each of those asks is an assertion against your effective policy, so an `ask` rule
+publishes **OpenCode's own approval prompt** — the plugin adds no prompt, suppresses none and evaluates nothing
+itself. That interactive path is supported only once the packaged-host proof (SPEC §9.5, part of W6) has passed; it
+has **not** run yet, and `docs/STATUS.md` says so. `allow` and `deny` rules work today. Only the subscription chat
+plan on Vibe's own sign-in may reach inference: an API key, the API plan or Mistral Code is refused, never billed by
+this plugin.
 
 Contract: [`docs/SPEC.md`](docs/SPEC.md) (v0.4, revision 3; §9 is binding). Cleanup record of the previous
 MCP-bridge provider: tag `mcp-bridge-final`. Tests: `test/` (a scripted fake Vibe over a real contained child; no
@@ -145,21 +146,21 @@ command) cannot be routed here in v0.1.0 — see the matrix.
 | Explorer / read-only | read allow, edit deny | full |
 | Implementer / fixer | read and edit allow or deny | full |
 | Documentation | read and edit per rules | full |
-| Any role whose rules `ask` | `ask` on read, edit or external_directory | refused: no interactive approval in v0.1.0 |
+| Any role whose rules `ask` | `ask` on read, edit or external_directory | OpenCode's own prompt; conditional on the W6 packaged-host proof (pending) |
 | Any role that needs a shell | allow or ask on `bash` | refused: shell is disabled |
 
 The worker's own catalogue is not configurable per role: it is always `read_file`, `write_file`, `edit`, each of
 which asks at the Vibe layer. What differs per role is OpenCode's decision on the assertion, which is yours to
-configure, but it must be `allow` or `deny`. An `ask` effect for `read`, `edit` or `external_directory` refuses the
-request before a child is launched, so no prompt is ever published. The rule list is read as effects only (the
-host's own `Agent.Info.permissions`); the plugin is not a second matcher.
+configure as `allow`, `deny` or `ask`. An `ask` is answered by OpenCode's own approval prompt, so no rule list is
+scanned here and the plugin is not a second matcher; whether that interactive path is published is exactly the
+packaged-host question W6 answers.
 
 ## Tool and platform matrix
 
 | Vibe route | v0.1.0 | How |
 | --- | --- | --- |
-| `read_file`, `edit` | ask | OpenCode assertion, action `read` / `edit`; an `ask` rule refuses the turn |
-| `write_file` | ask | OpenCode assertion, action `edit`; an `ask` rule refuses the turn |
+| `read_file`, `edit` | ask | OpenCode assertion, action `read` / `edit`, decided by the host's effective policy |
+| `write_file` | ask | OpenCode assertion, action `edit`, decided by the host's effective policy |
 | `bash`, `git_bash`, `powershell` | never | pinned, allowlists empty (shell disabled) |
 | `grep` | never | pinned |
 | `skill`, `task`, `todo`, `ask_user_question`, `web_fetch`, `web_search` | never | pinned |
@@ -200,13 +201,19 @@ Every effect is OpenCode's decision:
 4. Inside the workspace the resource is a relative, slash-normalised path (`src/a.ts`); outside it, an
    `external_directory` check on the directory glob (`/elsewhere/*`) **plus** the action on the absolute path.
 5. The whole check chain (the `external_directory` assertion and the file assertion) runs through the public
-   Effect plugin entry as **one** fiber the turn owns: abort, stream close, `session.deleted` and dispose interrupt
-   and join it, so its finalizer runs on every exit, including an unexpected ACP close.
+   Effect plugin entry as **one** fiber the turn owns: abort, stream close, `session.deleted`, dispose and every
+   other terminal path (a clean finish, a failed prompt, an ACP close) interrupt and join it, so its finalizer runs
+   on every exit. Only the fiber that completes deregisters itself, so two overlapping assertions are both reachable
+   by the fence.
 6. The answer is `allow_once` or `reject_once`. A permanent, session-scoped or path-scoped grant is never
    selected, no `save` is passed, and a request that offers no once-option is cancelled.
-7. An `ask` outcome is never published as a prompt. The bound agent's rule effects are checked at ingress (any
-   `ask` for `read`, `edit` or `external_directory` refuses the request before launch), and the plugin's
-   `evaluate` hook turns an `ask` into a documented `deny` for its own requests if the host reaches one anyway.
+7. An `ask` outcome is OpenCode's: the host builds policy from the agent's and the session's rules plus saved
+   approvals and decides at assertion time, and it publishes its own approval prompt when it needs one. The plugin
+   deliberately does neither of the two things it used to do here — it does not scan rule effects at ingress, and it
+   does not rewrite an `ask` through the `evaluate` hook — because the host's policy, the `agent.get` location and a
+   later hook can each differ from the assertion that actually runs, so neither could guarantee a prompt-free turn
+   anyway. The packaged-host proof that the prompt and its finalizer behave under interruption is the W6 gate and is
+   **pending**; the interactive path is documented as conditional, not as proven.
 
 A plain rejection from OpenCode (not a typed failure) stops the turn: the step ends, as it would for any other
 provider.
@@ -222,10 +229,11 @@ provider.
   refused if one appears, and `enable_mcp`, `enable_connectors`, `enable_subagents` and
   `enable_background_processes` are pinned off. Each of these is a way for Vibe to run code or load instructions
   before OpenCode sees a request, which is exactly what this provider does not hand over.
-- **Interactive approvals are refused, not published.** SPEC §9.5 allows them only after a packaged-host proof
-  (part of W6); until that passes, a rule that would ask is refused with `interactive approval is not supported in
-  v0.1.0; set an allow or deny rule for read, edit and external_directory`. No prompt is shown, and the error says
-  what to change.
+- **Interactive approvals are OpenCode's own prompt, and conditional.** An `ask` rule for `read`, `edit` or
+  `external_directory` reaches `ctx.permission.assert`, which may show your normal approval UI. The plugin neither
+  suppresses nor adds to it. The packaged-host proof that the prompt is removed when the turn is interrupted, that
+  parallel approvals work and that no save is persisted (SPEC §9.5, W6) has not run, so treat interactive approval
+  as unproven and prefer `allow`/`deny` rules until `docs/STATUS.md` records that gate as passed.
 - **A fresh child and a fresh Vibe session per turn.** Nothing is resumed: no `session/load`, no fork, no
   compaction sync, no shared local state (variables, loops, spawned background work) between turns. The whole
   visible conversation is re-sent as a delimited transcript each time, so a continuation costs tokens.
@@ -252,14 +260,26 @@ provider.
 - The policy is pinned in the **child environment** (`VIBE_ENABLED_TOOLS` as JSON, `VIBE_TOOLS` as JSON, and the
   scalar `VIBE_*` switches), which outranks every TOML layer. The generated `config.toml` carries the same policy
   as a lower layer and contains no allowlist at all, so the shell migrations have nothing to widen.
-- The approval mode is set to `ask` over ACP on every session, and an explicit `model`/`thinking` selection
-  precedes the prompt; a rejection of any of these three refuses the turn.
-- `identity/read` and `account/read` are called before the first prompt. An organisation, a workspace, a status
-  other than `ready`, or a failure of either call refuses the turn.
-- The allowance is decided once the final model is selected and before any prompt: only the subscription chat plan
-  (`plan.kind === "chat"`) on Vibe's official sign-in (`apiKey` absent) may run. The API plan, Mistral Code, an
-  unknown or missing plan, an API key as the active credential, and an unreadable answer are all refused, so an API
-  key that Vibe itself picked up in its keyring can never reach inference through this plugin.
+- The final `model`, `thinking` and approval-mode selection happens **first**, over ACP on every session; a
+  rejection of any of the three refuses the turn.
+- `identity/read` and `account/read` are called **after** that selection and before the first prompt. An
+  organisation, a workspace, a status other than `ready`, or a failure of either call refuses the turn. The order is
+  part of the gate, not a detail: Vibe answers the account read for the session's *active* model
+  (`.upstream/mistral-vibe/vibe/app_server/_account.py:402` returns `unavailable` when
+  `is_active_model_mistral()` is false, and only that backend builds a `ready` view), so a read taken before the
+  selection would describe the model the session started on. A final model whose provider is not Vibe's Mistral
+  inference backend is therefore refused, and two fixtures pin both directions of that ordering.
+- The allowance is decided for that final selection and before any prompt: only plan kind `chat` may run. The API
+  plan, Mistral Code, an unknown or missing plan, an `apiKey` in Vibe's answer and an unreadable answer are all
+  refused, so an API key that Vibe itself picked up can never reach inference through this plugin.
+  - What this checks is the **plan family, not the remaining allowance**: plan kind `chat` covers every Vibe
+    subscription tier, the free tier included, and Vibe enforces the allowance itself. A refusal here means "not a
+    Vibe subscription", not "out of quota".
+  - The credential signal has a known limit, stated plainly: `apiKey` present is positive evidence of an API-key
+    credential (`_api_key` fills it only when the resolved credential snapshot's kind is `api_key`, one of the three
+    kinds in `_credentials_port.py:10`), but `apiKey` **absent** is not positive proof of the official sign-in — a
+    `Bearer`-less API-key snapshot is absent from the view too, and no other ACP-visible field names the credential
+    kind. The gate refuses every explicit API key and cannot certify a user token positively.
 
 ### Rollback
 
@@ -293,7 +313,7 @@ one is enforced is unsupported.
 
 ## Verification status
 
-Covered by the mocked suite (`bun test`, 161 tests, 3 platform skips) and by `bunx tsc --noEmit`:
+Covered by the mocked suite (`bun test`, 168 tests, 3 platform skips) and by `bunx tsc --noEmit`:
 
 - the pinned policy (`VIBE_TOOLS` JSON, empty allowlists, all shell keys, the `vibe.<name>` group), the utility
   profile and the generated `config.toml` with no allowlist;
@@ -301,6 +321,9 @@ Covered by the mocked suite (`bun test`, 161 tests, 3 platform skips) and by `bu
 - the managed-policy gate (organisation, workspace, non-ready, failed call, missing identity) and the allowance
   gate (chat admitted; API, Mistral Code, missing plan, unknown plan and an API-key credential refused, after the
   model is selected and before any prompt);
+- the account read for the **selected** model: the read is ordered after the model write and before the prompt, a
+  per-model answer proves the stale lookup cannot pass, the reverse direction (an initial model that is allowed)
+  cannot mask a refusal for the final one, and a final model that is not on the Mistral backend is refused;
 - the permission mapping from real wire payloads (`poc/logs/n2-acp.log`) for `read_file`, `write_file` and `edit`:
   inside and outside paths, relative resources, external-directory globs, a link or junction at the target refused,
   a dangling link refused, an unknown key or a wrong type refused, and every refusal (another session, no announced
@@ -308,14 +331,22 @@ Covered by the mocked suite (`bun test`, 161 tests, 3 platform skips) and by `bu
   one interrupted assertion fiber;
 - admission: the structured-prefix rule, an identical retry refused twice, a same-text continuation admitted, a
   rewritten history refused with its marker kept, a clean finish clearing the marker only after a confirmed
-  teardown, and an interrupted turn leaving one;
+  teardown, an interrupted turn leaving one, and a marker kept for a truncated turn, a refusal and an unfinished
+  call (only `end_turn` with every call settled is clean);
 - the stream: text, reasoning, usage passthrough and a missing usage that stays missing, one call and one result
   per Vibe call, duplicates, out-of-order updates, an unterminated call, and failure text from the runtime;
 - abort and stream cancel killing the contained child; the Job Object refusal path; real fixtures for containment
-  and for a grandchild; single-flight teardown, the handle closed on success and kept on an unprovable kill, and an
-  unconfirmed teardown failing the turn; a fence stopping a queued turn, a starting turn and a utility turn;
-- the header handoff, the pinned binding (missing, relative, non-existent, other workspace, half-known workspace,
-  unknown agent, later request not mutating an earlier binding) and the retry veto.
+  and for a grandchild; single-flight teardown, the handle closed on success and kept on an unprovable kill, an
+  unconfirmed teardown failing the turn and withholding the success finish, a discovery child whose tree cannot be
+  proven gone refusing the catalogue, a fence stopping a queued turn, a starting turn and a utility turn, and two
+  overlapping assertions both joined with delayed finalizers;
+- a utility session whose valid file call asks for permission: answered `cancelled` at the callback, with no
+  assertion at all;
+- the handoff: kind, agent and a per-request correlation id as headers; one binding per id; the id consumed exactly
+  once; a missing or already-consumed id refused; overlapping primary and utility requests on one session each
+  running their own kind; the pinned binding (missing, relative, non-existent, other workspace, half-known
+  workspace, unknown agent, later request not mutating an earlier binding); the retry veto; and the proof that the
+  agent's rule list is no longer read at ingress.
 
 **Live gates W1–W8 have not been run.** They need a packaged OpenCode on Windows 11, one real inference path and
 the pinned runtime: W1 install, W2 auth/allowance/usage, W3 live discovery, W4 OMO delegation, W5 streaming on the
@@ -333,7 +364,8 @@ are satisfied by this repository. Nothing is published before the owner accepts 
 | `Refusing Vibe home …` | The generated home was redirected or contains configuration this plugin did not write. Delete that home and retry. |
 | `this build cannot contain a Vibe child in a Windows Job Object` | Bun FFI, `CreateJobObjectW` or the assignment failed, or a parent job forbids nesting. Fix the runtime; there is no fallback. |
 | A turn is refused with "send a new message to continue" | The previous turn ended after an effect may have run. Send a new message; the marker clears only after a confirmed clean completion. If the conversation was compacted, start a new session: a refusal never drops the marker. |
-| `interactive approval is not supported in v0.1.0` | An `ask` rule covers `read`, `edit` or `external_directory`. Set an `allow` or `deny` rule for those actions. |
+| An approval prompt appears for a Vibe file action | An `ask` rule covers `read`, `edit` or `external_directory`, and OpenCode's own prompt is asking. It is the host's prompt, not the plugin's; the interactive path is conditional on the W6 packaged-host proof. Use `allow`/`deny` rules until that gate is recorded as passed. |
+| `Vibe reports the account status ... for the selected model` | The selected model's provider is not Vibe's Mistral backend, no Mistral provider is configured, the account read failed, or the credential was rejected (`unauthorized`/`missing_key`). Pick a Vibe model and run `vibe --setup`. |
 | `the workspace identity is ambiguous` | Only one of the session and this plugin's host reports a workspace id. Open the session from a project workspace (both report one) or from a plain directory (neither does). |
 | `only the subscription chat plan ... may run here` | Vibe's account reports the API plan or Mistral Code, or an API key is the active credential. Sign in with `vibe --setup` on a Vibe subscription account. |
 

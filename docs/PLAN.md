@@ -21,7 +21,11 @@ GPT-6.2 Sol Medium reviews the implementation against SPEC §9 and W1–W10. Sma
 
 ## Phase 3: live gates (Windows 11, minimal allowance)
 - W6/W7 proofs first, on the pinned Vibe: effective config and inventories, file allow/deny/ask, external directory,
-  the interruptible assertion with UI cleanup, pre-assignment process trace, and cancel/delete/reload leaving no members.
+  the interruptible assertion with UI cleanup, pre-assignment process trace, and cancel/delete/reload leaving no
+  members. W7's evidence is split (SPEC §8): **descendant termination** is the contained Windows process-tree
+  fixture (`test/fake/tree.ts`) under the real Job Object code, and **live cancellation** is one permitted live ACP
+  operation cancelled — a long generation or a pending file-permission assertion — because shell is disabled
+  (SPEC §9.1) and there is no live native command to cancel.
 - Then W1–W5, W8: packaged OpenCode install, OMO Slim preset (DeepSeek V4.1 Flash, GLM 5.3 Flash; IDs discovered),
   delegation, streaming and usage, with config backup and restore logged in `docs/CONFIG-CHANGES.md`.
 

@@ -99,9 +99,12 @@ VibeLanguageModel ─► Turn (one per admitted primary request)
 - The CIM/PowerShell/taskkill enumeration fallback is removed.
 
 ### 3.4 Agent binding and location (M1)
-- The public `model.request` session hook passes the **effective agent ID and request kind** into provider options,
-  as #65489 does. The provider validates them on ingress and binds them to the turn. Every `assert` carries that agent.
-  A request without a valid binding fails closed.
+- The public `model.request` session hook passes the **effective agent ID, request kind and a per-request
+  correlation id** into provider options (provider-scoped headers), as #65489 does. The id is generated per request
+  and is the only key of the handoff: the hook records exactly one binding under it, the provider consumes (deletes)
+  that entry on ingress, and a missing or already-consumed id is refused. Two requests on one session — a primary turn
+  and a title, say — therefore cannot read each other's binding. Every `assert` carries that agent and the bound
+  location. A request without a valid binding fails closed.
 - The child's cwd is the authoritative session location from `ctx.session.get`. A remote or ambiguous location is
   refused.
 
@@ -158,15 +161,12 @@ is provably the same:
   (a plain rejection). Vibe's fixed `reject_once` feedback cannot carry OpenCode's message; a correction from OpenCode
   is passed into the transcript of the next turn. The worker never selects `allow_always`, permanent or path-scope
   options, and never supplies `save`.
-- **Interruptible assertion:** the assertion runs through the public Effect plugin API, interrupted by the turn's
-  abort signal, so the host's finalizer removes the pending approval. **Proof required before interactive `ask` is
-  enabled**:
-  - stop while asking removes the UI request;
-  - parallel approvals are handled;
-  - a late reply reaches no Vibe process (the turn is fenced and the job killed);
-  - no save is persisted.
-  If this proof fails, `ask` effects are refused, as fail-closed "requires approval, unsupported in v0.1.0", and only
-  allow and deny rules work. That is an explicit limitation, not silent bypass.
+- **Interruptible assertion:** the assertion runs through the public Effect plugin API as a turn-owned fiber, and the
+  fence interrupts and joins it on abort, stream close, `session.deleted` and dispose, so the host's finalizer runs
+  and removes a pending approval. **Authorization is OpenCode's own:** the plugin neither evaluates rules nor
+  suppresses or rewrites a prompt, so an `ask` that the host's effective policy resolves may be published as
+  OpenCode's own approval prompt. That path is supported only after the packaged-host proof (§9.5), which is the
+  first Phase 3 gate and has not run.
 
 ### 4.4 Home and effective configuration (B2)
 - There is one plugin-owned `VIBE_HOME`. **The plugin owns and generates `config.toml` in full**, as today.
@@ -224,7 +224,8 @@ Target: about 2,000 production LOC. This is a measurement after cleanup, not a g
 - Vibe MCP servers, skills, hooks and plugins (v0.1.0).
 - Grep/glob/web tools in Vibe. The worker searches with shell where shell is allowed, otherwise with read.
 - Pattern-specific shell rules for Vibe workers, which are refused.
-- `ask` effects if the interruptible-assert proof fails.
+- Any plugin-side control over an `ask` outcome: the host's policy and its own approval prompt own it, and the
+  packaged-host proof (W6) is what would confirm the prompt and its finalizer under interruption.
 - Warm Vibe sessions, `session/load`, fork and synchronized compaction.
 - Vibe-backed orchestration and recursive delegation.
 
@@ -262,13 +263,23 @@ The final role list is confirmed against the pinned OMO Slim preset in W4.
    - a target that is not canonical, is ambiguous, or does not match the announced tool input is refused.
    Requests are correlated to the preceding `tool_call` update (ACP session plus call ID, matching `rawInput`). With
    nothing preceding, the request is refused.
-5. **Interruptible assertion** through the public Effect plugin entry. A turn-owned fiber is interrupted on abort,
-   fencing, dispose and session deletion. Packaged-host proof is part of W6. Until the proof passes, no interactive
-   approval may be published. If the proof fails, the documented fallback is to refuse turns whose effective rules can
-   resolve to `ask` for an enabled action. That fallback scans rule effects only; it is not a matcher.
-6. **Agent and kind handoff through provider-scoped headers** in the `model.request` hook, the same pattern as the
-   existing kind header. Both are bound to session and provider on ingress. A missing, invalid, remote or ambiguous
-   location is refused. Every assertion uses the same location-bound context.
+5. **Interruptible assertion** through the public Effect plugin entry. A turn-owned fiber is interrupted and joined on
+   abort, fencing, dispose and session deletion; only the fiber that completes deregisters itself, so overlapping
+   assertions stay reachable, and every terminal path (clean finish, prompt failure, abort, deletion, dispose, ACP
+   close) runs the same join. **Authorization is the host's, not the plugin's:** each mapped file action is asserted
+   with `ctx.permission.assert` against OpenCode's effective policy, which may publish OpenCode's own approval
+   prompt. The plugin does not scan rule effects at ingress and does not rewrite an `ask` through the `evaluate`
+   hook: the host builds policy from agent and session rules plus saved approvals, the location used by `agent.get`
+   need not be the one the assertion uses, and a later hook can flip the outcome, so neither a scan nor a hook can
+   guarantee that no prompt is published. Packaged-host proof is part of W6 and is **the first Phase 3 gate, not yet
+   run**: stop while asking removes the UI request, parallel approvals are handled, a late reply reaches no Vibe
+   process, no save is persisted. Interactive approval is therefore supported only once that proof passes; until
+   then the README and STATUS say so plainly and no claim of proven behaviour is made.
+6. **Agent, kind and correlation-id handoff through provider-scoped headers** in the `model.request` hook, the same
+   pattern as the existing kind header. The id is generated per request, the hook records one binding under it and the
+   provider consumes that entry on ingress, so a missing or already-consumed id is refused and two requests on one
+   session cannot share a binding. All of them are bound to session and provider on ingress. A missing, invalid,
+   remote or ambiguous location is refused. Every assertion uses the same location-bound context.
 7. **Crash-safe admission.**
    - Before the first effect is permitted, a minimal durable in-flight marker is written to public plugin storage:
      session ID, turn ID, and a hash of the admitted prompt. It is cleared when the turn finishes cleanly.
@@ -285,8 +296,14 @@ The final role list is confirmed against the pinned OMO Slim preset in W4.
    - effective-mode pin;
    - Job Object (fail closed).
    The adapter never reads or copies credentials.
-9. **Managed policy:** call `identity/read` and `account/read` before the first prompt. Refuse on an organisation,
-   workspace or vendor-documented managed status, and on a failure of either call. The documented limit stays.
+9. **Managed policy and allowance:** select the final model, thinking level and approval mode **first**, then call
+   `identity/read` and `account/read`, then decide the allowance, all before the first prompt. The order is part of
+   the gate: Vibe builds `AccountView` from the session's *active* model (`_account.py:402` answers `unavailable` when
+   `is_active_model_mistral()` is false, and a `ready` view is only built for the Mistral backend), so a read before
+   the selection describes the previous model — the stale-lookup case. Refuse on an organisation, a workspace, a
+   status Vibe does not report as ready for the selected model, a plan kind other than `chat`, an `apiKey` in the
+   view, and on a failure of either call. The order, the provider check and the fixtures that pin both directions
+   are recorded in `docs/STATUS.md` (fix round 2). The documented limit stays.
 10. **Lazy AGENTS.md reads and the scratchpad:** W6 establishes the open roots with no trust and what the lazy hook
     returns. If content is returned without a host read decision, restrict it (for example `include_project_context`
     or the hook surface) before enabling reads. The scratchpad tool is `never`. The file-route scratchpad exception
@@ -309,7 +326,7 @@ Each gate needs **new** evidence on the worker; earlier observations are context
 | W4 OMO delegation | unchanged OMO Slim parent delegates to Vibe workers in two independent locations; read-only role denial honoured; one completion per task | real OpenCode + OMO preset, one real inference path; deterministic worker for parallel timing |
 | W5 Streaming | text, reasoning and tool calls exactly once; failures, missing results, cancellation | mocks plus one real wire trace and host UI |
 | W6 Permissions | effective-config check (allowlists, mode, permissions); tool inventory; direct and programmatic refusal of the "never" set; allow, deny and ask per tool family; external directory; shell rule-shape gate; abort while asking, late reply, no save; hostile project, home and env; refusal of managed identity (mock) and malformed requests | pinned live Vibe plus mocks |
-| W7 Windows lifecycle | no child before the first ACP message; containment of nested children; FFI and assignment refusal; cancel, delete, reload and crash leave no members within a stated bound | real Windows fixtures plus one live native-command cancel |
+| W7 Windows lifecycle | no child before the first ACP message; containment of nested children; FFI and assignment refusal; cancel, delete, reload and crash leave no members within a stated bound | **descendant termination** comes from the contained Windows process-tree fixture (`test/fake/tree.ts`: a grandchild, and a root that exits first) under the real Job Object code, joined by the committed fence and teardown fixtures; **live cancellation** comes from cancelling one permitted live ACP operation — a long generation or a pending file-permission assertion — because shell is disabled (§9.1) and no live native command exists to cancel. The spawn-to-assignment trace is part of the same gate |
 | W8 Isolation and rollback | no `~/.vibe` read or write in a controlled fixture profile; OpenCode/OMO config backed up and restored exactly | fixture profile with an access trace; docs/CONFIG-CHANGES.md |
 | W9 Docs | README per owner list, OMO preset, supported tool/platform/role matrix, refusal conditions, differences from Claude Agent | static review |
 | W10 Code health | no bridge or recovery remnants; dead-code and dependency review; before/after metrics; `bun test` + `tsc` clean | static checks |
