@@ -211,9 +211,12 @@ text verbatim). Duplicates ignored after the first; unknown ids ignored; results
 reconciliation (§7.6), never into the old Vibe program.
 
 ### 7.8 OpenCode stop dominates
-- Wired signals: the active `doStream` `abortSignal`, `session.execution.interrupted` / `failed`, `session.deleted`, plugin
-  dispose. Each invalidates the generation it belongs to (events are correlated to the session and the generation current at
-  the time the stop was issued, so a delayed event cannot close a replacement).
+- Wired signals: the active `doStream` `abortSignal` (stop during a stream), the next request's `tool-result`s (a `toolAborted`
+  or missing result for a parked cohort → fence that generation and rebuild `fresh`), `session.deleted` and plugin dispose.
+  `session.execution.interrupted` / `failed` carry only a session id (no public execution id, OpenCode
+  `session/execution.ts:211-221`), so they are **not** used to retire work: a delayed event could otherwise hit a replacement
+  (Oracle re-check 1 #3). A parked generation whose user stopped it simply stays parked until the next request fences it, or
+  until Vibe drops the request (§7.6, which then quarantines it without any automatic new prompt).
 - Order: close admission → `session/cancel` → drain until the prompt returns → settle parked MCP requests `isError`
   "Cancelled by user." (claude-agent order) → retire route/token. New work is rejected during drain; no parked result is fed into
   the old program.
