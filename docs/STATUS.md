@@ -20,6 +20,127 @@ Mission: native Mistral Vibe provider plugin for OpenCode V2 via official Vibe A
 - E: OMO Slim 2.2.18 + Windows lifecycle -> docs/research/E-omo-slim-and-windows.md
 Upstream clones go to `.upstream/` (gitignored, untrusted).
 
+## Fix round 1 after the implementation review (2026-11-28)
+
+The independent review of `babe111` returned NO-GO with three blockers (B1 wire field, B2 interactive approval,
+B3 billing), three majors (M4 marker, M5 binding, M6 Windows teardown) and two minors (M7 canonicalisation, W10
+dead code). All eight are addressed inside the approved architecture: no new dependency, no flag, no dormant mode,
+no general permission engine, no architecture change.
+
+### Per finding
+
+**B1 — wire field mismatch. FIXED.** Vibe 3.1.4 serialises tool input through `ProtocolModel`
+(`alias_generator=to_camel`, `serialize_by_alias=True`, `extra="forbid"`;
+`.upstream/mistral-vibe/vibe/app_server/_model.py:9-16`), so the wire carries `filePath`, never `file_path`. The
+observed payloads are `poc/logs/n2-acp.log:22` (`read_file`), `:28` (`write_file`) and `:34` (`edit`).
+`src/acp/permission.ts:82` now holds the pinned field list per tool and `src/acp/permission.ts:105` decodes it: a
+`read_file` needs `filePath` plus integer-or-null `offset`/`limit`, a `write_file` needs `filePath` and string
+`content`, an `edit` needs `filePath`, `oldString`, `newString` and boolean-or-absent `replaceAll`. Any key outside
+that list — the batch `changes` form included — any wrong type, and any non-object input is refused
+(`src/acp/permission.ts:252`). Tests: `test/permission.test.ts` "the wire input" (5) and "an unknown wire shape"
+(5), built from the recorded `tool_call`/`tool_call_update` plus the id-only `session/request_permission`;
+`test/turn.test.ts` "an allowed ask reaches OpenCode with the turn's own binding" and "an outside target asks for
+the directory first, then the action, in one turn"; `test/fake/agent.ts` now emits the camelCase payloads
+everywhere.
+
+**B2 — interactive-approval hold. FIXED with the SPEC's documented fallback; no non-prompting evaluation exists.**
+The public API of `@opencode/plugin` 2.4.2 offers `ctx.permission.assert` (`dist/effect/permission.d.ts`: "Evaluates
+the session's permission rules and, when approval is required, prompts the user and waits for the reply"),
+`ctx.permission.hook("evaluate", …)` (`PermissionEvaluation` with a mutable `effect` and `message`), and
+`list`/`get`/`reply`. `PermissionApi` (`@opencode/client/dist/effect/api/api.d.ts:2365`) has `request.list`,
+`saved.list|update|remove`, `create`, `list`, `get`, `reply` — there is no `evaluate`/`check` operation, no
+headless option on `assert`, and the hook is not a query: it fires only as part of a real evaluation. So the fix
+uses two public surfaces and writes no evaluator:
+- `ctx.agent.get({agentID, location})` returns `Agent.Info`, whose `permissions` is the host's own resolved rule
+  list (`{action, resource, effect}`). At ingress, an `ask` effect for `read`, `edit` or `external_directory`
+  refuses the request before the launcher (`src/plugin.ts:310`, called from `src/plugin.ts:260`). Effects only: no
+  resource matching, no decision.
+- `ctx.permission.hook("evaluate", …)` (`src/plugin.ts:102`) rewrites an `ask` to a documented `deny` for this
+  plugin's own requests (metadata `provider: "vibe-agent"`) and leaves every other evaluation untouched, so a host
+  that reaches an approval anyway publishes no prompt.
+Both paths carry the same text: `interactive approval is not supported in v0.1.0; set an allow or deny rule for
+read, edit and external_directory` (`src/plugin.ts:46`). The cancellation gap is closed: the whole check chain is
+one turn-owned fiber (`src/acp/permission.ts:297`) and the fence joins the interrupt, so the finalizer runs on every
+exit (`src/acp/turn.ts:719`). Tests: `test/plugin.test.ts` "the interactive-approval refusal (B2)" (4), "the
+model's ingress > a refused interactive approval never reaches a child or a prompt"; `test/permission.test.ts` "the
+whole chain is one fiber, and a fence interrupts it once"; `test/teardown.test.ts` "an aborted turn joins the
+assertion fiber it interrupts". README support matrix and permission section updated.
+
+**B3 — billing gate. FIXED.** The account read reports `status`, `plan {kind, name, title}` and `apiKey`
+(`.upstream/mistral-vibe/vibe/app_server/models.py:92-95`, `:103-107`, `:126-136`). Reading of the pinned source:
+- only `AccountPlanKind.CHAT` is a subscription allowance — `_account.py:369` "Only a Vibe key's chat plan is the
+  one billing describes", and only for `CHAT` is billing actually read (`reads = await _settled(billing) if
+  plan.kind is AccountPlanKind.CHAT else BillingRead()`); `_CHAT_PLAN_TITLES` (`_account.py:74-79`) names the
+  subscription tiers Free/Pro/Student/Team;
+- `MISTRAL_CODE` is a *credential* scope, not a subscription: `_KEY_SCOPES` (`_account.py:82-85`) maps
+  `API → "workspace"`, `CHAT → "vibe"`, `MISTRAL_CODE → "codestral"`, i.e. an API key for another product line.
+  It is refused with the API plan;
+- the official sign-in is `apiKey` absent: `_api_key` (`_account.py:471-478`) is documented as "the API key the
+  account view previews; `None` for a user token" and returns `None` unless `snapshot.kind == "api_key"`.
+`src/acp/turn.ts:508` therefore requires `status === "ready"` (already), `plan.kind === "chat"` and no `apiKey`, and
+refuses `api`, `mistral_code`, an unknown kind, a missing plan and an API-key credential, with `vibe --setup` as
+the action. It runs after the final `model`/`thinking`/`mode` selection and before `session/prompt`
+(`src/acp/turn.ts` start and utility paths), so the vendor's own report decides; nothing falls back to the API.
+Tests: `test/managed.test.ts` "the allowance gate (B3)" (7: chat admitted, API refused, Mistral Code refused,
+API-key credential refused, missing plan refused, unknown kind refused, refusal after model selection and before any
+prompt) and "the admitted case".
+
+**M4 — admission marker. FIXED.** The marker is `{turnID, count, hash}` where `hash` is SHA-256 over
+`JSON.stringify` of the structured blocks (`src/acp/turn.ts:140`); no user text is stored (`src/model/prompt.ts:33`
+exposes the blocks). Admission requires the same `count` blocks plus an appended block that opens a user turn
+(`src/acp/turn.ts:167`), so a genuinely appended message with the previous message's exact text is admitted, and a
+retry, an appended assistant-only history and a rewritten history are all refused. A refusal never removes the
+marker (`src/acp/turn.ts:276`); it is cleared only after the prompt returned *and* the teardown was confirmed
+(`src/acp/turn.ts` start). Tests: `test/admission.test.ts` "the rule" (9) and "in a turn" (7); the marker shape
+test asserts no user text is stored.
+
+**M5 — binding. FIXED.** `TurnBinding {sessionID, provider, kind, agent, location}` (`src/acp/turn.ts:51`) is built
+once per `model.request`, validated at ingress, and carried by value into the turn (`RunInput.binding`) and its
+permission requests (`src/acp/turn.ts` permission). A later request replaces the map entry and cannot mutate a
+running turn's object. Workspace identity must be known on both sides and equal, otherwise the request is refused
+before launch (`src/plugin.ts:260-284`); the directory is canonicalised into the binding. Tests:
+`test/plugin.test.ts` "a bound session pins session, provider, kind, agent and canonical location", "a later request
+replaces the map entry, never an earlier binding object", "a half-known workspace identity is ambiguous, and
+refused on either side", "another workspace is refused", "a binding that disagrees with the request is refused".
+
+**M6 — Windows teardown. FIXED.** `stop` is single-flight per child (`src/runtime/process.ts:273`); the job handle
+is closed once `ActiveProcesses` is confirmed zero (`src/runtime/process.ts:239`); an unconfirmed teardown keeps the
+handle open, relies on `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (set at `src/runtime/job.ts:111`; verified, see
+`src/runtime/job.ts:35`) and is propagated to the turn as an error instead of being discarded, with the marker
+retained (`src/acp/turn.ts` start/teardown). A deleted session or a dispose fences queued and starting turns
+(`src/acp/turn.ts:249`) and utility turns now have live records that the same fence reaches
+(`src/acp/turn.ts:197`, `:221`, `:231`). An unconfirmed teardown stays retryable rather than being joined forever.
+Tests: `test/process.test.ts` "one teardown per child" (3), `test/teardown.test.ts` "the fence" (4) and "the Windows
+job handle" (2). README notes that the spawn-to-job-assignment interval remains a W7 live qualification item.
+
+**M7 — canonicalisation. FIXED.** `lstat` classifies the leaf first (`src/acp/permission.ts:176`): `absent`,
+`link` (symbolic link or junction/reparse point), `present`, or `unreadable`. A link at the target, a dangling link,
+an unreadable target and a missing/unresolvable parent are refused instead of falling back to the parent
+(`src/acp/permission.ts:199`); only a truly absent leaf is canonicalised through its parent. Tests:
+`test/permission.test.ts` "links and reparse points": a symlink refused, a dangling symlink refused (both skipped on
+this account, which cannot create symlinks), and a **junction** refused, which runs on Windows without privilege.
+
+**W10 — minors. FIXED.** `AcpClient.ended` and `AcpClient.pid` were unused in production and are removed
+(`src/acp/client.ts`); the test-only `catalog.ids` and `config.SHELL_ROUTES` exports are gone (the tests build their
+own lists), and `hashBlocks`/`ASSERTED_ACTIONS`/`approvalRefusal` stay module-private. Every remaining export is
+either used across modules or is a module's public contract, so the earlier STATUS claim is now true. `poc/` N1–N3
+harnesses are untouched (research evidence).
+
+### Verification
+
+- `bun test`: 161 pass, 3 platform skips, 0 fail (was 125 / 2). `bunx tsc --noEmit`: clean.
+- Metrics, same counting as phase 1 (every line of every `.ts` file, comments included):
+  | | after phase 1 | after fix round 1 |
+  | --- | --- | --- |
+  | production | 3,216 LOC / 14 files | 3,539 LOC / 14 files |
+  | tests | 2,402 LOC / 15 files | 3,148 LOC / 17 files |
+  | runtime deps | 4 | 4 (`@agentclientprotocol/sdk`, `@ai-sdk/provider`, `@opencode/plugin`, `effect`) |
+  | dev deps | 2 | 2 (`@types/bun`, `@types/node`) |
+- No dependency, flag, option or mode was added. Nothing was published, no `vibe-acp`, OpenCode or model was run,
+  `~/.vibe`, the T3 state and `~/.t3/ORCHESTRATION.md` were not touched, and no credential is in any file.
+- Live gates W1–W8 are still unrun: the packaged-host assertions (including the W6 interactive-approval proof and
+  the W7 spawn-to-assignment trace) remain prerequisites for enabling anything beyond allow/deny.
+
 ## Next action
 SPEC.md v0.1 + PLAN.md drafted (2026-11-28). Waiting for research C (reuse), then fold C into SPEC §16/§3 and run checkpoint-1 reviews (Codex gpt-6.2-sol medium + Claude opus-5-5 medium).
 
@@ -140,6 +261,127 @@ Implementation of the ACP+MCP provider is PAUSED beyond PoC until resolved. Step
 - Runs: `bun test` and `bunx tsc --noEmit` only. Nothing was published, no `vibe`/`vibe-acp`/model was run, `~/.vibe` and
   the T3 sessions were not touched. Bridge preserved at tag `mcp-bridge-final`.
 
+## Fix round 1 after the implementation review (2026-11-28)
+
+The independent review of `babe111` returned NO-GO with three blockers (B1 wire field, B2 interactive approval,
+B3 billing), three majors (M4 marker, M5 binding, M6 Windows teardown) and two minors (M7 canonicalisation, W10
+dead code). All eight are addressed inside the approved architecture: no new dependency, no flag, no dormant mode,
+no general permission engine, no architecture change.
+
+### Per finding
+
+**B1 — wire field mismatch. FIXED.** Vibe 3.1.4 serialises tool input through `ProtocolModel`
+(`alias_generator=to_camel`, `serialize_by_alias=True`, `extra="forbid"`;
+`.upstream/mistral-vibe/vibe/app_server/_model.py:9-16`), so the wire carries `filePath`, never `file_path`. The
+observed payloads are `poc/logs/n2-acp.log:22` (`read_file`), `:28` (`write_file`) and `:34` (`edit`).
+`src/acp/permission.ts:82` now holds the pinned field list per tool and `src/acp/permission.ts:105` decodes it: a
+`read_file` needs `filePath` plus integer-or-null `offset`/`limit`, a `write_file` needs `filePath` and string
+`content`, an `edit` needs `filePath`, `oldString`, `newString` and boolean-or-absent `replaceAll`. Any key outside
+that list — the batch `changes` form included — any wrong type, and any non-object input is refused
+(`src/acp/permission.ts:252`). Tests: `test/permission.test.ts` "the wire input" (5) and "an unknown wire shape"
+(5), built from the recorded `tool_call`/`tool_call_update` plus the id-only `session/request_permission`;
+`test/turn.test.ts` "an allowed ask reaches OpenCode with the turn's own binding" and "an outside target asks for
+the directory first, then the action, in one turn"; `test/fake/agent.ts` now emits the camelCase payloads
+everywhere.
+
+**B2 — interactive-approval hold. FIXED with the SPEC's documented fallback; no non-prompting evaluation exists.**
+The public API of `@opencode/plugin` 2.4.2 offers `ctx.permission.assert` (`dist/effect/permission.d.ts`: "Evaluates
+the session's permission rules and, when approval is required, prompts the user and waits for the reply"),
+`ctx.permission.hook("evaluate", …)` (`PermissionEvaluation` with a mutable `effect` and `message`), and
+`list`/`get`/`reply`. `PermissionApi` (`@opencode/client/dist/effect/api/api.d.ts:2365`) has `request.list`,
+`saved.list|update|remove`, `create`, `list`, `get`, `reply` — there is no `evaluate`/`check` operation, no
+headless option on `assert`, and the hook is not a query: it fires only as part of a real evaluation. So the fix
+uses two public surfaces and writes no evaluator:
+- `ctx.agent.get({agentID, location})` returns `Agent.Info`, whose `permissions` is the host's own resolved rule
+  list (`{action, resource, effect}`). At ingress, an `ask` effect for `read`, `edit` or `external_directory`
+  refuses the request before the launcher (`src/plugin.ts:310`, called from `src/plugin.ts:260`). Effects only: no
+  resource matching, no decision.
+- `ctx.permission.hook("evaluate", …)` (`src/plugin.ts:102`) rewrites an `ask` to a documented `deny` for this
+  plugin's own requests (metadata `provider: "vibe-agent"`) and leaves every other evaluation untouched, so a host
+  that reaches an approval anyway publishes no prompt.
+Both paths carry the same text: `interactive approval is not supported in v0.1.0; set an allow or deny rule for
+read, edit and external_directory` (`src/plugin.ts:46`). The cancellation gap is closed: the whole check chain is
+one turn-owned fiber (`src/acp/permission.ts:297`) and the fence joins the interrupt, so the finalizer runs on every
+exit (`src/acp/turn.ts:719`). Tests: `test/plugin.test.ts` "the interactive-approval refusal (B2)" (4), "the
+model's ingress > a refused interactive approval never reaches a child or a prompt"; `test/permission.test.ts` "the
+whole chain is one fiber, and a fence interrupts it once"; `test/teardown.test.ts` "an aborted turn joins the
+assertion fiber it interrupts". README support matrix and permission section updated.
+
+**B3 — billing gate. FIXED.** The account read reports `status`, `plan {kind, name, title}` and `apiKey`
+(`.upstream/mistral-vibe/vibe/app_server/models.py:92-95`, `:103-107`, `:126-136`). Reading of the pinned source:
+- only `AccountPlanKind.CHAT` is a subscription allowance — `_account.py:369` "Only a Vibe key's chat plan is the
+  one billing describes", and only for `CHAT` is billing actually read (`reads = await _settled(billing) if
+  plan.kind is AccountPlanKind.CHAT else BillingRead()`); `_CHAT_PLAN_TITLES` (`_account.py:74-79`) names the
+  subscription tiers Free/Pro/Student/Team;
+- `MISTRAL_CODE` is a *credential* scope, not a subscription: `_KEY_SCOPES` (`_account.py:82-85`) maps
+  `API → "workspace"`, `CHAT → "vibe"`, `MISTRAL_CODE → "codestral"`, i.e. an API key for another product line.
+  It is refused with the API plan;
+- the official sign-in is `apiKey` absent: `_api_key` (`_account.py:471-478`) is documented as "the API key the
+  account view previews; `None` for a user token" and returns `None` unless `snapshot.kind == "api_key"`.
+`src/acp/turn.ts:508` therefore requires `status === "ready"` (already), `plan.kind === "chat"` and no `apiKey`, and
+refuses `api`, `mistral_code`, an unknown kind, a missing plan and an API-key credential, with `vibe --setup` as
+the action. It runs after the final `model`/`thinking`/`mode` selection and before `session/prompt`
+(`src/acp/turn.ts` start and utility paths), so the vendor's own report decides; nothing falls back to the API.
+Tests: `test/managed.test.ts` "the allowance gate (B3)" (7: chat admitted, API refused, Mistral Code refused,
+API-key credential refused, missing plan refused, unknown kind refused, refusal after model selection and before any
+prompt) and "the admitted case".
+
+**M4 — admission marker. FIXED.** The marker is `{turnID, count, hash}` where `hash` is SHA-256 over
+`JSON.stringify` of the structured blocks (`src/acp/turn.ts:140`); no user text is stored (`src/model/prompt.ts:33`
+exposes the blocks). Admission requires the same `count` blocks plus an appended block that opens a user turn
+(`src/acp/turn.ts:167`), so a genuinely appended message with the previous message's exact text is admitted, and a
+retry, an appended assistant-only history and a rewritten history are all refused. A refusal never removes the
+marker (`src/acp/turn.ts:276`); it is cleared only after the prompt returned *and* the teardown was confirmed
+(`src/acp/turn.ts` start). Tests: `test/admission.test.ts` "the rule" (9) and "in a turn" (7); the marker shape
+test asserts no user text is stored.
+
+**M5 — binding. FIXED.** `TurnBinding {sessionID, provider, kind, agent, location}` (`src/acp/turn.ts:51`) is built
+once per `model.request`, validated at ingress, and carried by value into the turn (`RunInput.binding`) and its
+permission requests (`src/acp/turn.ts` permission). A later request replaces the map entry and cannot mutate a
+running turn's object. Workspace identity must be known on both sides and equal, otherwise the request is refused
+before launch (`src/plugin.ts:260-284`); the directory is canonicalised into the binding. Tests:
+`test/plugin.test.ts` "a bound session pins session, provider, kind, agent and canonical location", "a later request
+replaces the map entry, never an earlier binding object", "a half-known workspace identity is ambiguous, and
+refused on either side", "another workspace is refused", "a binding that disagrees with the request is refused".
+
+**M6 — Windows teardown. FIXED.** `stop` is single-flight per child (`src/runtime/process.ts:273`); the job handle
+is closed once `ActiveProcesses` is confirmed zero (`src/runtime/process.ts:239`); an unconfirmed teardown keeps the
+handle open, relies on `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (set at `src/runtime/job.ts:111`; verified, see
+`src/runtime/job.ts:35`) and is propagated to the turn as an error instead of being discarded, with the marker
+retained (`src/acp/turn.ts` start/teardown). A deleted session or a dispose fences queued and starting turns
+(`src/acp/turn.ts:249`) and utility turns now have live records that the same fence reaches
+(`src/acp/turn.ts:197`, `:221`, `:231`). An unconfirmed teardown stays retryable rather than being joined forever.
+Tests: `test/process.test.ts` "one teardown per child" (3), `test/teardown.test.ts` "the fence" (4) and "the Windows
+job handle" (2). README notes that the spawn-to-job-assignment interval remains a W7 live qualification item.
+
+**M7 — canonicalisation. FIXED.** `lstat` classifies the leaf first (`src/acp/permission.ts:176`): `absent`,
+`link` (symbolic link or junction/reparse point), `present`, or `unreadable`. A link at the target, a dangling link,
+an unreadable target and a missing/unresolvable parent are refused instead of falling back to the parent
+(`src/acp/permission.ts:199`); only a truly absent leaf is canonicalised through its parent. Tests:
+`test/permission.test.ts` "links and reparse points": a symlink refused, a dangling symlink refused (both skipped on
+this account, which cannot create symlinks), and a **junction** refused, which runs on Windows without privilege.
+
+**W10 — minors. FIXED.** `AcpClient.ended` and `AcpClient.pid` were unused in production and are removed
+(`src/acp/client.ts`); the test-only `catalog.ids` and `config.SHELL_ROUTES` exports are gone (the tests build their
+own lists), and `hashBlocks`/`ASSERTED_ACTIONS`/`approvalRefusal` stay module-private. Every remaining export is
+either used across modules or is a module's public contract, so the earlier STATUS claim is now true. `poc/` N1–N3
+harnesses are untouched (research evidence).
+
+### Verification
+
+- `bun test`: 161 pass, 3 platform skips, 0 fail (was 125 / 2). `bunx tsc --noEmit`: clean.
+- Metrics, same counting as phase 1 (every line of every `.ts` file, comments included):
+  | | after phase 1 | after fix round 1 |
+  | --- | --- | --- |
+  | production | 3,216 LOC / 14 files | 3,539 LOC / 14 files |
+  | tests | 2,402 LOC / 15 files | 3,148 LOC / 17 files |
+  | runtime deps | 4 | 4 (`@agentclientprotocol/sdk`, `@ai-sdk/provider`, `@opencode/plugin`, `effect`) |
+  | dev deps | 2 | 2 (`@types/bun`, `@types/node`) |
+- No dependency, flag, option or mode was added. Nothing was published, no `vibe-acp`, OpenCode or model was run,
+  `~/.vibe`, the T3 state and `~/.t3/ORCHESTRATION.md` were not touched, and no credential is in any file.
+- Live gates W1–W8 are still unrun: the packaged-host assertions (including the W6 interactive-approval proof and
+  the W7 spawn-to-assignment trace) remain prerequisites for enabling anything beyond allow/deny.
+
 ## Next action
-Phase 2: independent review of the implementation against SPEC §9 and W1–W10, then the live gates (W6/W7 first) on a
-packaged OpenCode. Nothing is published before owner acceptance.
+Re-check of fix round 1 against SPEC §9 and the review's findings, then the live gates (W6/W7 first) on a packaged
+OpenCode. Nothing is published before owner acceptance.
