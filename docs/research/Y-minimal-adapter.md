@@ -352,7 +352,7 @@ Verdicts for the minimal adapter:
 | `src/runtime/process.ts` (342) | **KEEP + SIMPLIFY** | Spawn + the Job Object + the POSIX group + the kill escalation stay; drop the pid-identity/enumeration/snapshot extras (`alive`/`groupAlive`/`within`). → ~230 LOC. |
 | `src/runtime/home.ts` (396) | **REMOVE** | The user's real `~/.vibe`: no generated homes, no tool policy tables (`VIBE_TOOLS`), no env scrub, no trust-file deletion. The `credentialMode` check (~15 LOC) moves into config.ts as the launch validation. |
 | `src/runtime/locate.ts` (129) | **KEEP** | Find the official runtime (option → `VIBE_ACP_PATH` → PATH → `~/.t3/tools/mistral-vibe/<newest>` → uv tool dir); never downloads. |
-| `src/runtime/cleanup.ts` (23) | **KEEP** | `withCleanup`. |
+| `src/runtime/cleanup.ts` (23) | **KEEP** | `withCleanup`. After the Phase B review round the helper lives beside its one caller in `src/catalog.ts` and this module is gone. |
 
 Tests: `test/admission`, `test/lib`, `test/fake/hang|idle|tree`, `test/redact`,
 `test/locate`, `test/home`, `test/permission` (the wire-shape block), `test/process`,
