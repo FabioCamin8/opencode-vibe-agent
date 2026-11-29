@@ -37,6 +37,8 @@ export interface AcpClientInput {
   /** Every `session/request_permission`; the answer is an option id or a cancel. */
   readonly onPermission: (params: PermissionRequest) => Promise<PermissionAnswer>
   readonly seam?: SpawnSeam
+  /** The instance that owns this child; `process.stopAll(owner)` stops only its own. */
+  readonly owner?: symbol
 }
 
 /** The parts of `session/request_permission` this adapter reads. */
@@ -108,6 +110,7 @@ export class AcpClient {
         ...(input.args ? { args: input.args } : {}),
         cwd: input.cwd,
         env: input.env,
+        ...(input.owner === undefined ? {} : { owner: input.owner }),
       },
       input.seam ?? {},
     )

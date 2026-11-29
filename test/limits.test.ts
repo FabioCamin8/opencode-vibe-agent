@@ -45,6 +45,31 @@ describe("the model catalogue", () => {
     expect(limits.context("shared")).toBeUndefined()
   })
 
+  test("an exact id two entries disagree about is unknown, not the last one", () => {
+    // The rule is the documented one: an exact id claimed twice with conflicting
+    // windows is not established, and it must not borrow the alias's answer either.
+    const limits = parseLimits(
+      cache([
+        { id: "twin", aliases: [], max_context_length: 1_048_576 },
+        { id: "twin", aliases: ["twin-alias"], max_context_length: 262_144 },
+        { id: "other", aliases: ["twin"], max_context_length: 524_288 },
+      ]),
+    )
+    expect(limits.context("twin")).toBeUndefined()
+    // The alias of a model whose own entry was rejected is still its own claim.
+    expect(limits.context("twin-alias")).toBe(262_144)
+  })
+
+  test("an exact id claimed twice with the same window is not a conflict", () => {
+    const limits = parseLimits(
+      cache([
+        { id: "twin", max_context_length: 1_048_576 },
+        { id: "twin", max_context_length: 1_048_576 },
+      ]),
+    )
+    expect(limits.context("twin")).toBe(1_048_576)
+  })
+
   test("a model the catalogue does not list stays unknown", () => {
     const limits = parseLimits(cache(MODELS))
     expect(limits.context("some-new-model")).toBeUndefined()

@@ -11,6 +11,27 @@
 // the difference from the baseline taken at `session/new` or `session/load`.
 // Counters that are absent stay absent rather than becoming zero, and a counter
 // that went backwards is a reset, not a negative delta.
+//
+// Both ACP sources mean the same thing. `PromptResponse.usage` is Vibe's
+// `runtime.stats.token_usage` (`usage.inputTokens = input_tokens`,
+// `cachedReadTokens = cached_input_tokens`), and the `_meta` of a `usage_update`
+// carries the same four counters per step; the recorded frames of one turn end at
+// exactly the same numbers in both (`poc/logs/n1-acp.log`, `n2-acp.log`,
+// `p3-acp.log`, e.g. response `inputTokens 172295 / outputTokens 300 /
+// cachedReadTokens 107136` against `_meta promptTokens 172295 / completionTokens
+// 300 / cachedTokens 107136`).
+//
+// A cache read is a **part of** the input on both sides: Vibe's per-reply counts
+// say so ("the cached and cache-written input are part of the input",
+// `vibe/completion_profile/formats.py:160-176`), its usage model refuses
+// `cached_input_tokens > input_tokens` (`protocol.py:914-932`), and the Anthropic
+// format even adds cache reads and cache writes into `input_tokens` through
+// `extra_input` (`formats.py:105-114,196-216`). This is why a live row can show a
+// cache read larger than the input OpenCode displays: OpenCode stores the
+// **non-cached** part as `tokens.input` (`core/src/session/usage.ts:11-20`,
+// `input: safe(usage?.nonCachedInputTokens)`) and the cached part as
+// `tokens.cache.read`, so `input 69519 / cache.read 499712` in one turn means a
+// prompt of 569231 tokens, not a counter that exceeds its own total.
 
 import type { LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider"
 
@@ -161,9 +182,13 @@ function usageOf(counts: Counts): LanguageModelV3Usage {
   return {
     inputTokens: {
       total: counts.input,
-      // A cache read is a subset of the prompt; without both numbers the split
-      // is unknown and stays unknown.
-      noCache: counts.input === undefined || counts.cached === undefined ? undefined : Math.max(0, counts.input - counts.cached),
+      // A cache read is part of the prompt. A `cached` above `input` would
+      // contradict a counter Vibe itself refuses to produce, so the split stays
+      // unknown instead of being clamped to a zero nobody reported.
+      noCache:
+        counts.input === undefined || counts.cached === undefined || counts.cached > counts.input
+          ? undefined
+          : counts.input - counts.cached,
       cacheRead: counts.cached,
       cacheWrite: undefined,
     },
@@ -171,6 +196,26 @@ function usageOf(counts: Counts): LanguageModelV3Usage {
     // about a split it never made, so only the total is reported.
     outputTokens: { total: counts.output, text: undefined, reasoning: undefined },
   }
+}
+
+/**
+ * A fresh cumulative snapshot, with every counter it leaves out taken from the
+ * previous one. A counter an update does not mention says nothing new about it —
+ * `cachedReadTokens` is omitted when it is zero, so reading that omission as "the
+ * session now has no cache reads" would drop the baseline for a counter that did
+ * not move, and the next turn would report the whole session's cache reads as its
+ * own. A counter that is genuinely reset shows up as a smaller number, which the
+ * delta already treats as a reset.
+ */
+export function carryCounters(fresh: Counts | undefined, previous: Counts | undefined): Counts | undefined {
+  if (fresh === undefined) return previous
+  if (previous === undefined) return fresh
+  const carried: Record<string, number> = {}
+  for (const key of ["input", "cached", "output"] as const) {
+    const value = fresh[key] ?? previous[key]
+    if (value !== undefined) carried[key] = value
+  }
+  return carried as Counts
 }
 
 /** One counter's delta, or `undefined` when either side is unknown. */

@@ -853,8 +853,13 @@ edit was reverted. The scoped correction is OMO Slim's `skills_include_local: fa
 
 **Compaction.** Manual compaction on a Vibe session succeeds (`started` → 52 `delta` → `ended`, `completed`, reason
 `manual`), so the summary agent is sound. A project-level `session.compaction.buffer` (threshold ≈ 64 tokens) did not
-fire in two workspaces, one of them fresh, while the turn reported 67 674 input tokens. Automatic compaction therefore
-depends on the per-model `auto_compact_threshold`, not on a project override.
+fire in two workspaces, one of them fresh, while the turn reported 67 674 input tokens. Source analysis afterwards shows
+the key was simply wrong: OpenCode 2.4.2 reads `compaction` at the top level (`compaction.auto`, `.buffer` as a share or
+a token count, `.keep.tokens`, `.background`), and `session.compaction` is not in that schema. Two compactions exist and
+only one is ours: OpenCode's, which fires when the last measured prompt plus an estimate reaches `window - buffer` and
+which needs a non-Vibe `agents.compaction.model` because this provider refuses `compaction` requests; and Vibe's own,
+always on, with a per-model `[[models]] auto_compact_threshold` in `~/.vibe/config.toml` (default
+`min(256000, window - 60000)`, out-of-range values refused).
 
 **Delegation.** Native background delegation is a `job` with `kind: "subagent"`, created by the model-facing `task` tool.
 The public surfaces expose `job.list` and `job.cancel` and nothing that starts one; no `subagent`/`delegate`/`spawn`

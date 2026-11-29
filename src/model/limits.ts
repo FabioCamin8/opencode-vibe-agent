@@ -60,22 +60,31 @@ export function parseLimits(text: string): Limits {
   const entries = catalogEntries(document)
   // An exact id always wins; an alias is only used when exactly one distinct
   // window is claimed for it, so an account that runs both the metered and the
-  // free variant of a model is never given the wrong one silently.
-  const byID = new Map<string, number>()
+  // free variant of a model is never given the wrong one silently. Two entries
+  // claiming the same exact id with different windows are a conflict, not a race
+  // for the last one: that id is unknown, and it never falls through to an alias
+  // that would answer with a window another entry guessed.
+  const byID = new Map<string, number | null>()
   const byAlias = new Map<string, number | null>()
   for (const entry of entries) {
     const id = identifier(entry["id"])
     const window = tokens(entry["max_context_length"])
     if (id === undefined || window === undefined) continue
-    byID.set(id, window)
+    const previous = byID.get(id)
+    if (previous === undefined) byID.set(id, window)
+    else if (previous !== window) byID.set(id, null)
     for (const alias of aliases(entry["aliases"])) {
-      const previous = byAlias.get(alias)
-      if (previous === undefined) byAlias.set(alias, window)
-      else if (previous !== window) byAlias.set(alias, null)
+      const claimed = byAlias.get(alias)
+      if (claimed === undefined) byAlias.set(alias, window)
+      else if (claimed !== window) byAlias.set(alias, null)
     }
   }
   return {
-    context: (modelID) => byID.get(modelID) ?? byAlias.get(modelID) ?? undefined,
+    context: (modelID) => {
+      const exact = byID.get(modelID)
+      if (exact !== undefined) return exact ?? undefined
+      return byAlias.get(modelID) ?? undefined
+    },
   }
 }
 

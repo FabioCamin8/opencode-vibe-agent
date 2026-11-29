@@ -74,7 +74,13 @@ Findings this round, in order of cost:
    The correction belongs to OMO Slim (`skills_include_local: false` per role), not to Vibe, and needs a restart.
 2. **A project-level `session.compaction.buffer` did not take effect**, while manual compaction works on the same Vibe
    session. Automatic compaction therefore relies on the per-model `auto_compact_threshold` Vibe reports, not on an
-   aggressive project override.
+   aggressive project override. *Root cause, from source after the fact:* OpenCode 2.4.2 reads `compaction` at the
+   **top level** of the config document (`compaction.auto`, `compaction.buffer` as a `"20%"`-style share or a token
+   count, `compaction.keep.tokens`, `compaction.background` — `packages/schema/src/config/compaction.ts`,
+   `packages/core/src/session/compaction.ts:96-105,466-474,1209-1220`). `session.compaction` is not a key of that schema,
+   so the override was dropped before any threshold was computed. `buffer = 1048512` against a 1 048 576-token window
+   would have been accepted at the top level (ceiling 64 tokens), so the live gap was a misplaced key, not a provider
+   defect and not an unusable value.
 3. **Cancellation is correct in effect, wrong in presentation**: the session survives and the child is retired, but the
    turn lands as `error` rather than an interrupted finish.
 4. **Full Vibe-backed OMO orchestration has no small supported path.** `session/new` with `parentID` produces a child

@@ -32,13 +32,19 @@ export class MemoryStorage implements SessionStore {
   readonly values = new Map<string, unknown>()
   /** Set to make every write fail, as a storage domain that rejects writes does. */
   failWrites = false
+  /** Fail every write after this many succeeded, as a domain that dies mid-turn. */
+  failWritesAfter?: number
   /** Set to make the invalidation of a write that failed fail as well. */
   failRemoves = false
+  private writes = 0
   async get(key: string): Promise<unknown> {
     return this.values.get(key)
   }
   async set(key: string, value: unknown): Promise<void> {
-    if (this.failWrites) throw new Error("the storage domain is unavailable")
+    if (this.failWrites || (this.failWritesAfter !== undefined && this.writes >= this.failWritesAfter)) {
+      throw new Error("the storage domain is unavailable")
+    }
+    this.writes += 1
     this.values.set(key, value)
   }
   async remove(key: string): Promise<void> {

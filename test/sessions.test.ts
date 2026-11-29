@@ -180,8 +180,10 @@ describe("A6 persistence", () => {
   })
 
   test("a mapping that cannot be stored fails the turn and leaves nothing to resume", async () => {
+    // The in-flight marker is written before the prompt; the write that records the
+    // delivered count is the one that fails here.
     const storage = new MemoryStorage()
-    storage.failWrites = true
+    storage.failWritesAfter = 1
     const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { storage })
     const first = await h.settle({ prompt: userPrompt("one") })
     expect(String((first.error as Error).message)).toContain("was not stored")
@@ -189,7 +191,7 @@ describe("A6 persistence", () => {
     // whose delivery count it never learned.
     expect(storage.values.has(STORAGE_SESSION + "session-1")).toBe(false)
     // The session itself is intact: the next turn reuses it in this process.
-    storage.failWrites = false
+    storage.failWritesAfter = undefined
     const second = await driveTurn(h.sessions, { prompt: conversation("one", "two") })
     expect(text(second)).toBe("b")
     expect(h.storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ seen: { count: 2 } })
@@ -198,7 +200,7 @@ describe("A6 persistence", () => {
 
   test("a write and its invalidation both failing reports resume as unsafe", async () => {
     const storage = new MemoryStorage()
-    storage.failWrites = true
+    storage.failWritesAfter = 1
     storage.failRemoves = true
     const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { storage })
     const first = await h.settle({ prompt: userPrompt("one") })
@@ -208,7 +210,7 @@ describe("A6 persistence", () => {
     expect(message).toContain("fresh OpenCode session")
     // Nothing is trusted from disk afterwards: the next turn opens a new Vibe
     // session seeded once instead of loading one with a stale delivery count.
-    storage.failWrites = false
+    storage.failWritesAfter = undefined
     storage.failRemoves = false
     const second = await driveTurn(h.sessions, { prompt: conversation("one", "two") })
     expect(text(second)).toBe("b")
@@ -227,12 +229,14 @@ describe("an unsafe mapping", () => {
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
     expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ seen: { count: 1 } })
     // Turn two is delivered, but its count cannot be stored and the old row stays.
-    storage.failWrites = true
+    // Turn one used both of its writes (the marker and the delivered count), so
+    // turn two writes its marker and then fails to record the delivered count.
+    storage.failWritesAfter = 3
     storage.failRemoves = true
     const second = await h.settle({ prompt: conversation("one", "two") })
     expect(String((second.error as Error).message)).toContain("automatic resume is unsafe")
     expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ seen: { count: 1 } })
-    storage.failWrites = false
+    storage.failWritesAfter = undefined
     storage.failRemoves = false
     // Turn three must not load the stale row (seen 1) and resend "two" as new input.
     const third = await driveTurn(h.sessions, { prompt: conversation("one", "two", "three") })
@@ -241,6 +245,70 @@ describe("an unsafe mapping", () => {
     expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
     expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ seen: { count: 3 } })
     await h.dispose()
+  })
+})
+
+describe("crash-safe admission", () => {
+  // The persisted count advances only after the turn settles, so a host that dies
+  // while a prompt is in Vibe leaves the row one message behind. What must not
+  // happen next is a resend: whether Vibe ran those messages is unknown.
+  test("a host that dies after Vibe accepted the request never resends it", async () => {
+    const storage = new MemoryStorage()
+    const h = harness(
+      { turns: [[{ text: "a" }], [{ text: "b" }, { afterMs: 60_000 }]], onCancel: "hang" },
+      { storage, cancelSettleMs: 100 },
+    )
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    // Turn two reaches Vibe, and the host dies before its `finally` can record it.
+    const second = h.settle({ prompt: conversation("one", "two") })
+    await waitFor(() => (h.prompts().length === 2 ? true : undefined))
+    expect(h.prompts()[1]).toContain("two")
+    const row = storage.values.get(STORAGE_SESSION + "session-1") as {
+      seen: { count: number }
+      inflight?: { count: number }
+    }
+    // The persisted delivery count still describes A, and the marker names B.
+    expect(row.seen.count).toBe(1)
+    expect(row.inflight?.count).toBe(2)
+
+    // A fresh host on the same storage: the marker refuses the resume instead of
+    // sending C on top of a session that may already hold B.
+    const revived = harness({ turns: [[{ text: "wrong" }]] }, { storage })
+    const resumed = await revived.settle({ prompt: conversation("one", "two", "three") })
+    expect(String((resumed.error as Error).message)).toContain("cannot be resumed")
+    expect(revived.prompts()).toEqual([])
+    await revived.dispose()
+
+    await h.dispose()
+    await second
+  })
+
+  // The marker cannot be cleared when the write that closes the turn and its
+  // invalidation both fail. The row therefore still carries it, and the guarantee
+  // has to hold in a *new* host: an in-memory flag would not survive the restart.
+  test("a marker that could not be cleared makes the next host refuse, not replay", async () => {
+    const storage = new MemoryStorage()
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { storage })
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    // Turn one wrote twice (marker, delivered count); turn two writes its marker
+    // and then fails to record the delivery, and the removal fails too.
+    storage.failWritesAfter = 3
+    storage.failRemoves = true
+    const second = await h.settle({ prompt: conversation("one", "two") })
+    expect(String((second.error as Error).message)).toContain("automatic resume is unsafe")
+    const row = storage.values.get(STORAGE_SESSION + "session-1") as {
+      seen: { count: number }
+      inflight?: { count: number }
+    }
+    expect(row.seen.count).toBe(1)
+    expect(row.inflight?.count).toBe(2)
+    await h.dispose()
+
+    const revived = harness({ turns: [[{ text: "wrong" }]] }, { storage })
+    const third = await revived.settle({ prompt: conversation("one", "two", "three") })
+    expect(String((third.error as Error).message)).toContain("cannot be resumed")
+    expect(revived.prompts()).toEqual([])
+    await revived.dispose()
   })
 })
 
@@ -426,6 +494,10 @@ describe("A9 streaming and usage", () => {
     expect(finish(first)!.usage.inputTokens.total).toBe(100)
     const second = await h.settle({ prompt: conversation("one", "two") })
     expect(second.error).toBeDefined()
+    // The counters the failed turn did report still reach the host: nothing is
+    // invented, and nothing observed is dropped because the turn ended early.
+    expect(finish(second.parts)!.usage.inputTokens.total).toBe(60)
+    expect(finish(second.parts)!.usage.outputTokens.total).toBe(30)
     const third = await driveTurn(h.sessions, { prompt: conversation("one", "two", "three") })
     expect(finish(third)!.usage.inputTokens.total).toBe(40)
     expect(finish(third)!.usage.outputTokens.total).toBe(10)
@@ -483,6 +555,57 @@ describe("A9 streaming and usage", () => {
     expect(finish(result)!.usage.inputTokens.total).toBe(100)
     expect(finish(result)!.usage.inputTokens.cacheRead).toBe(60)
     expect(finish(result)!.usage.inputTokens.noCache).toBe(40)
+    await h.dispose()
+  })
+
+  // The live row that looked contradictory: `input 69519 / cache.read 499712`.
+  // A cache read is part of the prompt Vibe reported, and OpenCode stores the
+  // non-cached part as `tokens.input`, so the two numbers are disjoint halves of
+  // one 569231-token prompt, not a counter above its own total.
+  test("the observed one-turn counter shape is one prompt split in two", async () => {
+    const h = harness({
+      usages: [{ inputTokens: 569_231, cachedReadTokens: 499_712, outputTokens: 2_638 }],
+      turns: [[{ text: "a" }]],
+    })
+    const result = await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    const usage = finish(result)!.usage.inputTokens
+    expect(usage.total).toBe(569_231)
+    expect(usage.cacheRead).toBe(499_712)
+    expect(usage.noCache).toBe(69_519)
+    expect(usage.noCache! + usage.cacheRead!).toBe(usage.total!)
+    await h.dispose()
+  })
+
+  // `cachedReadTokens` is absent when it is zero (Vibe maps it with `or None`).
+  // An omission must not move the baseline for that counter, or the next turn
+  // would report every cache read of the session as its own.
+  test("a counter a later snapshot leaves out keeps its baseline", async () => {
+    const h = harness({
+      usages: [
+        { inputTokens: 100, cachedReadTokens: 60, outputTokens: 10 },
+        { inputTokens: 200, outputTokens: 20 },
+        { inputTokens: 300, cachedReadTokens: 90, outputTokens: 30 },
+      ],
+      turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]],
+    })
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    await driveTurn(h.sessions, { prompt: conversation("one", "two") })
+    const third = await driveTurn(h.sessions, { prompt: conversation("one", "two", "three") })
+    expect(finish(third)!.usage.inputTokens.total).toBe(100)
+    expect(finish(third)!.usage.inputTokens.cacheRead).toBe(30)
+    expect(finish(third)!.usage.inputTokens.noCache).toBe(70)
+    await h.dispose()
+  })
+
+  test("a cached count above the input leaves the split unknown, not zero", async () => {
+    const h = harness({
+      usages: [{ inputTokens: 10, cachedReadTokens: 60, outputTokens: 1 }],
+      turns: [[{ text: "a" }]],
+    })
+    const result = await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    expect(finish(result)!.usage.inputTokens.total).toBe(10)
+    expect(finish(result)!.usage.inputTokens.cacheRead).toBe(60)
+    expect(finish(result)!.usage.inputTokens.noCache).toBeUndefined()
     await h.dispose()
   })
 })

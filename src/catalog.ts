@@ -105,6 +105,9 @@ function withCleanup(failure: unknown, cleanup: Error): unknown {
   return new AggregateError([failure, cleanup], "vibe-agent: the request failed and its teardown also failed")
 }
 
+/** Discovery owns its child itself: no `Sessions` disposal may stop it. */
+const OWNER = Symbol("vibe-agent.discovery")
+
 async function session(input: DiscoverInput, cwd: string): Promise<CatalogModel[]> {
   const client = AcpClient.start({
     binary: input.binary,
@@ -112,6 +115,7 @@ async function session(input: DiscoverInput, cwd: string): Promise<CatalogModel[
     ...(input.seam ? { seam: input.seam } : {}),
     cwd,
     env: input.env,
+    owner: OWNER,
     onUpdate: () => {},
     // Discovery never prompts, so nothing may ever be approved here.
     onPermission: async () => "cancelled",

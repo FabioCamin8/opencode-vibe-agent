@@ -32,6 +32,7 @@ import { answer, decide, map, type AnnouncedCall, type Assert, type AssertReques
 import { NOTICE, content, followUp, transcript } from "../model/prompt.ts"
 import {
   EMPTY_USAGE,
+  carryCounters,
   countsFromResponse,
   countsFromUpdate,
   finishReason,
@@ -162,6 +163,12 @@ interface Entry {
    * stale, so this process never resumes the session again.
    */
   unsafe?: boolean
+  /**
+   * Why the stored row may not be resumed at all (§3.1). Present when a row still
+   * carries an in-flight marker: the request that marker describes reached Vibe but
+   * its outcome was never recorded, so no turn may run on that session again.
+   */
+  stale?: string
   /** Set while a `session/load` replay is arriving, so its updates are dropped. */
   loading: boolean
   /** The config options in force: present while the session is open in this child. */
@@ -310,6 +317,11 @@ export class Sessions {
   private readonly pending = new Set<Promise<void>>()
   /** Sessions that were deleted: nothing may spawn for them again. */
   private readonly closed = new Set<string>()
+  /**
+   * What this instance's children are registered under. Disposal stops the trees
+   * of this owner only, so a second instance — or model discovery — keeps its own.
+   */
+  private readonly owner = Symbol("vibe-agent.sessions")
   private disposed = false
 
   constructor(private readonly options: SessionOptions) {}
@@ -350,7 +362,7 @@ export class Sessions {
     await Promise.all(entries.map((entry) => this.retire(entry, "graceful")))
     this.entries.clear()
     await Promise.allSettled([...this.pending])
-    const results = await stopAll().catch(() => undefined)
+    const results = await stopAll(this.owner).catch(() => undefined)
     for (const result of results?.values() ?? []) {
       if (!result.confirmed) this.note("teardown.unconfirmed", { note: result.note })
     }
@@ -389,6 +401,10 @@ export class Sessions {
     const entry = this.entry(sessionID, cwd)
     const rendered = transcript(input.prompt)
     await this.restore(entry)
+    // A row left behind by a host that died mid-request is never resumed, and the
+    // turn stops here: no child is spawned, and the input is not silently dropped
+    // either — the refusal reaches the user with what to do instead.
+    if (entry.stale !== undefined) throw new Refused(entry.stale)
     // Checked after the restore, so a request aborted while the mapping was being
     // read never spawns a child and never leaves one to join.
     if (input.signal.aborted) {
@@ -452,8 +468,46 @@ export class Sessions {
     if (!value || typeof value !== "object") return
     const record = value as Record<string, unknown>
     if (typeof record.vibeSessionId !== "string" || record.vibeSessionId.length === 0) return
+    if (isSeen(record.inflight)) {
+      // The host died — or the write that closes the turn failed and so did its
+      // invalidation — between Vibe accepting these messages and the count being
+      // recorded. Whether they ran is unknown, so this session is not resumed: a
+      // replay could execute them twice, and dropping them would lose input the
+      // user believes was delivered. The refusal is the honest third option.
+      entry.stale =
+        "vibe-agent: this OpenCode session cannot be resumed. Its previous request reached Vibe, but the " +
+        "plugin was not able to record that the request was accepted, so whether it ran is unknown. Nothing " +
+        "was sent again: start a new OpenCode session and send the message there rather than replaying a " +
+        "prompt that may already have taken effect."
+      return
+    }
     entry.vibeSessionId = record.vibeSessionId
     if (isSeen(record.seen)) entry.seen = record.seen
+  }
+
+  /**
+   * Records the messages this turn is about to send, before it sends them (§3.1).
+   * The row keeps its delivered count and gains `inflight`: a restart that finds it
+   * refuses the session instead of resending, and a settled turn overwrites it with
+   * the delivered count in `persist`.
+   */
+  private async mark(entry: Entry, delivering: Seen): Promise<void> {
+    if (entry.vibeSessionId === undefined) return
+    const key = STORAGE_SESSION + entry.sessionID
+    const row: Record<string, unknown> = {
+      ...(entry.vibeSessionId === undefined ? {} : { vibeSessionId: entry.vibeSessionId }),
+      ...(entry.seen === undefined ? {} : { seen: entry.seen }),
+      inflight: delivering,
+    }
+    try {
+      await this.options.store.set(key, row as never)
+    } catch (error) {
+      // Fail closed: nothing is sent, and no child is started for it.
+      throw new Refused(
+        `vibe-agent: the request could not be recorded before it was sent (${sanitize(error, 200)}), so ` +
+          "nothing was sent to Vibe. Send the message again once storage is available.",
+      )
+    }
   }
 
   /**
@@ -543,6 +597,12 @@ export class Sessions {
             "previous turn ended with an unknown outcome, send the message again rather than retrying it.",
         )
       }
+      // The in-flight marker is durable *before* the prompt leaves, so a host that
+      // dies between Vibe accepting these messages and the turn's own bookkeeping
+      // leaves a row that says so. A marker that cannot be written fails closed:
+      // an admitted prompt whose arrival could not be recorded is exactly the
+      // replay this guards against.
+      await this.mark(entry, seenOf(plan.all))
       live.prompting = true
       const pending = client.prompt(opened.sessionId, content(text))
       // Delivered from here on: the messages belong to this Vibe session whatever
@@ -573,7 +633,9 @@ export class Sessions {
       // next turn's delta starts where this one ended (§3.6).
       const cumulative = countsFromResponse(response?.usage) ?? live.usage
       const usage = turnUsage(cumulative, entry.baseline) ?? EMPTY_USAGE
-      if (cumulative !== undefined) entry.baseline = cumulative
+      // A snapshot that omits a counter leaves that counter's baseline where it
+      // was, so the omission never becomes a spike in a later turn.
+      entry.baseline = carryCounters(cumulative, entry.baseline)
       // A fenced turn is not over until its cancellation path has decided whether
       // the child is kept: otherwise the next turn on this session could start
       // while the retirement is in flight and reuse a child being terminated.
@@ -581,8 +643,8 @@ export class Sessions {
       // The finish is emitted from the state the turn ended in: a fence that raced
       // the closing path still reports a normal stop, never `other`, which OpenCode
       // reads as an unknown finish reason and reports as a provider failure.
-      if (live.fenced.value) this.stopped(live, "cancelled")
-      else if (failure !== undefined || stored !== undefined) this.stopped(live, "failed")
+      if (live.fenced.value) this.stopped(live, "cancelled", usage)
+      else if (failure !== undefined || stored !== undefined) this.stopped(live, "failed", usage)
       else if (response !== undefined) this.finish(live, usage, response)
       failure ??= stored
     }
@@ -618,6 +680,7 @@ export class Sessions {
       ...(launcher.args ? { args: launcher.args } : {}),
       cwd: entry.cwd,
       env: launcher.env,
+      owner: this.owner,
       ...(launcher.seam ? { seam: launcher.seam } : {}),
       onUpdate: (notification) => this.update(entry, notification.sessionId, notification.update),
       onPermission: (request) => this.permission(entry, request),
@@ -812,7 +875,7 @@ export class Sessions {
         if (live.prompting) live.usage = counts
         return
       }
-      entry.baseline = counts
+      entry.baseline = carryCounters(counts, entry.baseline)
       return
     }
     if (entry.loading) return
@@ -911,9 +974,12 @@ export class Sessions {
    * failed one stays `other` because its error is thrown separately and must not be
    * hidden behind a normal stop.
    */
-  private stopped(live: Live, reason: "cancelled" | "failed"): void {
+  private stopped(live: Live, reason: "cancelled" | "failed", usage: LanguageModelV3Usage): void {
     if (live.finished.value) return
     live.finished.value = true
+    // What Vibe already counted is not lost because the turn ended early: the
+    // counters the turn did report travel with its finish.
+    if (usage !== EMPTY_USAGE) live.emit({ type: "usage", usage })
     live.emit({ type: "finish", reason: reason === "cancelled" ? "stop" : "other", raw: reason })
   }
 

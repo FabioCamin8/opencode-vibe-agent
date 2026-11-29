@@ -125,6 +125,15 @@ Every value below is read from the installed runtime, never hardcoded. Two sourc
   `parameters.reasoning` and `parameters.auto_compact_threshold` and no output field at all, and no ACP message reports
   one either. 32 000 is OpenCode's own default, carried so the field is not a zero that would read as "no output at
   all". Do not treat it as a Vibe capability, and do not size requests to it.
+- **Token usage** — two ACP sources that mean the same thing: `PromptResponse.usage` (`inputTokens`, `outputTokens`,
+  `totalTokens`, and `cachedReadTokens`, omitted when zero) and the `_meta` of each `usage_update` (`promptTokens`,
+  `completionTokens`, `cachedTokens`, ...). Both are cumulative for the Vibe session, and both agree at the end of a
+  turn — the recorded frames of one turn end at `inputTokens 172295 / outputTokens 300 / cachedReadTokens 107136` on
+  one side and `promptTokens 172295 / completionTokens 300 / cachedTokens 107136` on the other. A cache read is part of
+  the input (Vibe's own counts put cached and cache-written tokens inside the input, and its usage model refuses
+  `cached > input`), so this provider reports `total` = the whole prompt, `cacheRead` = the cached part and `noCache` =
+  the rest. OpenCode stores the uncached part as `tokens.input`, which is why a live row can read
+  `input 69 519 / cache.read 499 712`: those are two halves of one 569 231-token prompt, not a counter above its total.
 
 The values one pinned runtime reported on 2026-11-29 (`GET /api/model`, provider `vibe-agent`):
 
@@ -342,6 +351,11 @@ injects a synthetic instruction telling the model to call it. Both reach the sam
 - **Vibe writes to its own home.** Applying `model` and `thinking` persists them as your Vibe CLI defaults, and Vibe
   writes migration notes, session logs and caches there. Starting an adapter session can change what `vibe` runs by
   default; `mode` is per session and does not leak.
+- **A request whose outcome is unknown is refused, not replayed.** The plugin records that a request is in flight
+  before the prompt leaves, and clears that record when the turn settles. If the host dies in between — or the write
+  that would clear it fails and so does its invalidation — the stored row still says "in flight", and the next host
+  refuses that OpenCode session with an explanation instead of resending a message Vibe may already have executed. The
+  same check fails a turn *before* it sends anything when the in-flight record itself cannot be written.
 - **History lineage restarts the Vibe session.** If an OpenCode request no longer extends the user messages already
   delivered (you edited or reverted a message, switched provider, restored a fork), the plugin starts a new Vibe
   session seeded with the rendered OpenCode history and streams a short visible notice. That first request is not
@@ -350,8 +364,9 @@ injects a synthetic instruction telling the model to call it. Both reach the sam
   writes `/c/Users/...` into `write_file` or `edit`. Vibe resolves that outside the workspace and asks for an
   outside-directory scope, which reaches OpenCode as `external_directory` on `C:/c/Users/...`. Deny it: approving would
   write under `C:\c\...`. In the live run the model then fell back to the shell, which OpenCode's `shell` rules govern.
-- **A cancelled turn's usage is not attributed.** The turn reports zero tokens; the next turn's delta starts from the
-  reloaded session's own counters.
+- **A cancelled or failed turn reports the counters it saw.** Whatever Vibe counted before the turn ended travels with
+  its finish, so a cancel no longer loses the tokens it spent; a counter Vibe never reported stays absent rather than
+  becoming zero. The next turn's delta starts from those counters either way.
 - **`opencode run` can stall after an interrupted turn** (OpenCode 2.4.2 CLI, observed live): the client posts nothing
   and waits. The same follow-up through the TUI or the server API proceeds and `session/load`s the session normally.
 - **A host plugin reload ends running Vibe turns.** OpenCode reloads every plugin when a watched plugin directory or
@@ -373,12 +388,27 @@ injects a synthetic instruction telling the model to call it. Both reach the sam
   its usage updates is its compaction budget, not the model window. `limit.context` therefore comes from
   `model_catalog_cache.json`, and a model missing from that file keeps OpenCode's 200 000 default. Per-turn usage is a
   delta from the session baseline, tolerant of absent counters and resets.
-- **An auto-compaction threshold set in a project's `opencode.json` did not fire** (OpenCode 2.4.2, two workspaces,
-  64-token threshold against a turn that reported 67 674 input tokens). Manual compaction on the same Vibe session
-  works — `session.compaction.started` → 52 `delta` → `ended`, message `completed`, reason `manual` — so the summary
-  agent and its `agents.compaction.model` are fine; the project-level `session.compaction.buffer` override is what did
-  not take effect. Keep the compaction agent on a non-Vibe model and rely on the per-model `auto_compact_threshold`
-  reported through `usage_update` instead.
+- **Two compactions exist, and this provider only supplies one of them.** Vibe compacts its own session, always on,
+  when the context reaches the model's threshold: `[[models]] auto_compact_threshold = <tokens>` in
+  `~/.vibe/config.toml` sets it (default `min(256000, window - 60000)`, and a value outside the model's own range is
+  refused — `vibe/completion_profile/bounds.py:20-72`, `auto_compact_threshold` in the session configuration is described
+  as "compaction is always on"). OpenCode's own automatic compaction is separate: it fires when the last measured prompt
+  plus an estimate of what came after reaches `window - buffer`, where `buffer` is `compaction.buffer` — a share such as
+  `"20%"` or a token count, default the larger of 15% of the window and 16k — at the **top level** of `opencode.json`
+  (`packages/schema/src/config/compaction.ts`, `packages/core/src/session/compaction.ts:96-105,466-474,1209-1220`). The
+  earlier project override here used `session.compaction.buffer`, which is not a key of that schema, and a 64-token
+  threshold was never comparable with a 1M-token window: that is why it did not fire, not a defect in this provider.
+  Two consequences follow. Our usage mapping is what feeds the trigger — the measured size is
+  `input + cache.read + cache.write + output + reasoning`, so the uncached/cached split has to be right, and it is. And
+  the compaction request itself is a `compaction` request: it runs on `agents.compaction.model`, and this provider
+  refuses title and compaction requests, so **keep that agent on a non-Vibe model**. If it points at a Vibe model, the
+  host reports a refused compaction instead of a summary.
+- **An unknown context window disables OpenCode's automatic compaction.** `calculateCeiling` returns `+Infinity` when no
+  window is known (`compaction.ts:1209-1216`), so a model missing from Vibe's catalogue falls back to OpenCode's
+  200 000 default and still compacts; a genuinely unknown window would only ever be limited by a provider rejection.
+- **Compacting OpenCode's history restarts the Vibe session.** The summary the host keeps as history no longer extends
+  the user messages already delivered, so the next request starts a new Vibe session seeded with the visible history and
+  streams the short notice. Vibe's own context, and its own compaction, do not carry across that boundary.
 - **A cancelled turn finishes as `error`, not as an interrupted turn.** The turn is torn down correctly — the session
   stays usable, the next prompt answers, and the child returns to the baseline process count — but the assistant message
   carries `finish: "error"` and the running tool `status: "error"`, so a client cannot tell a cancel from a failure.
@@ -394,7 +424,7 @@ with `--print-logs` to see them.
 
 | Location | What | Written by |
 | --- | --- | --- |
-| OpenCode plugin storage | `opencodeSessionId → {vibeSessionId, seen}`, where `seen` is a count and a hash of the user messages already delivered. No message text. | this plugin |
+| OpenCode plugin storage | `opencodeSessionId → {vibeSessionId, seen, inflight}`, where `seen` is a count and a hash of the user messages already delivered and `inflight` marks a request that was admitted but whose outcome was never recorded. No message text. | this plugin |
 | Your Vibe home (`~/.vibe`, or your `VIBE_HOME`) | Vibe's own `config.toml` defaults (model and thinking, when a session selects them), migration notes, session logs, caches | Vibe |
 | OS keyring | the Vibe credential | Vibe's setup flow |
 

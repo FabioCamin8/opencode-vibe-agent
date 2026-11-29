@@ -42,9 +42,12 @@ managed/organisation deployments; client fs/terminal capabilities.
 - The child uses the user's ordinary Vibe home (`~/.vibe`, or the user's `VIBE_HOME`). No generated home, no tool
   policy, no trust-store handling. The environment is inherited minus `MISTRAL_API_KEY`; Vibe still selects the
   credential itself (it may load its own home `.env`), and §5 checks what it selected.
-- Plugin storage keeps `opencodeSessionId → {vibeSessionId, seen}` (`seen` = the count and hash of user messages
-  already delivered). After a plugin restart the same Vibe session is reopened with `session/load`; replayed updates
-  are suppressed; a busy lease (another live owner) or a missing saved session is reported as a clear error.
+- Plugin storage keeps `opencodeSessionId → {vibeSessionId, seen, inflight}` (`seen` = the count and hash of user
+  messages already delivered). `inflight` is written **before** a prompt is sent and replaced by the new `seen` when
+  the turn settles, so a row that still carries it describes a request whose outcome is unknown: such a row is refused
+  rather than resumed, and the turn is refused before anything is sent when the marker itself cannot be written.
+  After a plugin restart the same Vibe session is reopened with `session/load`; replayed updates are suppressed; a
+  busy lease (another live owner) or a missing saved session is reported as a clear error.
 - Prompts for one session are serialised. Different sessions share the Vibe home through Vibe's per-session leases;
   two sessions in the same checkout are the user's responsibility (use worktrees).
 

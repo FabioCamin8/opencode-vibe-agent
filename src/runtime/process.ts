@@ -30,6 +30,13 @@ const POLL_MS = 25
 interface Registration {
   /** Windows tree containment. Absent on POSIX, where the group is the owner. */
   readonly job?: Job
+  /**
+   * The instance that started this child. Normal disposal stops the children of
+   * its own owner only: a second `Sessions` object, or model discovery, must not
+   * lose its tree to another instance's teardown. The registry itself stays
+   * global so a hot re-import and the exit hook still see every child.
+   */
+  readonly owner?: symbol
   /** The one teardown of this child, joined by every caller (single-flight). */
   teardown?: Promise<Teardown>
 }
@@ -78,6 +85,8 @@ export interface SpawnInput {
   readonly args?: readonly string[]
   readonly cwd: string
   readonly env: NodeJS.ProcessEnv
+  /** The instance taking ownership; `stopAll(owner)` stops only that owner's children. */
+  readonly owner?: symbol
 }
 
 /** The containment factory, injectable so a test can prove the refusal path. */
@@ -154,7 +163,7 @@ export function spawn(input: SpawnInput, seam: SpawnSeam = {}): Spawned {
   installExitHook()
 
   if (process.platform !== "win32") {
-    registry.set(child, {})
+    registry.set(child, input.owner === undefined ? {} : { owner: input.owner })
     return { child }
   }
 
@@ -177,7 +186,7 @@ export function spawn(input: SpawnInput, seam: SpawnSeam = {}): Spawned {
         "so the provider refuses to run",
     )
   }
-  registry.set(child, { job })
+  registry.set(child, input.owner === undefined ? { job } : { job, owner: input.owner })
   return { child, job }
 }
 
@@ -316,9 +325,14 @@ async function teardown(child: ChildProcess, grace: number): Promise<Teardown> {
   return windows(child, job, budget)
 }
 
-/** Stops every child this plugin instance owns. */
-export async function stopAll(): Promise<Map<ChildProcess, Teardown>> {
-  const children = [...registry.keys()]
+/**
+ * Stops the children of one owner, or every child when no owner is given (the
+ * emergency path). One instance's disposal never reaches another instance's tree.
+ */
+export async function stopAll(owner?: symbol): Promise<Map<ChildProcess, Teardown>> {
+  const children = [...registry.entries()]
+    .filter(([, registration]) => owner === undefined || registration.owner === owner)
+    .map(([child]) => child)
   const results = new Map<ChildProcess, Teardown>()
   await Promise.all(
     children.map(async (child) => {
