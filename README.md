@@ -74,7 +74,8 @@ Before the first prompt of each Vibe session, and again after any effective mode
 extensions — `_identity/read` and `_account/read`; the leading `_` is ACP's extension prefix, which the router strips
 before Vibe matches `identity/read` and `account/read` — and requires all of:
 
-- **no organisation or workspace** — this provider serves local, non-managed deployments only;
+- **not the Team plan** — this provider serves local, non-managed deployments only (every account reports its own
+  personal workspace and organisation; those are fine);
 - **status `ready`** — Vibe answers this only when the selected model runs on its own inference backend;
 - **plan kind `chat`** — every Vibe subscription tier, the free tier included. Plan kind `api` and `mistral_code` are
   other product lines on other allowances;
@@ -279,7 +280,7 @@ terminal or MCP capability to Vibe, so Vibe's own tools and servers are the only
   left in its containment — descendants included — and the turn fails; it is not retried. The next turn respawns and
   `session/load`s.
 - **Title, compaction and generate need a non-Vibe model** (see above).
-- **Local, non-managed deployments only.** Organisation or workspace tenancy is refused.
+- **Local, non-managed deployments only.** The organisation-managed Team plan is refused.
 - **No context window is reported.** ACP publishes none, and the size Vibe sends with its usage updates is its
   compaction budget, not the model window. Per-turn usage is a delta from the session baseline, tolerant of absent
   counters and resets.

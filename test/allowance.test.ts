@@ -18,9 +18,9 @@ describe("the identity answer", () => {
     expect(() => requireIdentity({ id: "user-1" })).not.toThrow()
   })
 
-  test("an organisation or a workspace is a managed deployment and is refused", () => {
-    expect(() => requireIdentity({ id: "u", organization: "acme" })).toThrow(Refused)
-    expect(() => requireIdentity({ id: "u", workspace: "wrk_1" })).toThrow(/managed deployment/)
+  test("a personal account's own workspace and organisation pass (live probe L0 shape)", () => {
+    const personal = { id: "u", workspace: { id: "w", name: "n" }, organization: { id: "o", name: "n" } }
+    expect(() => requireIdentity(personal)).not.toThrow()
   })
 
   test("an answer without an identity is refused", () => {
@@ -48,6 +48,12 @@ describe("the allowance", () => {
     expect(() => decideAllowance({ ...CHAT, plan: { kind: "api" } })).toThrow(/plan kind/)
     expect(() => decideAllowance({ ...CHAT, plan: { kind: "mistral_code" } })).toThrow(/plan kind/)
     expect(() => decideAllowance({ ...CHAT, plan: undefined })).toThrow(/plan kind/)
+  })
+
+  test("the organisation-managed Team plan is refused", () => {
+    expect(() => decideAllowance({ ...CHAT, plan: { kind: "chat", name: "TEAM", title: "Team" } })).toThrow(
+      /managed deployment/,
+    )
   })
 
   test("a credential that is not a Vibe key is refused", () => {
@@ -90,7 +96,7 @@ describe("A3 the gate runs before any prompt", () => {
   }
 
   test("a managed deployment never reaches a prompt", async () => {
-    const h = harness({ identity: { id: "u", organization: "acme" }, turns: [[{ text: "no" }]] })
+    const h = harness({ account: { ...CHAT, plan: { kind: "chat", name: "TEAM", title: "Team" } }, turns: [[{ text: "no" }]] })
     const result = await h.settle({ prompt: userPrompt("go") })
     expect(String((result.error as Error).message)).toMatch(/managed deployment/)
     expect(h.prompts()).toHaveLength(0)

@@ -124,8 +124,9 @@ but it is not a read-only guarantee (§4.3) and is labelled so in the README (OW
 ## 5. Credentials and billing (owner-approved 2026-11-29)
 - Authentication stays inside the official runtime; the plugin never reads, stores or forwards a credential.
 - Before the first prompt of each Vibe session and after any effective model change, the plugin reads `identity/read`
-  and `account/read` and requires: status `ready`; plan kind `chat`; an API-key view absent or of scope `vibe`; no
-  organisation or workspace tenancy; a budget view with `paygEnabled === false` exactly. Anything missing, malformed or
+  and `account/read` and requires: status `ready`; plan kind `chat`; an API-key view absent or of scope `vibe`; an
+  identity id, and not the organisation-managed chat plan `Team` (personal accounts also report their own workspace
+  and organisation, live gate L0); a budget view with `paygEnabled === false` exactly. Anything missing, malformed or
   unknown fails closed before any prompt. The owner keeps PAYG disabled in the account settings.
 - Honest ACP client identity; no paid-API fallback; the host retry veto stays.
 

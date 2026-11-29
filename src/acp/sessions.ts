@@ -217,18 +217,15 @@ function cancelled(): Refused {
 
 const SUBSCRIPTION_PLAN = "chat"
 const VIBE_KEY_SCOPE = "vibe"
+const ORGANISATION_PLAN_TITLE = "Team"
 
-/** The identity answer of §5: a local, non-managed account with an id. */
+/**
+ * The identity answer of §5: an account with an id. Every Mistral account reports a
+ * workspace and an organisation, personal ones included (live probe L0,
+ * docs/gates/L0.md), so their presence is not a managed-deployment signal; the
+ * organisation plan is refused in `decideAllowance` instead.
+ */
 export function requireIdentity(identity: Record<string, unknown>): void {
-  for (const field of ["organization", "workspace"] as const) {
-    if (identity[field] !== undefined && identity[field] !== null) {
-      throw new Refused(
-        `vibe-agent: this Vibe account reports a ${field}, so a managed deployment is in effect. This ` +
-          "provider supports local, non-managed deployments only; an organisation policy applied silently by " +
-          "Vibe is outside that scope.",
-      )
-    }
-  }
   if (typeof identity.id !== "string" || identity.id.length === 0) {
     throw new Refused("vibe-agent: Vibe's identity/read answer carries no identity, so the request is refused")
   }
@@ -259,6 +256,15 @@ export function decideAllowance(account: Record<string, unknown>): void {
         "but only the subscription chat plan (plan kind `chat`) on Vibe's official sign-in may run here. " +
         "An API plan, Mistral Code or an unknown plan is billed to an allowance this provider never uses. " +
         "Sign in with `vibe --setup` on a Vibe subscription account and retry.",
+    )
+  }
+  // Vibe names the chat plans Free, Pro, Student and Team (`_account.py:74-79`);
+  // Team is the organisation-managed plan, outside this provider's local scope.
+  const title = (plan as Record<string, unknown>).title
+  if (title === ORGANISATION_PLAN_TITLE) {
+    throw new Refused(
+      "vibe-agent: Vibe reports the Team plan, an organisation-managed deployment. This provider supports " +
+        "local, non-managed deployments only, so the request is refused.",
     )
   }
   const apiKey = account.apiKey
