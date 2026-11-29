@@ -43,11 +43,15 @@ export function parseKind(value: string | undefined): SessionKind | undefined {
 /**
  * The OpenCode setting a non-primary request has to change (SPEC §3.3). Vibe
  * keeps its own title and compaction, and a secondary Vibe session is still an
- * agent session, so neither is served here.
+ * agent session, so neither is served here. The keys are OpenCode V2's own agent
+ * selections (`packages/schema/src/config/agent.ts:12`): the legacy `small_model`
+ * is migrated to `agents.title.model` only (`core/src/config/normalize.ts:137-146`),
+ * and a compaction summary runs on the `compaction` agent's model
+ * (`core/src/session/compaction.ts:283-292`).
  */
 export const UTILITY_SETTING: Readonly<Record<Exclude<SessionKind, "primary">, string>> = {
-  title: "`small_model` to a non-Vibe model",
-  compaction: "`compaction.model` (or `small_model`) to a non-Vibe model",
+  title: "`agents.title.model` to a non-Vibe model",
+  compaction: "`agents.compaction.model` to a non-Vibe model",
   generate: "the model of the caller",
 }
 

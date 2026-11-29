@@ -1,26 +1,23 @@
 // The permission relay (SPEC §4.1, §4.2).
 //
-// Vibe owns tool execution and decides which operations need approval; this
-// module decides what one ask *means* for OpenCode and nothing else:
+// Vibe decides which operations need approval; this module decides what one ask
+// *means* for OpenCode, and nothing else:
 //
-//   1. the request is correlated with the tool call it belongs to by ACP session
-//      and `toolCallId` — Vibe sends the id and nothing else
-//      (`vibe/acp/agent.py:912-919`), so the name and the invocation values come
-//      from the announcement (`_meta.tool_name` and `rawInput`,
-//      `vibe/acp/session_updates.py:335-347`);
-//   2. the runtime-announced tool name picks OpenCode's native action where a
-//      verified mapping exists, and the invocation value is the resource;
-//   3. an `outside_directory` scope announced on the grant options adds
-//      `external_directory` first, which is the check native OpenCode performs
-//      before the action itself;
-//   4. anything else is relayed as the generic `vibe` action with the tool name
-//      as its resource, and a known action whose resource is missing is refused
-//      rather than downgraded.
+//   1. the request is correlated with its tool call by ACP session and
+//      `toolCallId` — Vibe sends the id and nothing else (`vibe/acp/agent.py:912-919`)
+//      — so the name and the invocation values come from the announcement
+//      (`_meta.tool_name` and `rawInput`, `vibe/acp/session_updates.py:335-347`);
+//   2. that name picks OpenCode's native action where a verified mapping exists,
+//      and the invocation value is the resource;
+//   3. an `outside_directory` scope on the grant options adds `external_directory`
+//      first, for a native action and for a relayed tool alike;
+//   4. anything else is the generic `vibe` action, and a known action whose
+//      resource is missing is refused rather than downgraded.
 //
-// The assertion itself runs through the public Effect plugin entry as a session-
-// owned fiber, so a fence or an abort interrupts the pending approval and the
-// host's finalizer removes it from the UI. Nothing here supplies `save`, selects
-// a permanent or path-scope option, or answers `allow_always`.
+// The assertion runs through the public Effect entry as a session-owned fiber, so
+// a fence or an abort interrupts the pending approval and the host's finalizer
+// removes it from the UI. Nothing here supplies `save`, selects a permanent or
+// path-scope option, or answers `allow_always`.
 
 import { dirname, isAbsolute, relative, resolve } from "node:path"
 import { Cause, Effect, Exit, Fiber } from "effect"
@@ -31,6 +28,8 @@ export interface AnnouncedCall {
   readonly id: string
   readonly tool: string
   readonly rawInput: unknown
+  /** Set once an ask consumed the announcement; a second ask cannot map again. */
+  readonly consumed?: boolean
 }
 
 /** The requester fields of an OpenCode permission assertion. */
@@ -66,16 +65,19 @@ export type Mapping =
 /**
  * The tool → (OpenCode action, invocation field) table of §4.2. The names are the
  * ones Vibe announces in `_meta.tool_name`: the five remapped Rust builtins
- * (`vibe/acp/session_updates.py:696-704`) plus the Python builtin names and
- * `process.start` (`vibe/core/tools/builtins/`, `harness/.../_local_actions.py:558`,
- * which lists `process.start` next to `file_system.bash` as a shell entry point).
- * The field names are the camelCase ones `rawInput` carries
- * (`vibe/app_server/_effect_models.py`: `effect_input_json` dumps `by_alias=True`).
+ * (`vibe/acp/session_updates.py:696-704`) plus the Python builtin names and the
+ * three shell entry points (`vibe/app_server/_effect_models.py:13` names a model's
+ * shell call as `bash`, `git_bash` or `powershell`; `process.start` is listed next
+ * to `file_system.bash` in `harness/.../_local_actions.py:558`). The field names
+ * are the camelCase ones `rawInput` carries (`vibe/app_server/_effect_models.py`:
+ * `effect_input_json` dumps `by_alias=True`).
  */
 const ACTIONS: Readonly<Record<string, { readonly action: string; readonly field: string }>> = {
   write_file: { action: "edit", field: "filePath" },
   edit: { action: "edit", field: "filePath" },
   bash: { action: "shell", field: "command" },
+  git_bash: { action: "shell", field: "command" },
+  powershell: { action: "shell", field: "command" },
   "process.start": { action: "shell", field: "command" },
   grep: { action: "grep", field: "pattern" },
   web_fetch: { action: "webfetch", field: "url" },
@@ -143,6 +145,7 @@ export function map(input: MapInput): Mapping {
   if (typeof id !== "string" || id.length === 0) return refuse("the request has no tool call id")
   const announced = input.calls.get(id)
   if (!announced) return refuse(`no announced tool call ${id} precedes this request`)
+  if (announced.consumed === true) return refuse(`the tool call ${id} was already asked about once`)
   const tool = announced.tool
   const recorded = input.request.toolCall._meta?.tool_name
   if (typeof recorded === "string" && recorded.length > 0 && recorded !== tool) {
@@ -150,26 +153,30 @@ export function map(input: MapInput): Mapping {
   }
 
   const known = ACTIONS[tool]
+  // The announced scope is Vibe's own list of what this call reaches outside the
+  // workdir, so it becomes the external-directory check before the action — for
+  // every tool, native or relayed (§4.2).
+  const globs = outsideGlobs(input.request)
   if (known === undefined) {
     // Not one of OpenCode's native actions: relayed whole, never dropped.
-    return { kind: "assert", tool, checks: [{ action: "vibe", resources: [tool] }] }
+    return { kind: "assert", tool, checks: [...external(globs), { action: "vibe", resources: [tool] }] }
   }
   const value = valueOf(announced.rawInput, known.field)
   if (value === undefined) return refuse(`${tool} announced no ${known.field}, so it cannot be judged`)
   const path = PATH_ACTIONS.has(known.action) ? pathResource(input.location, value) : undefined
-  const target = path?.resource ?? value
-  // The announced scope is the external-directory check when there is one: it is
-  // Vibe's own list of what this call reaches outside the workdir (§4.2).
-  const globs = outsideGlobs(input.request)
+  // A path action that resolves outside the session directory is external even
+  // when Vibe announced no scope for it.
   if (globs.length === 0 && path !== undefined && !path.inside) globs.push(`${slash(dirname(path.resource))}/*`)
   return {
     kind: "assert",
     tool,
-    checks: [
-      ...globs.map((glob) => ({ action: "external_directory", resources: [glob] })),
-      { action: known.action, resources: [target] },
-    ],
+    checks: [...external(globs), { action: known.action, resources: [path?.resource ?? value] }],
   }
+}
+
+/** The `external_directory` checks one ask carries, in order. */
+function external(globs: ReadonlyArray<string>): Check[] {
+  return globs.map((glob) => ({ action: "external_directory", resources: [glob] }))
 }
 
 /** What one assertion, or a chain of them, decided. */

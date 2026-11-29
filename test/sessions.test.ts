@@ -1,18 +1,24 @@
 // The persistent session: what a later turn delivers, what a restart reopens,
-// what a lineage change restarts, and what one turn reports (SPEC §3.1, §3.2,
-// §3.4, §3.6; A6, A7, A9, A12).
+// what a lineage change restarts, what a crash leaves behind, and what one turn
+// reports (SPEC §3.1, §3.2, §3.4, §3.6; A6, A7, A9, A12).
 //
 // Every case is deterministic: the fake agent answers from a script, and each
 // assertion is about what actually crossed the ACP wire.
 
 import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
+import { mkdtempSync, readFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { STORAGE_SESSION } from "../src/config.ts"
 import { NOTICE, transcript } from "../src/model/prompt.ts"
+import { running } from "../src/runtime/process.ts"
 import {
   MemoryStorage,
+  alive,
   conversation,
   driveTurn,
+  fakeJob,
   finish,
   harness,
   parts,
@@ -22,8 +28,11 @@ import {
   toolCalls,
   toolResults,
   userPrompt,
+  waitFor,
 } from "./lib/harness.ts"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
+
+const WINDOWS = process.platform === "win32"
 
 /** The session id the fake hands out first. */
 const FIRST = "sess-1"
@@ -32,6 +41,15 @@ const FIRST = "sess-1"
 function seenOf(prompt: LanguageModelV3Prompt, count: number) {
   const users = transcript(prompt).users
   return { count, hash: createHash("sha256").update(JSON.stringify(users.slice(0, count))).digest("hex") }
+}
+
+/** A fixture's written pid, or `undefined` while it has not written one yet. */
+function readText(path: string): string | undefined {
+  try {
+    return readFileSync(path, "utf8").trim() || undefined
+  } catch {
+    return undefined
+  }
 }
 
 function seeded(storage: MemoryStorage, prompt: LanguageModelV3Prompt, count = 1, id = FIRST): void {
@@ -101,6 +119,20 @@ describe("A6 persistence", () => {
     await h.dispose()
   })
 
+  test("counters that arrive after the session/load reply are still the baseline", async () => {
+    const storage = new MemoryStorage()
+    seeded(storage, userPrompt("one"))
+    const h = harness(
+      { load: { usageAfterReply: true }, usages: [{ inputTokens: 950, outputTokens: 120 }], turns: [[{ text: "ok" }]] },
+      { storage },
+    )
+    const result = await h.settle({ prompt: conversation("one", "two") })
+    expect(result.error).toBeUndefined()
+    expect(finish(result.parts)!.usage.inputTokens.total).toBe(50)
+    expect(finish(result.parts)!.usage.outputTokens.total).toBe(20)
+    await h.dispose()
+  })
+
   test("a busy lease is reported as a clear error", async () => {
     const storage = new MemoryStorage()
     seeded(storage, userPrompt("one"))
@@ -125,7 +157,7 @@ describe("A6 persistence", () => {
     const h = harness({ turns: [[{ text: "a", afterMs: 120 }], [{ text: "b" }]] })
     const [one, two] = await Promise.all([
       driveTurn(h.sessions, { prompt: userPrompt("one") }),
-      driveTurn(h.sessions, { prompt: userPrompt("one") }),
+      driveTurn(h.sessions, { prompt: conversation("one", "two") }),
     ])
     expect(text(one)).toBe("a")
     expect(text(two)).toBe("b")
@@ -133,6 +165,65 @@ describe("A6 persistence", () => {
     const prompts = h.entries("recv").filter((entry) => entry.method === "session/prompt")
     expect(prompts).toHaveLength(2)
     expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("a request that adds no user message is refused instead of prompting an empty turn", async () => {
+    const h = harness({ turns: [[{ text: "a" }, { text: "b" }]] })
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    // The same visible history again: nothing new to deliver, and an empty prompt
+    // is not a retry.
+    const again = await h.settle({ prompt: userPrompt("one") })
+    expect(String((again.error as Error).message)).toContain("adds no user message")
+    expect(h.prompts()).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("a mapping that cannot be stored fails the turn instead of vanishing", async () => {
+    const storage = new MemoryStorage()
+    storage.failWrites = true
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { storage })
+    const first = await h.settle({ prompt: userPrompt("one") })
+    expect(String((first.error as Error).message)).toContain("was not stored")
+    // The session itself is intact: the next turn reuses it in this process.
+    storage.failWrites = false
+    const second = await driveTurn(h.sessions, { prompt: conversation("one", "two") })
+    expect(text(second)).toBe("b")
+    expect(h.storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ seen: { count: 2 } })
+    await h.dispose()
+  })
+})
+
+describe("A10 child exit", () => {
+  test("a crash mid-turn is retired with its descendants, and the next turn loads", async () => {
+    // The fixture's own grandchild: a process the plugin can only reach through
+    // the crashed child's containment.
+    const root = mkdtempSync(join(tmpdir(), "vibe-crash-"))
+    const pidFile = join(root, "descendant.pid")
+    const h = harness({
+      turns: [
+        [{ text: "starting" }, { spawnDescendant: pidFile, afterMs: 400 }, { exit: 1 }],
+        [{ text: "recovered" }],
+      ],
+    })
+    const first = h.settle({ prompt: userPrompt("one") })
+    const pid = Number(await waitFor(() => readText(pidFile)))
+    // A live descendant while the turn runs: nothing but the tree kill can end it.
+    expect(await waitFor(() => (alive(pid) ? true : undefined))).toBe(true)
+    expect((await first).error).toBeDefined()
+    expect(await waitFor(() => (!alive(pid) ? true : undefined))).toBe(true)
+    // The retirement ends the tree and releases it: no owned child is left.
+    expect(await waitFor(() => (running() === 0 ? true : undefined))).toBe(true)
+    expect(h.events.some((entry) => entry.event === "child.exited")).toBe(true)
+
+    // The failure is not retried; the next turn respawns and reopens the session.
+    const second = await settleTurn(h.sessions, { prompt: conversation("one", "two") })
+    expect(second.error).toBeUndefined()
+    expect(text(second.parts)).toBe("recovered")
+    expect(h.entries("start")).toHaveLength(2)
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    expect(h.prompts()).toHaveLength(2)
+    expect(h.prompts()[1]).toContain("two")
     await h.dispose()
   })
 })
@@ -145,6 +236,8 @@ describe("A7 lineage", () => {
     const result = await h.settle({ prompt: conversation("edited") })
 
     expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
+    // The old Vibe session's child was retired before the seeded one opened.
+    expect(h.entries("start")).toHaveLength(2)
     // The stream begins with the notice, then the answer.
     expect(parts(result.parts, "text-delta")[0]!.delta).toBe(NOTICE)
     expect(text(result.parts)).toContain("second")
@@ -229,6 +322,51 @@ describe("A9 streaming and usage", () => {
     await h.dispose()
   })
 
+  test("a failed turn's counters advance the baseline, so the next turn is not charged", async () => {
+    const h = harness({
+      usages: [{ inputTokens: 100, outputTokens: 10 }, null, { inputTokens: 200, outputTokens: 50 }],
+      turns: [
+        [{ text: "a" }],
+        // The summary arrives, then the prompt fails: the turn consumed it.
+        [{ usage: { promptTokens: 160, completionTokens: 40 } }, { failPrompt: "the model answered an error" }],
+        [{ text: "c" }],
+      ],
+    })
+    const first = await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    expect(finish(first)!.usage.inputTokens.total).toBe(100)
+    const second = await h.settle({ prompt: conversation("one", "two") })
+    expect(second.error).toBeDefined()
+    const third = await driveTurn(h.sessions, { prompt: conversation("one", "two", "three") })
+    expect(finish(third)!.usage.inputTokens.total).toBe(40)
+    expect(finish(third)!.usage.outputTokens.total).toBe(10)
+    await h.dispose()
+  })
+
+  test.skipIf(!WINDOWS)("a cancelled turn that settled with counters advances the baseline too", async () => {
+    // A job that reports exactly one member is `vibe-acp` alone, so a settled
+    // cancel keeps the child and the next turn reuses the same Vibe session.
+    const members = fakeJob(1)
+    const h = harness(
+      {
+        onCancel: "answer",
+        usages: [{ inputTokens: 160, outputTokens: 40 }, { inputTokens: 200, outputTokens: 50 }],
+        turns: [[{ text: "starting" }, { afterMs: 5_000 }], [{ text: "b" }]],
+      },
+      { contain: () => members.instance, cancelSettleMs: 500 },
+    )
+    const abort = new AbortController()
+    const first = settleTurn(h.sessions, { prompt: userPrompt("one"), signal: abort.signal })
+    await waitFor(() => (h.entries("recv").some((entry) => entry.method === "session/prompt") ? true : undefined))
+    abort.abort()
+    const cancelled = await first
+    expect(finish(cancelled.parts)?.finishReason.raw).toBe("cancelled")
+    // The child was kept, so this is a later turn on the same Vibe session.
+    const second = await driveTurn(h.sessions, { prompt: conversation("one", "two") })
+    expect(finish(second)!.usage.inputTokens.total).toBe(40)
+    expect(finish(second)!.usage.outputTokens.total).toBe(10)
+    await h.dispose()
+  })
+
   test("a counter that went backwards is a reset, not a negative delta", async () => {
     const h = harness({
       usages: [
@@ -258,8 +396,8 @@ describe("A9 streaming and usage", () => {
 
 describe("A12 utility routing", () => {
   const cases = [
-    ["title", "small_model"],
-    ["compaction", "compaction.model"],
+    ["title", "agents.title.model"],
+    ["compaction", "agents.compaction.model"],
     ["generate", "the model of the caller"],
   ] as const
   for (const [kind, setting] of cases) {
@@ -328,10 +466,35 @@ describe("session control", () => {
   })
 
   test("an effective value that disagrees with the request is refused", async () => {
-    const h = harness({ turns: [[{ text: "a" }]], stickyMode: true })
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]], stickyMode: true })
     const result = await h.settle({ prompt: userPrompt("one") })
     expect(String((result.error as Error).message)).toContain("reports the effective mode option")
     expect(h.prompts()).toHaveLength(0)
+    // The session's settings are now unknown, so the child was retired: the next
+    // turn cannot reuse a session whose mode nobody confirmed.
+    expect(h.entries("start")).toHaveLength(1)
+    await h.settle({ prompt: conversation("one", "two") })
+    expect(h.entries("start")).toHaveLength(2)
+    await h.dispose()
+  })
+
+  test("an answer that omits the effective value is a failure too", async () => {
+    const h = harness({ turns: [[{ text: "a" }]], omitConfigOptions: true })
+    const result = await h.settle({ prompt: userPrompt("one") })
+    expect(String((result.error as Error).message)).toContain("reports the effective mode option as unknown")
+    expect(h.prompts()).toHaveLength(0)
+    await h.dispose()
+  })
+
+  test("the credential gate uses the `_`-prefixed extension wire names", async () => {
+    const h = harness({ turns: [[{ text: "a" }]] })
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    const methods = h.entries("recv").map((entry) => entry.method)
+    expect(methods).toContain("_identity/read")
+    expect(methods).toContain("_account/read")
+    // A bare name is not an extension method on the wire, and the fake logs any
+    // method it does not implement: nothing was sent that way.
+    expect(h.entries("unsupported")).toHaveLength(0)
     await h.dispose()
   })
 
@@ -345,8 +508,8 @@ describe("session control", () => {
     })
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
     await driveTurn(h.sessions, { prompt: conversation("one", "two"), model: "other" })
-    expect(h.entries("recv").filter((entry) => entry.method === "account/read")).toHaveLength(2)
-    expect(h.entries("recv").filter((entry) => entry.method === "identity/read")).toHaveLength(2)
+    expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(2)
+    expect(h.entries("recv").filter((entry) => entry.method === "_identity/read")).toHaveLength(2)
     await h.dispose()
   })
 })

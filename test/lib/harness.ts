@@ -30,14 +30,50 @@ export interface LogEntry {
 
 export class MemoryStorage implements SessionStore {
   readonly values = new Map<string, unknown>()
+  /** Set to make every write fail, as a storage domain that is unavailable does. */
+  failWrites = false
   async get(key: string): Promise<unknown> {
     return this.values.get(key)
   }
   async set(key: string, value: unknown): Promise<void> {
+    if (this.failWrites) throw new Error("the storage domain is unavailable")
     this.values.set(key, value)
   }
   async remove(key: string): Promise<void> {
+    if (this.failWrites) throw new Error("the storage domain is unavailable")
     this.values.delete(key)
+  }
+}
+
+/**
+ * A Job Object stand-in with a chosen membership. `terminate` empties it, so a
+ * teardown that follows a retirement still confirms.
+ */
+export function fakeJob(initial: number | undefined) {
+  let state = initial
+  return {
+    get active() {
+      return state
+    },
+    instance: {
+      active: () => state,
+      terminate: () => {
+        state = 0
+      },
+      close: () => {
+        state = 0
+      },
+    },
+  }
+}
+
+/** A fixture pid is alive when `kill(pid, 0)` says so. */
+export function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as { code?: string }).code === "EPERM"
   }
 }
 

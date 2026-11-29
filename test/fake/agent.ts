@@ -11,14 +11,14 @@
 //   {
 //     "models": [{ "id": "m1", "name": "Model 1", "thinking": ["low","high"] }],
 //     "initialModels": ["m1"],        // advertised before the first model write
-//     "identity": { "id": "user-1" }, // identity/read answer
+//     "identity": { "id": "user-1" }, // _identity/read answer
 //     "account": { "status": "ready", "plan": { "kind": "chat", ... }, ... },
-//     "accountByModel": { "m1": { ... } },  // account/read answer for the *current* model
-//     "failIdentity": true,           // identity/read answers an error
-//     "failAccount": true,            // account/read answers an error
+//     "accountByModel": { "m1": { ... } },  // _account/read answer for the *current* model
+//     "failIdentity": true,           // _identity/read answers an error
+//     "failAccount": true,            // _account/read answers an error
 //     "onCancel": "hang" | "answer",  // what a running prompt does when cancelled
 //     "stallInitializeMs": 50,        // delay the handshake (fence during startup)
-//     "load": { "error": "…", "replay": [ step, ... ] },  // session/load behaviour
+//     "load": { "error": "…", "replay": [ step, ... ], "usageAfterReply": true },
 //     "turns": [[ step, ... ], ...]   // one step list per session/prompt, in order
 //   }
 //
@@ -31,6 +31,8 @@
 //   { "permissions": [{ "id": "c1" }, { "id": "c2" }] }   // concurrent asks
 //   { "backgroundPermission": { "id": "c1" } }            // ask, without waiting
 //   { "failPrompt": "message" }      // answer the in-flight prompt with an error
+//   { "spawnDescendant": "pid-file" }  // start a grandchild that outlives this one
+//   { "exit": 1 }                   // die now, as a crashed runtime does
 //   { "afterMs": 20 } | { "stop": "cancelled" }
 
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs"
@@ -60,6 +62,10 @@ interface Step {
   readonly permissions?: ReadonlyArray<Ask>
   readonly backgroundPermission?: Ask
   readonly failPrompt?: string
+  /** Start a grandchild that outlives this process, writing its pid there. */
+  readonly spawnDescendant?: string
+  /** Exit with this code now, as a crashed runtime does. */
+  readonly exit?: number
   readonly afterMs?: number
   readonly stop?: string
 }
@@ -77,11 +83,18 @@ interface Script {
   /** One `PromptResponse.usage` per prompt, in order; overrides `usage`. */
   readonly usages?: ReadonlyArray<Record<string, number> | null>
   readonly stallInitializeMs?: number
-  readonly load?: { readonly error?: string; readonly replay?: ReadonlyArray<Step> }
+  readonly load?: {
+    readonly error?: string
+    readonly replay?: ReadonlyArray<Step>
+    /** Send the cumulative counters after the reply instead of before it. */
+    readonly usageAfterReply?: boolean
+  }
   /** Answer a mode write with an error, as a runtime that refuses it does. */
   readonly rejectMode?: boolean
   /** Log a mode write but keep the old value, so the effective value disagrees. */
   readonly stickyMode?: boolean
+  /** Answer a config write with no `configOptions`, so its effect is unverified. */
+  readonly omitConfigOptions?: boolean
   readonly turns?: ReadonlyArray<ReadonlyArray<Step>>
 }
 
@@ -227,6 +240,22 @@ function configOptions(): unknown[] {
 async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId: number | undefined): Promise<string> {
   for (const step of steps) {
     if (cancelled && script.onCancel !== "hang") return "cancelled"
+    if (step.spawnDescendant !== undefined) {
+      // A grandchild in the same containment as this process: the runtime's own
+      // tree, which a crash of this process must not leave running.
+      Bun.spawn([process.execPath, join(import.meta.dir, "hang.ts"), step.spawnDescendant], {
+        stdout: "ignore",
+        stderr: "ignore",
+        stdin: "ignore",
+      })
+      // Let the fixture write its pid before this process dies.
+      await delay(150)
+      continue
+    }
+    if (step.exit !== undefined) {
+      log({ ev: "exit", code: step.exit })
+      process.exit(step.exit)
+    }
     if (step.afterMs !== undefined) {
       // A cancel during a step ends the turn here, as the real runtime does, so
       // the wait is polled instead of being one long sleep.
@@ -402,12 +431,15 @@ async function handle(line: string): Promise<void> {
         send({ id, error: { code: -32000, message: script.load.error } })
         return
       }
+      const usage = () =>
+        update(
+          { sessionUpdate: "usage_update", used: 0, size: 200_000, _meta: { promptTokens: 900, completionTokens: 100 } },
+          sessionId,
+        )
       // The cumulative counters and the history replay both arrive *during* the
-      // load, which is exactly what the client has to suppress.
-      update(
-        { sessionUpdate: "usage_update", used: 0, size: 200_000, _meta: { promptTokens: 900, completionTokens: 100 } },
-        sessionId,
-      )
+      // load, which is what the client has to suppress. `usageAfterReply` moves the
+      // counters past the reply, which is the other legal order.
+      if (script.load?.usageAfterReply !== true) usage()
       for (const step of script.load?.replay ?? []) {
         if (step.text !== undefined) {
           update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: step.text } }, sessionId)
@@ -428,6 +460,7 @@ async function handle(line: string): Promise<void> {
         }
       }
       send({ id, result: { configOptions: configOptions() } })
+      if (script.load?.usageAfterReply === true) usage()
       return
     }
     case "session/set_config_option": {
@@ -447,7 +480,7 @@ async function handle(line: string): Promise<void> {
         }
         if (!script.stickyMode) currentMode = value
       }
-      send({ id, result: { configOptions: configOptions() } })
+      send({ id, result: script.omitConfigOptions === true ? {} : { configOptions: configOptions() } })
       return
     }
     case "session/prompt": {
@@ -473,7 +506,7 @@ async function handle(line: string): Promise<void> {
       log({ ev: "cancel" })
       return
     }
-    case "identity/read": {
+    case "_identity/read": {
       log({ ev: "recv", method, sessionId: params.sessionId })
       if (script.failIdentity) {
         send({ id, error: { code: -32000, message: "identity unavailable" } })
@@ -485,7 +518,7 @@ async function handle(line: string): Promise<void> {
       })
       return
     }
-    case "account/read": {
+    case "_account/read": {
       log({ ev: "recv", method, sessionId: params.sessionId, model: currentModel })
       if (script.failAccount) {
         send({ id, error: { code: -32000, message: "account unavailable" } })
@@ -507,6 +540,10 @@ async function handle(line: string): Promise<void> {
       return
     }
     default: {
+      // A bare extension name is not an extension method on the wire: the ACP
+      // router only routes `_`-prefixed methods, so this is what a wrong wire name
+      // gets — a logged rejection, never an answer.
+      log({ ev: "unsupported", method })
       if (id !== undefined) send({ id, error: { code: -32601, message: `fake agent does not implement ${method}` } })
     }
   }

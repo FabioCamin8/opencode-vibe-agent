@@ -93,12 +93,18 @@ function delay(ms: number): Promise<void> {
   })
 }
 
-/** Resolves `true` when `value` settles within `ms`; the losing timer is cleared. */
-async function within(value: Promise<unknown>, ms: number): Promise<boolean> {
+/**
+ * Resolves `true` when `value` settles within `ms`, whichever way it settles; the
+ * losing timer is cleared. The one bounded wait this package uses.
+ */
+export async function settles(value: Promise<unknown>, ms: number): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     return await Promise.race([
-      value.then(() => true as const),
+      value.then(
+        () => true as const,
+        () => true as const,
+      ),
       new Promise<false>((resolve) => {
         timer = setTimeout(() => resolve(false), Math.max(0, ms))
         timer.unref?.()
@@ -220,7 +226,7 @@ async function posix(child: ChildProcess, pid: number, budget: Budget): Promise<
     killRoot(child)
     return { confirmed: true, note: "the process group was already empty" }
   }
-  if (!(await within(exited, budget.left))) {
+  if (!(await settles(exited, budget.left))) {
     return { confirmed: false, note: `the process group ${pid} did not report its exit` }
   }
   return { confirmed: true, note: "the process group was signalled" }
@@ -293,7 +299,7 @@ async function teardown(child: ChildProcess, grace: number): Promise<Teardown> {
     } catch {
       // A closed stdin is fine.
     }
-    await within(gone, Math.min(grace, budget.left))
+    await settles(gone, Math.min(grace, budget.left))
   }
 
   if (process.platform !== "win32") {

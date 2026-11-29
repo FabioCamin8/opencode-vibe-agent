@@ -18,13 +18,11 @@ const SYSTEM_CLOSE = "</opencode-system>"
 const TRANSCRIPT_OPEN = "<opencode-transcript>"
 const TRANSCRIPT_CLOSE = "</opencode-transcript>"
 
-export interface Rendered {
+interface Rendered {
   /** The whole visible prompt as one text block: the seed of a new session. */
   readonly seed: string
   /** Every user message, rendered in order; a later turn sends the tail. */
   readonly users: ReadonlyArray<string>
-  /** The system/role instructions, when the request carries any. */
-  readonly system: ReadonlyArray<string>
 }
 
 function json(value: unknown): string {
@@ -78,11 +76,9 @@ function block(role: string, lines: ReadonlyArray<string>): string {
 export function transcript(prompt: LanguageModelV3Prompt): Rendered {
   const blocks: string[] = []
   const users: string[] = []
-  const system: string[] = []
   for (const message of prompt) {
     if (message.role === "system") {
       const text = typeof message.content === "string" ? message.content : textOf(message.content).join("\n")
-      system.push(text)
       blocks.push([SYSTEM_OPEN, text, SYSTEM_CLOSE].join("\n"))
       continue
     }
@@ -91,7 +87,7 @@ export function transcript(prompt: LanguageModelV3Prompt): Rendered {
     blocks.push(block(message.role, lines))
     if (message.role === "user") users.push(block("user", lines))
   }
-  return { seed: [TRANSCRIPT_OPEN, ...blocks, TRANSCRIPT_CLOSE].join("\n"), users, system }
+  return { seed: [TRANSCRIPT_OPEN, ...blocks, TRANSCRIPT_CLOSE].join("\n"), users }
 }
 
 /** A later turn: every newly admitted user input, in order, as one text block. */

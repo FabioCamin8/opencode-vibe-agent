@@ -58,13 +58,11 @@ describe("Tail", () => {
     tail.push("abcdef")
     tail.push("ghijkl")
     expect(tail.read()).toBe("efghijkl")
-    expect(tail.empty).toBe(false)
   })
 
   test("nothing written reads as empty", () => {
     expect(new Tail().read()).toBe("")
     expect(new Tail().read(10)).toBe("")
-    expect(new Tail().empty).toBe(true)
   })
 
   test("what it returns is sanitised and capped", () => {

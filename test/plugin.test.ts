@@ -174,8 +174,8 @@ describe("the language model's ingress", () => {
         (cause: unknown) => cause,
       )
     expect(String(error)).toContain("streams only")
-    expect(String(error)).toContain("small_model")
-    expect(String(error)).toContain("compaction.model")
+    expect(String(error)).toContain("agents.title.model")
+    expect(String(error)).toContain("agents.compaction.model")
     expect(h.log()).toEqual([])
     await h.dispose()
   })
@@ -197,8 +197,8 @@ describe("the language model's ingress", () => {
 
   test("a non-primary kind is refused with the setting to change", async () => {
     for (const [kind, setting] of [
-      ["title", "small_model"],
-      ["compaction", "compaction.model"],
+      ["title", "agents.title.model"],
+      ["compaction", "agents.compaction.model"],
       ["generate", "the model of the caller"],
     ] as const) {
       const h = harness({ turns: [[{ text: "never" }]] })

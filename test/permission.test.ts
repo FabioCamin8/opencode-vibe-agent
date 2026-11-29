@@ -79,13 +79,21 @@ describe("the §4.2 mapping", () => {
     })
   })
 
-  test("bash and process.start are the native shell action on the command", () => {
+  test("bash, git_bash, powershell and process.start are the native shell action", () => {
     expect(mapped({ tool: "bash", rawInput: { command: "npm test" } })).toEqual({
       kind: "assert",
       tool: "bash",
       checks: [{ action: "shell", resources: ["npm test"] }],
     })
-    // `process.start` is the other shell entry point Vibe announces.
+    // The three shell names a model's call carries (`_effect_models.py:13`), plus
+    // the runtime's own `process.start`, all reach the one shell check.
+    for (const tool of ["git_bash", "powershell"]) {
+      expect(mapped({ tool, rawInput: { command: "git status" } })).toEqual({
+        kind: "assert",
+        tool,
+        checks: [{ action: "shell", resources: ["git status"] }],
+      })
+    }
     expect(mapped({ tool: "process.start", rawInput: { command: "sleep 5 && rm -rf build" } })).toEqual({
       kind: "assert",
       tool: "process.start",
@@ -129,7 +137,7 @@ describe("the §4.2 mapping", () => {
     })
   })
 
-  test("an outside_directory scope becomes external_directory first", () => {
+  test("an outside_directory scope becomes external_directory first, for any tool", () => {
     const options = [
       { optionId: "allow_once" },
       {
@@ -147,6 +155,15 @@ describe("the §4.2 mapping", () => {
       checks: [
         { action: "external_directory", resources: ["/etc/*"] },
         { action: "read", resources: [ABSENT_SLASH] },
+      ],
+    })
+    // A relayed tool is not exempt: its scope is checked before the generic action.
+    expect(mapped({ tool: "mcp__docs__search", rawInput: { query: "x" }, options })).toEqual({
+      kind: "assert",
+      tool: "mcp__docs__search",
+      checks: [
+        { action: "external_directory", resources: ["/etc/*"] },
+        { action: "vibe", resources: ["mcp__docs__search"] },
       ],
     })
   })
@@ -184,8 +201,9 @@ describe("the §4.2 mapping", () => {
         ...binding,
       }).kind,
     ).toBe("refuse")
-    // The announcement is consumed by the first ask, so a second one cannot map.
-    expect(map({ request: request({ tool: "bash", rawInput: {} }), ...binding }).kind).toBe("assert")
+    // A call an ask already consumed cannot be mapped again.
+    announced.set("c1", { id: "c1", tool: "bash", rawInput: { command: "ls" }, consumed: true })
+    expect(map({ request: request({ tool: "bash", rawInput: {} }), ...binding }).kind).toBe("refuse")
     announced.delete("c1")
     expect(map({ request: request({ tool: "bash", rawInput: {} }), ...binding }).kind).toBe("refuse")
   })
@@ -323,6 +341,27 @@ describe("the relay end to end", () => {
     expect(h.assertions).toHaveLength(0)
     expect(answered(h, "ghost")).toBe("cancelled")
     expect(h.events.some((entry) => entry.event === "permission.refused")).toBe(true)
+    await h.dispose()
+  })
+
+  test("a second ask for one call is cancelled instead of asserted twice", async () => {
+    const h = harness({
+      turns: [
+        [
+          askCall,
+          // Two asks for the same announcement: one maps, the other cannot.
+          { permissions: [{ id: "c1" }, { id: "c1" }] },
+          { text: "done" },
+        ],
+      ],
+    })
+    await driveTurn(h.sessions, { prompt: userPrompt("run it") })
+    expect(h.assertions).toHaveLength(1)
+    const outcomes = h
+      .entries("permission-answer")
+      .map((entry) => (entry.answer as { outcome?: { outcome?: string; optionId?: string } }).outcome)
+    expect(outcomes.filter((outcome) => outcome?.optionId === "allow_once")).toHaveLength(1)
+    expect(outcomes.filter((outcome) => outcome?.outcome === "cancelled")).toHaveLength(1)
     await h.dispose()
   })
 })

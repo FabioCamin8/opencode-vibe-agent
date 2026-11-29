@@ -91,12 +91,6 @@ function kernel32(): Binding | null {
   return binding
 }
 
-/** Whether this build has a usable containment path at all. */
-export function available(): boolean {
-  if (process.platform !== "win32") return true
-  return kernel32() !== null
-}
-
 /**
  * Creates a job with `KILL_ON_JOB_CLOSE` and assigns `pid` to it. The returned
  * job has been verified: the assignment only counts when the query reports at

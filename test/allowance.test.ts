@@ -121,7 +121,7 @@ describe("A3 the gate runs before any prompt", () => {
       ],
       turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]],
     })
-    const reads = (): number => h.entries("recv").filter((entry) => entry.method === "account/read").length
+    const reads = (): number => h.entries("recv").filter((entry) => entry.method === "_account/read").length
     await settleTurn(h.sessions, { prompt: userPrompt("one") })
     expect(reads()).toBe(1)
     // A later turn on the same model reuses the answer it already checked.

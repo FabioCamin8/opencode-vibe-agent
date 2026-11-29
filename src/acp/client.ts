@@ -1,11 +1,16 @@
 // The ACP client: one `vibe-acp` child, one ACP connection (SPEC §3.1).
 //
 // Thin on purpose. It knows how to start a contained child, speak the ACP
-// methods this adapter uses plus Vibe's `identity/read` and `account/read`
+// methods this adapter uses plus Vibe's `_identity/read` and `_account/read`
 // extensions, and answer `session/request_permission` through a callback the
 // session owns. It decides nothing: no tool is enabled here, no permission is
 // granted here, and no capability is advertised that would let Vibe act through
 // the client (no fs, no terminal, no elicitation).
+//
+// The two extensions are wire names, not Vibe method names: an ACP extension
+// request must begin with `_`, and the router strips it before Vibe's handler
+// matches the bare name (`vibe/acp/agent.py:1259,1337`). The SDK adds no prefix
+// of its own — `request` sends the string it is given — so it is written here.
 //
 // The client identity is honest: Vibe reports it upstream, so it is never spoofed.
 
@@ -39,9 +44,6 @@ export interface PermissionRequest {
   readonly sessionId: string
   readonly toolCall: {
     readonly toolCallId?: string
-    readonly title?: string
-    readonly kind?: string
-    readonly rawInput?: unknown
     readonly _meta?: Record<string, unknown>
   }
   readonly options: ReadonlyArray<PermissionOption>
@@ -55,8 +57,6 @@ export interface PermissionRequest {
  */
 export interface PermissionOption {
   readonly optionId?: string
-  readonly kind?: string
-  readonly name?: string
   readonly _meta?: { readonly required_permissions?: ReadonlyArray<RequiredPermission> } & Record<string, unknown>
 }
 
@@ -68,7 +68,7 @@ export interface RequiredPermission {
   readonly label?: string
 }
 
-export class AuthError extends Error {
+class AuthError extends Error {
   constructor(message: string) {
     super(message)
     this.name = "AuthError"
@@ -88,6 +88,8 @@ export class AcpClient {
   private readonly errors = new Tail()
   /** Set synchronously by `start`, before the first request can be awaited. */
   private connection!: Connection
+  /** The one handler for this child's own exit, registered by the owner. */
+  private exitHandler?: () => void
 
   private constructor(
     private readonly child: ChildProcess,
@@ -160,9 +162,17 @@ export class AcpClient {
 
     client.connection = app.connect(ndJsonStream(writable, readable)) as unknown as Connection
     child.once("exit", () => {
+      // The owner hears about the exit first: its retirement kills whatever the
+      // child left behind, and it is guarded by client identity there.
+      client.exitHandler?.()
       client.connection.close(new Error("vibe-acp exited"))
     })
     return client
+  }
+
+  /** Registers the one handler for this child's own exit. */
+  onExit(handler: () => void): void {
+    this.exitHandler = handler
   }
 
   /** The retained stderr tail, sanitised; part of every user-facing error. */
@@ -201,14 +211,17 @@ export class AcpClient {
     return this.request("session/prompt", { sessionId, prompt: content })
   }
 
-  /** `identity/read`: the official extension, called before the first prompt (§5). */
+  /**
+   * `_identity/read`: the official extension, called before the first prompt (§5).
+   * The `_` is ACP's extension prefix, not part of the name Vibe matches.
+   */
   async readIdentity(sessionId: string): Promise<Record<string, unknown>> {
-    return this.request("identity/read", { sessionId })
+    return this.request("_identity/read", { sessionId })
   }
 
-  /** `account/read`: the official extension, called before the first prompt (§5). */
+  /** `_account/read`: the official extension, called before the first prompt (§5). */
   async readAccount(sessionId: string): Promise<Record<string, unknown>> {
-    return this.request("account/read", { sessionId })
+    return this.request("_account/read", { sessionId })
   }
 
   async cancel(sessionId: string): Promise<void> {
@@ -272,7 +285,6 @@ export class AcpClient {
 export interface SessionResponse {
   readonly sessionId: string
   readonly configOptions?: ReadonlyArray<ConfigOption> | null
-  readonly _meta?: Record<string, unknown> | null
 }
 
 export interface SetConfigResponse {
@@ -282,12 +294,10 @@ export interface SetConfigResponse {
 export interface PromptResponse {
   readonly stopReason?: string
   readonly usage?: unknown
-  readonly _meta?: Record<string, unknown> | null
 }
 
 export interface ConfigOption {
   readonly id?: string
-  readonly type?: string
   readonly currentValue?: unknown
   readonly options?: ReadonlyArray<{ readonly value?: string; readonly name?: string }>
 }
@@ -297,7 +307,7 @@ export interface ConfigOption {
  * (for setup problems) the one action that fixes it. Raw child output stays in the
  * bounded tail and never becomes the message itself.
  */
-export function translate(method: string, error: unknown, stderr = ""): Error {
+function translate(method: string, error: unknown, stderr = ""): Error {
   const value = error as { code?: number; message?: string; data?: unknown }
   const text = sanitize(value?.message ?? error, 600)
   if (/missing api key|not signed in|unauthorized|credential/i.test(text)) {

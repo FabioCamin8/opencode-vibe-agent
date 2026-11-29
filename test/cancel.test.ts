@@ -15,6 +15,7 @@ import {
   asking,
   conversation,
   driveTurn,
+  fakeJob,
   finish,
   harness,
   settleTurn,
@@ -24,28 +25,6 @@ import {
 } from "./lib/harness.ts"
 
 const WINDOWS = process.platform === "win32"
-
-/**
- * A Job Object stand-in with a chosen membership. `terminate` empties it, so a
- * teardown that follows a retirement still confirms.
- */
-function job(initial: number | undefined) {
-  let state = initial
-  return {
-    get active() {
-      return state
-    },
-    instance: {
-      active: () => state,
-      terminate: () => {
-        state = 0
-      },
-      close: () => {
-        state = 0
-      },
-    },
-  }
-}
 
 describe("A10 cancellation", () => {
   test("a cancel during a native command settles and answers with a cancelled finish", async () => {
@@ -63,8 +42,35 @@ describe("A10 cancellation", () => {
     await h.dispose()
   })
 
+  test("an abort while the session is still opening retires the child and settles", async () => {
+    // The handshake is stalled, so the abort lands in setup: there is no prompt to
+    // settle, and waiting would hold the session's queue open.
+    const h = harness(
+      // One turn list: the aborted setup never prompts, so the next turn's prompt
+      // is the first one this fixture answers.
+      { stallInitializeMs: 400, turns: [[{ text: "recovered" }]] },
+      { cancelSettleMs: 100 },
+    )
+    const abort = new AbortController()
+    const first = settleTurn(h.sessions, { prompt: userPrompt("one"), signal: abort.signal })
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    abort.abort()
+    const result = await first
+    expect(result.error).toBeUndefined()
+    expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
+    expect(h.events.some((entry) => entry.event === "session.retired" && entry.data?.reason === "setup")).toBe(true)
+    await waitFor(() => (running() === 0 ? true : undefined))
+    // Nothing was delivered, so the next turn starts a session of its own.
+    const second = await settleTurn(h.sessions, { prompt: userPrompt("one") })
+    expect(second.error).toBeUndefined()
+    expect(text(second.parts)).toBe("recovered")
+    // A fresh session, not a load: the aborted setup delivered nothing to reopen.
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    expect(h.prompts()).toHaveLength(1)
+    await h.dispose()
+  })
+
   test("an unsettled cancel terminates the tree, and the next turn respawns and loads", async () => {
-    // `onCancel: "hang"` is the fixture Vibe that never answers and never exits.
     const h = harness(
       {
         onCancel: "hang",
@@ -100,7 +106,7 @@ describe("A10 cancellation", () => {
     // A job that reports exactly one member is `vibe-acp` alone, which is the case
     // a settled cancel must keep. A real job can briefly count a helper process,
     // so the membership is the fixture here, exactly as the seam intends.
-    const members = job(1)
+    const members = fakeJob(1)
     const h = harness({ turns: [[{ text: "starting" }, { afterMs: 5_000 }, { text: "late" }]] }, {
       contain: () => members.instance,
     })
@@ -117,7 +123,7 @@ describe("A10 cancellation", () => {
   test.skipIf(!WINDOWS)("membership that cannot be read retires the child", async () => {
     // `active()` answering `undefined` is a job whose membership is unknown, which
     // §3.5 treats as unreadable rather than as empty.
-    const members = job(undefined)
+    const members = fakeJob(undefined)
     const h = harness({ turns: [[{ text: "starting" }, { afterMs: 5_000 }, { text: "late" }]] }, {
       contain: () => members.instance,
     })
@@ -219,7 +225,7 @@ describe("A10 cleanup", () => {
     // Each session read the account answer for the model it actually selected.
     const checked = h
       .entries("recv")
-      .filter((entry) => entry.method === "account/read")
+      .filter((entry) => entry.method === "_account/read")
       .map((entry) => entry.model)
       .sort()
     expect(checked).toEqual(["one", "two"])

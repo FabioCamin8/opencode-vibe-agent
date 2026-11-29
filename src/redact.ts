@@ -48,8 +48,4 @@ export class Tail {
     const trimmed = this.text.trim()
     return trimmed.length === 0 ? "" : sanitize(trimmed, cap)
   }
-
-  get empty(): boolean {
-    return this.text.trim().length === 0
-  }
 }
