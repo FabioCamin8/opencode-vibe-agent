@@ -363,7 +363,9 @@ injects a synthetic instruction telling the model to call it. Both reach the sam
   a relayed approval to the session, not to a specific message.
 - **Vibe writes to its own home.** Applying `model` and `thinking` persists them as your Vibe CLI defaults, and Vibe
   writes migration notes, session logs and caches there. Starting an adapter session can change what `vibe` runs by
-  default; `mode` is per session and does not leak. Upstream: [mistral-vibe#1704](https://github.com/mistralai/mistral-vibe/issues/1704).
+  default; `mode` is per session and does not leak. Each session writes its own model and level on its first turn even
+  when they already match, because Vibe otherwise inherits them from that shared file; the first write keeps parallel
+  workers on their own settings, and it is also what changes your defaults. Upstream: [mistral-vibe#1704](https://github.com/mistralai/mistral-vibe/issues/1704).
 - **A request whose outcome is unknown is refused, not replayed.** The plugin records that a request is in flight
   before the prompt leaves, and clears that record when the turn settles. If the host dies in between — or the write
   that would clear it fails and so does its invalidation — the stored row still says "in flight", and the next host

@@ -52,9 +52,13 @@ managed/organisation deployments; client fs/terminal capabilities.
   two sessions in the same checkout are the user's responsibility (use worktrees).
 
 ### 3.2 Turns
-- While idle and only when the effective value differs, the plugin applies `model`, then `thinking`, then `mode` with
-  `set_config_option` and checks the returned effective values. Vibe persists model and thinking as the user's
-  defaults (documented, §6); mode is per session.
+- While idle, the plugin applies `model`, then `thinking`, then `mode` with `set_config_option` and checks the returned
+  effective values. The first negotiation of each ACP child writes `model` and `thinking` even when they already match:
+  Vibe keeps both in the shared user configuration, so an unwritten value is another session's pick and can become this
+  one's effective value before the turn runs. A write leaves the session owning the model, and the level only for the
+  model it landed on; a model switch, `session/load` and an unsolicited `config_option_update` write the level again,
+  while later turns that repeat the same values skip both. `mode` is the session's own and stays conditional. Vibe
+  persists model and thinking as the user's defaults (documented, §6).
 - The first prompt of a Vibe session carries the OpenCode system/role instructions for the task, followed by the user
   input. Later prompts carry every user input admitted since the last delivered one, in order (normally one message).
   Vibe keeps the history, so the provider-side prefix cache is reused.

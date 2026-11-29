@@ -19,6 +19,10 @@
 //     "onCancel": "hang" | "answer",  // what a running prompt does when cancelled
 //     "stallInitializeMs": 50,        // delay the handshake (fence during startup)
 //     "modeSelectsModel": "m2",       // a mode write also selects this model
+//     "inheritForeign": { "model": "m2", "thinking": "high" },
+//                                     // what another process saved in the shared
+//                                     // configuration, reported to a session that
+//                                     // has not written that field itself
 //     "load": { "error": "…", "replay": [ step, ... ], "usageAfterReply": true },
 //     "turns": [[ step, ... ], ...]   // one step list per session/prompt, in order
 //   }
@@ -111,6 +115,11 @@ interface Script {
   readonly stickyMode?: boolean
   /** A mode write selects this model, as a profile switch on the mode does. */
   readonly modeSelectsModel?: string
+  /**
+   * A pick another process saved in the shared user configuration, which Vibe
+   * reports to a session that has not written that field itself.
+   */
+  readonly inheritForeign?: { readonly model?: string; readonly thinking?: string }
   /** Answer a config write with no `configOptions`, so its effect is unverified. */
   readonly omitConfigOptions?: boolean
   readonly turns?: ReadonlyArray<ReadonlyArray<Step>>
@@ -142,6 +151,9 @@ let currentThinking = models[0]!.thinking?.[0]
 let currentMode = "accept-edits"
 let catalogLoaded = false
 let cancelled = false
+/** Sessions that wrote their own model or level, as Vibe scopes them per session. */
+const wroteModel = new Set<string>()
+const wroteThinking = new Set<string>()
 
 function nextSessionId(): string {
   return `sess-${counter("session-index") + 1}`
@@ -512,13 +524,18 @@ async function handle(line: string): Promise<void> {
     case "session/set_config_option": {
       const configId = String(params.configId)
       const value = String(params.value)
+      const sessionId = String(params.sessionId)
       log({ ev: "config", configId, value })
       if (configId === "model") {
         catalogLoaded = true
         currentModel = value
         currentThinking = models.find((model) => model.id === value)?.thinking?.[0]
+        wroteModel.add(sessionId)
       }
-      if (configId === "thinking") currentThinking = value
+      if (configId === "thinking") {
+        currentThinking = value
+        wroteThinking.add(sessionId)
+      }
       if (configId === "mode") {
         if (script.rejectMode) {
           send({ id, error: { code: -32602, message: "invalid mode" } })
@@ -531,6 +548,16 @@ async function handle(line: string): Promise<void> {
           currentModel = script.modeSelectsModel
           currentThinking = models.find((model) => model.id === currentModel)?.thinking?.[0]
         }
+      }
+      // Vibe keeps model and thinking in the shared user configuration, so a pick
+      // another process saved becomes this session's effective value the moment it
+      // writes anything -- unless it has written that field itself.
+      const foreign = script.inheritForeign
+      if (foreign?.model !== undefined && configId !== "model" && !wroteModel.has(sessionId)) {
+        currentModel = foreign.model
+        currentThinking = models.find((model) => model.id === currentModel)?.thinking?.[0]
+      } else if (foreign?.thinking !== undefined && configId !== "thinking" && !wroteThinking.has(sessionId)) {
+        currentThinking = foreign.thinking
       }
       send({ id, result: script.omitConfigOptions === true ? {} : { configOptions: configOptions() } })
       return

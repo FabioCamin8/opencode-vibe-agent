@@ -175,6 +175,12 @@ interface Entry {
   loading: boolean
   /** The config options in force: present while the session is open in this child. */
   options?: ReadonlyArray<ConfigOption>
+  /**
+   * What this child's session wrote itself, so a matching value can be trusted as
+   * ownership rather than inheritance (§3.2). `thinking` belongs to `model`: a level
+   * written for one model says nothing about the next.
+   */
+  pinned?: { readonly model: string; readonly thinking?: string }
   live?: Live
 }
 
@@ -738,6 +744,9 @@ export class Sessions {
     }
     const sessionId = entry.vibeSessionId
     entry.loading = true
+    // A reopened session carries its saved pins into the next turn boundary, not
+    // into this snapshot: nothing here is a write this child has made (§3.2).
+    entry.pinned = undefined
     try {
       const loaded = await client.loadSession(sessionId, entry.cwd)
       entry.options = loaded.configOptions ?? []
@@ -774,22 +783,31 @@ export class Sessions {
   // ------------------------------------------------------------------ controls
 
   /**
-   * model, then thinking, then mode — each only when the effective value differs,
-   * and each verified against the answer Vibe returns (§3.2). The last full
-   * snapshot is then verified as a whole, because a later write can carry an
-   * earlier one away (a mode switch re-selects a profile's model). Any doubt about
-   * what the session now holds retires the child and drops the cached options, so
-   * the next turn re-applies every setting from scratch instead of trusting half a
-   * sequence.
+   * model, then thinking, then mode, each checked against the answer Vibe returns
+   * and the whole snapshot verified afterwards (§3.2). The last full snapshot is
+   * verified as a whole, because a later write can carry an earlier one away (a
+   * mode switch re-selects a profile's model). Any doubt about what the session
+   * now holds retires the child and drops the cached options, so the next turn
+   * re-applies every setting from scratch instead of trusting half a sequence.
    */
   private async control(client: AcpClient, entry: Entry, live: Live, input: RunInput): Promise<ReadonlyArray<ConfigOption>> {
     try {
       let current = entry.options ?? []
-      current = await this.select(client, entry, live, current, "model", input.model)
+      const pinned = entry.pinned
+      current = await this.select(client, entry, live, current, "model", input.model, pinned?.model === input.model)
       if (input.thinking !== undefined) {
-        current = await this.select(client, entry, live, current, "thinking", input.thinking)
+        current = await this.select(
+          client,
+          entry,
+          live,
+          current,
+          "thinking",
+          input.thinking,
+          pinned?.model === input.model && pinned.thinking === input.thinking,
+        )
       }
-      current = await this.select(client, entry, live, current, "mode", parseMode(input.mode))
+      // The mode is the session's own: a matching value needs no write.
+      current = await this.select(client, entry, live, current, "mode", parseMode(input.mode), true)
       this.verify(current, input)
       return current
     } catch (error) {
@@ -814,6 +832,7 @@ export class Sessions {
       this.verify(latest, input)
     } catch (error) {
       entry.options = undefined
+      entry.pinned = undefined
       throw error
     }
     if (entry.checkedModel === undefined) {
@@ -841,6 +860,14 @@ export class Sessions {
     }
   }
 
+  /**
+   * Writes one option and requires the answer to confirm it. `settled` says a
+   * matching value needs no write: true for the mode, which is the session's own,
+   * and for a model or level this session already wrote. Vibe keeps model and
+   * thinking in the shared user configuration, so a session that never wrote a
+   * field inherits whatever another process saved there, and that pick can move
+   * before this turn runs (§3.2, §6).
+   */
   private async select(
     client: AcpClient,
     entry: Entry,
@@ -848,8 +875,9 @@ export class Sessions {
     options: ReadonlyArray<ConfigOption>,
     configId: string,
     value: string,
+    settled: boolean,
   ): Promise<ReadonlyArray<ConfigOption>> {
-    if (option(options, configId)?.currentValue === value) return options
+    if (settled && option(options, configId)?.currentValue === value) return options
     if (live.fenced.value) throw cancelled()
     let response
     try {
@@ -873,7 +901,33 @@ export class Sessions {
       )
     }
     entry.options = next
+    this.own(entry, configId, value, options, next)
     return next
+  }
+
+  /**
+   * What a confirmed write leaves this session owning (§3.2). A model write pins
+   * the model and no level: the level reported for a model this session has not
+   * written yet may be inherited, so it is written before it can be skipped. A
+   * level write pins only when it landed on the model the session was running;
+   * otherwise the model moved under it and the session owns nothing.
+   */
+  private own(
+    entry: Entry,
+    configId: string,
+    value: string,
+    before: ReadonlyArray<ConfigOption>,
+    after: ReadonlyArray<ConfigOption>,
+  ): void {
+    if (configId === "model") {
+      entry.pinned = { model: value }
+      return
+    }
+    if (configId !== "thinking") return
+    const active = option(after, "model")?.currentValue
+    const previous = option(before, "model")?.currentValue
+    entry.pinned =
+      typeof active === "string" && active === previous ? { model: active, thinking: value } : undefined
   }
 
   /**
@@ -959,6 +1013,9 @@ export class Sessions {
       if (option(pushed, "model")?.currentValue !== option(current, "model")?.currentValue) {
         entry.checkedModel = undefined
       }
+      // A switch Vibe made on its own can outrank the session's own write (an agent
+      // profile does), so nothing is owned until the next turn writes it again.
+      entry.pinned = undefined
       entry.options = pushed
       return
     }
@@ -1176,6 +1233,7 @@ export class Sessions {
     if (!client) return entry.closing ?? Promise.resolve()
     entry.child = undefined
     entry.options = undefined
+    entry.pinned = undefined
     entry.checkedModel = undefined
     entry.baseline = undefined
     const closing = this.closing(entry, client, mode)

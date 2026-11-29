@@ -931,20 +931,114 @@ describe("session control", () => {
     await h.dispose()
   })
 
-  test("model, thinking and mode are applied while idle and only when they differ", async () => {
+  test("the mode is written only when it differs, and model and thinking once per session", async () => {
     const h = harness({
       models: [{ id: "test-model", name: "Test", thinking: ["low", "high"] }],
       turns: [[{ text: "a" }], [{ text: "b" }]],
     })
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
-    // Vibe's own default mode is `accept-edits`, so the first turn must set `ask`.
+    // The first turn writes the model even though the effective value matches: an
+    // unwritten value is inherited from the shared configuration, not owned
+    // (SPEC §3.2). Vibe's own default mode is `accept-edits`, so it must set `ask`.
+    expect(writes(h, "model")).toEqual(["test-model"])
     expect(writes(h, "mode")).toEqual(["ask"])
 
     await driveTurn(h.sessions, { prompt: conversation("one", "two"), mode: "auto-approve", thinking: "high" })
     expect(writes(h, "thinking")).toEqual(["high"])
     expect(writes(h, "mode")).toEqual(["ask", "auto-approve"])
-    // No model write: the effective model already matches.
-    expect(writes(h, "model")).toEqual([])
+    // The model is this session's own by now: a matching value needs no write.
+    expect(writes(h, "model")).toEqual(["test-model"])
+    await h.dispose()
+  })
+
+  test("a matching model is written before thinking, so an inherited pick cannot carry the turn away", async () => {
+    // Another session saved `other` for itself. Vibe keeps model and thinking in the
+    // shared user configuration, so a session that has not written its own model
+    // reports that one as effective, and this adapter refuses to run on it.
+    const h = harness({
+      models: [
+        { id: "test-model", name: "Test", thinking: ["low", "high"] },
+        { id: "other", name: "Other", thinking: ["low", "high"] },
+      ],
+      inheritForeign: { model: "other" },
+      turns: [[{ text: "a" }]],
+    })
+    await driveTurn(h.sessions, { prompt: userPrompt("one"), thinking: "high" })
+    expect(selections(h)).toEqual(["model:test-model", "thinking:high", "mode:ask"])
+    expect(h.prompts()).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("a matching thinking level is written for the model the session runs", async () => {
+    const h = harness({
+      models: [{ id: "test-model", name: "Test", thinking: ["low", "high"] }],
+      inheritForeign: { thinking: "high" },
+      turns: [[{ text: "a" }]],
+    })
+    await driveTurn(h.sessions, { prompt: userPrompt("one"), thinking: "low" })
+    expect(writes(h, "thinking")).toEqual(["low"])
+    expect(h.prompts()).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("both matching values are pinned before the prompt is admitted", async () => {
+    const h = harness({
+      models: [
+        { id: "test-model", name: "Test", thinking: ["low", "high"] },
+        { id: "other", name: "Other", thinking: ["low", "high"] },
+      ],
+      inheritForeign: { model: "other", thinking: "high" },
+      turns: [[{ text: "a" }]],
+    })
+    await driveTurn(h.sessions, { prompt: userPrompt("one"), thinking: "low" })
+    expect(selections(h)).toEqual(["model:test-model", "thinking:low", "mode:ask"])
+    expect(h.prompts()).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("unchanged later turns write nothing again", async () => {
+    const h = harness({
+      models: [{ id: "test-model", name: "Test", thinking: ["low", "high"] }],
+      turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]],
+    })
+    await driveTurn(h.sessions, { prompt: userPrompt("one"), thinking: "low" })
+    await driveTurn(h.sessions, { prompt: conversation("one", "two"), thinking: "low" })
+    await driveTurn(h.sessions, { prompt: conversation("one", "two", "three"), thinking: "low" })
+    expect(selections(h)).toEqual(["model:test-model", "thinking:low", "mode:ask"])
+    expect(h.prompts()).toHaveLength(3)
+    await h.dispose()
+  })
+
+  test("a respawned child re-establishes both pins on the reopened session", async () => {
+    const h = harness({
+      models: [{ id: "test-model", name: "Test", thinking: ["low", "high"] }],
+      turns: [[{ exit: 1 }], [{ text: "b" }]],
+    })
+    expect((await h.settle({ prompt: userPrompt("one"), thinking: "low" })).error).toBeDefined()
+    // The crashed child is retired before anything replaces it (§3.5).
+    expect(await waitFor(() => (running() === 0 ? true : undefined))).toBe(true)
+    await driveTurn(h.sessions, { prompt: conversation("one", "two"), thinking: "low" })
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    expect(writes(h, "model")).toEqual(["test-model", "test-model"])
+    expect(writes(h, "thinking")).toEqual(["low", "low"])
+    await h.dispose()
+  })
+
+  test("a model switch writes its level instead of reusing the old model's pin", async () => {
+    const h = harness({
+      models: [
+        { id: "test-model", name: "Test", thinking: ["low", "high"] },
+        { id: "other", name: "Other", thinking: ["low", "high"] },
+      ],
+      turns: [[{ text: "a" }], [{ text: "b" }]],
+    })
+    await driveTurn(h.sessions, { prompt: userPrompt("one"), thinking: "low" })
+    // The same level, on another model: the pin belongs to `test-model`, so it says
+    // nothing about what `other` runs on.
+    await driveTurn(h.sessions, { prompt: conversation("one", "two"), model: "other", thinking: "low" })
+    expect(writes(h, "model")).toEqual(["test-model", "other"])
+    expect(writes(h, "thinking")).toEqual(["low", "low"])
+    expect(selections(h).slice(-2)).toEqual(["model:other", "thinking:low"])
     await h.dispose()
   })
 
@@ -972,7 +1066,8 @@ describe("session control", () => {
   test("an answer that omits the effective value is a failure too", async () => {
     const h = harness({ turns: [[{ text: "a" }]], omitConfigOptions: true })
     const result = await h.settle({ prompt: userPrompt("one") })
-    expect(String((result.error as Error).message)).toContain("reports the effective mode option as unknown")
+    // The model is written first, so its answer is the one that cannot be verified.
+    expect(String((result.error as Error).message)).toContain("reports the effective model option as unknown")
     expect(h.prompts()).toHaveLength(0)
     await h.dispose()
   })
@@ -1015,9 +1110,10 @@ describe("session control", () => {
     expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(1)
 
     await driveTurn(h.sessions, { prompt: conversation("one", "two") })
-    // The snapshot, not the old cache, decided what had to be written again: the
-    // first turn also wrote `ask`, so the pair is the re-application.
-    expect(writes(h, "model")).toEqual(["test-model"])
+    // The snapshot, not the old cache, decided what had to be written again, and a
+    // switch Vibe made on its own leaves this session owning nothing: the model is
+    // written although it now matches, and `ask` is re-applied.
+    expect(writes(h, "model")).toEqual(["test-model", "test-model"])
     expect(writes(h, "mode")).toEqual(["ask", "ask"])
     // The effective model may have changed under the attestation, so it is re-read.
     expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(2)
@@ -1052,6 +1148,11 @@ describe("session control", () => {
     await h.dispose()
   })
 })
+
+/** Every config write, in the order it crossed the wire, as `id:value`. */
+function selections(h: ReturnType<typeof harness>): string[] {
+  return h.entries("config").map((entry) => `${String(entry.configId)}:${String(entry.value)}`)
+}
 
 /** The values written to one config option, in order. */
 function writes(h: ReturnType<typeof harness>, configId: string): unknown[] {
