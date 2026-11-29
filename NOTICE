@@ -1,12 +1,16 @@
 opencode-vibe-agent
 ===================
 
-MIT License. Copyright (c) the opencode-vibe-agent authors.
+MIT License. Copyright (c) 2026 the opencode-vibe-agent authors. The full text
+is in LICENSE at the root of this repository.
 
-This package adapts logic from OpenCode's built-in `claude-agent` provider
-(`packages/core/src/plugin/provider/claude-agent/`), part of
-OpenCode v2.4.2 (https://github.com/anomalyco/opencode), which is released
-under the MIT License:
+Upstream attribution
+--------------------
+
+This package's streaming adapter follows OpenCode's built-in `claude-agent`
+provider (`packages/core/src/plugin/provider/claude-agent/`), part of OpenCode
+v2.4.2 (https://github.com/anomalyco/opencode), which is released under the MIT
+License:
 
   MIT License
 
@@ -30,14 +34,22 @@ under the MIT License:
   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE.
 
-Adapted files, each marked in its header:
+What that attribution covers in the current tree:
 
-  src/sync/fingerprint.ts   <- claude-agent/sync/fingerprint.ts
-  src/sync/decide.ts        <- claude-agent/sync/decide.ts
-  src/sync/catch-up.ts      <- claude-agent/sync/catch-up.ts
-  src/sync/record.ts        <- claude-agent/sync/record.ts (shape only)
-  src/model/prompt.ts       <- claude-agent/language-model/convert-to-claude-message.ts
-  src/bridge/result.ts      <- claude-agent/tools/result.ts (conversion rules)
+  src/model/language-model.ts   the LanguageModelV3 streaming adapter shape
+  src/model/convert.ts          turn events -> AI SDK stream parts
+  src/model/prompt.ts           how a turn's prompt is rendered
+
+Earlier revisions of this project were a bridge-based proof of concept that
+copied more of that provider directly (`src/sync/fingerprint.ts`,
+`src/sync/decide.ts`, `src/sync/catch-up.ts`, `src/sync/record.ts`,
+`src/bridge/result.ts`). The ACP redesign replaced or deleted those files; none
+of them exists in this tree. The notice above is kept so the derivation remains
+on record.
+
+Mistral Vibe
+------------
 
 Mistral Vibe (https://github.com/mistralai/mistral-vibe) is Apache-2.0. It is
-not vendored here: the plugin drives an installed `vibe-acp` over ACP.
+not vendored here: the plugin drives an installed `vibe-acp` over the Agent
+Client Protocol, and no Vibe source is included or linked into this package.

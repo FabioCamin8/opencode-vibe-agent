@@ -113,6 +113,33 @@ result with `CATALOG_VERSION = 2`; a cache written by an older build is discarde
 Choosing `Default` in the variant menu means **no variant**, so the model runs with Vibe's own `thinking` setting; every
 other menu entry is an explicit level.
 
+### Where each number comes from
+
+Every value below is read from the installed runtime, never hardcoded. Two sources, and neither is ACP:
+
+- **Context window** — `~/.vibe/model_catalog_cache.json`, `<cache-key>.payload.models[].max_context_length`. This is the
+  catalogue Vibe fetches for itself; the plugin only reads it (`src/model/limits.ts`). Independently corroborated in
+  `~/.vibe/logs/session/unified/.session-index.json` (`completion_catalogue`, `context_window`).
+- **Output limit** — Vibe publishes none. The catalogue's model entries carry `id`, `aliases`, `max_context_length`,
+  `parameters.reasoning` and `parameters.auto_compact_threshold` and no output field at all, so OpenCode's default
+  32 000 stands rather than a zero that would read as "no output".
+
+The values one pinned runtime reported on 2026-11-29 (`GET /api/model`, provider `vibe-agent`):
+
+| Model | Context | Output | Advertised levels (ascending) | Default resolves to |
+| --- | --- | --- | --- | --- |
+| `mistral-large-4-0` | 1 048 576 | 32 000 | `low`, `medium`, `high` | `high` |
+| `mistral-medium-latest` | 262 144 | 32 000 | `off`, `high` | `high` |
+| `zai-glm-5-3` | 1 048 576 | 32 000 | `low`, `high`, `max` | `max` |
+| `zai-glm-5-3-flash` | 1 048 576 | 32 000 | `low`, `high`, `max` | `max` |
+| `deepseek-v4-1-flash-1017` | 1 048 576 | 32 000 | `off`, `low`, `high`, `max` | `max` |
+
+**The default is the strongest advertised level, not the weakest.** `Default` in OpenCode's variant menu resolves to no
+variant at all, so the model's own `settings` run; discovery publishes `settings.thinking` as the last level Vibe
+advertises, which is Vibe's ascending order (`strongest()` in `src/catalog.ts`, covered by "Default resolves to the
+strongest level the model advertises" in `test/plugin.test.ts`). A model that advertises no levels gets no default
+rather than an invented one.
+
 ### Assigning Vibe models to OMO Slim agents
 
 Oh My OpenCode Slim reads per-preset agent overrides from `~/.config/opencode/oh-my-opencode-slim.json` under
@@ -284,7 +311,7 @@ one** — reusing a directory is not duplication, and nothing then needs syncing
 
 ```toml
 # ~/.vibe/config.toml — reuse OpenCode's store; no copies, no sync
-skill_paths = ["C:/Users/User/.config/opencode/skills"]
+skill_paths = ["<absolute path to .config/opencode/skills>"]
 ```
 
 The loads themselves come from what the agent is *told* to do. If a forwarded prompt or plugin says "load a skill when
@@ -392,5 +419,13 @@ bun test                      # scripted fake Vibe, real contained child, no mod
 bunx tsc --noEmit             # type check (TypeScript is fetched by bunx; it is not a dependency)
 ```
 
-`bun test` covers the deterministic acceptance criteria of SPEC §9 (A2, A3, A6, A7, A9, A10, A11, A12). The live
-criteria (A1, A4, A5, and the live halves of the others) have not been run; `docs/STATUS.md` tracks them.
+`bun test` covers the deterministic acceptance criteria of SPEC §9 (A2, A3, A6, A7, A9, A10, A11, A12). The live halves
+were run on 2026-11-29 against the owner's authenticated Vibe subscription: A1–A6 and A8–A12 pass, including OMO Slim
+with Vibe `fixer` and `explorer` workers; A7 stays a test gate (`docs/gates/LIVE.md`, `docs/STATUS.md`).
+
+## License
+
+MIT. The full text is in [LICENSE](LICENSE); [NOTICE](NOTICE) records the upstream attribution — the streaming adapter
+follows OpenCode's MIT-licensed `claude-agent` provider, and Mistral Vibe (Apache-2.0) is driven over ACP rather than
+vendored.
+

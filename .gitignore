@@ -7,3 +7,6 @@ dist/
 coverage/
 tmp/
 poc/step0/run-*/
+
+# Generated CodeGraph index (local tooling)
+.codegraph/
