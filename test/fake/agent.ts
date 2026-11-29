@@ -18,14 +18,17 @@
 //     "failAccount": true,            // _account/read answers an error
 //     "onCancel": "hang" | "answer",  // what a running prompt does when cancelled
 //     "stallInitializeMs": 50,        // delay the handshake (fence during startup)
+//     "modeSelectsModel": "m2",       // a mode write also selects this model
 //     "load": { "error": "…", "replay": [ step, ... ], "usageAfterReply": true },
 //     "turns": [[ step, ... ], ...]   // one step list per session/prompt, in order
 //   }
 //
 // Step shape:
 //   { "text": "..." } | { "thought": "..." }
-//   { "call": { "id": "c1", "tool": "read_file", "input": { "filePath": "a" } } }
+//   { "call": { "id": "c1", "tool": "read_file", "input": { "filePath": "a" },
+//               "status": "completed", "text": "ok", "rawOutput": { "output": "…" } } }
 //   { "update": { "id": "c1", "status": "completed", "text": "ok" } }
+//   { "profile": { "model": "m2", "mode": "auto-approve" } }  // unsolicited switch
 //   { "usage": { "promptTokens": 10, "completionTokens": 2 } }
 //   { "permission": { "id": "c1", "scope": ["outside_directory"] } }
 //   { "permissions": [{ "id": "c1" }, { "id": "c2" }] }   // concurrent asks
@@ -49,7 +52,16 @@ interface Ask {
 interface Step {
   readonly text?: string
   readonly thought?: string
-  readonly call?: { readonly id: string; readonly tool: string; readonly input?: unknown; readonly status?: string }
+  readonly call?: {
+    readonly id: string
+    readonly tool: string
+    readonly input?: unknown
+    readonly status?: string
+    /** Display content of the announcement, as a terminal-first tool call carries it. */
+    readonly text?: string
+    /** `rawOutput` of the announcement: a string, or a shell's stdout/stderr/output. */
+    readonly rawOutput?: unknown
+  }
   readonly update?: {
     readonly id: string
     readonly status?: string
@@ -57,6 +69,8 @@ interface Step {
     readonly error?: string
     readonly withInput?: { readonly tool: string; readonly input: unknown }
   }
+  /** An unsolicited profile switch: Vibe re-pushes the whole selector. */
+  readonly profile?: { readonly model?: string; readonly mode?: string }
   readonly usage?: Record<string, unknown>
   readonly permission?: Ask
   readonly permissions?: ReadonlyArray<Ask>
@@ -93,6 +107,8 @@ interface Script {
   readonly rejectMode?: boolean
   /** Log a mode write but keep the old value, so the effective value disagrees. */
   readonly stickyMode?: boolean
+  /** A mode write selects this model, as a profile switch on the mode does. */
+  readonly modeSelectsModel?: string
   /** Answer a config write with no `configOptions`, so its effect is unverified. */
   readonly omitConfigOptions?: boolean
   readonly turns?: ReadonlyArray<ReadonlyArray<Step>>
@@ -283,10 +299,26 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
           kind: "other",
           status: call.status ?? "in_progress",
           rawInput: call.input ?? {},
+          ...(call.text === undefined
+            ? {}
+            : { content: [{ type: "content", content: { type: "text", text: call.text } }] }),
+          ...(call.rawOutput === undefined ? {} : { rawOutput: call.rawOutput }),
           _meta: { tool_name: call.tool },
         },
         sessionId,
       )
+      continue
+    }
+    if (step.profile) {
+      const change = step.profile
+      if (change.model !== undefined) {
+        currentModel = change.model
+        currentThinking = models.find((model) => model.id === change.model)?.thinking?.[0]
+      }
+      if (change.mode !== undefined) currentMode = change.mode
+      // Vibe re-pushes the whole selector when its own agent changes, on its own
+      // initiative: no reply is pending, so the client must notice the conflict.
+      update({ sessionUpdate: "config_option_update", configOptions: configOptions() }, sessionId)
       continue
     }
     if (step.update) {
@@ -479,6 +511,12 @@ async function handle(line: string): Promise<void> {
           return
         }
         if (!script.stickyMode) currentMode = value
+        // A profile carries its own model, so switching the mode re-selects one:
+        // the reply's full snapshot is what a client must verify.
+        if (script.modeSelectsModel !== undefined) {
+          currentModel = script.modeSelectsModel
+          currentThinking = models.find((model) => model.id === currentModel)?.thinking?.[0]
+        }
       }
       send({ id, result: script.omitConfigOptions === true ? {} : { configOptions: configOptions() } })
       return

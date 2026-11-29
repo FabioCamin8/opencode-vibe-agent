@@ -179,16 +179,42 @@ describe("A6 persistence", () => {
     await h.dispose()
   })
 
-  test("a mapping that cannot be stored fails the turn instead of vanishing", async () => {
+  test("a mapping that cannot be stored fails the turn and leaves nothing to resume", async () => {
     const storage = new MemoryStorage()
     storage.failWrites = true
     const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { storage })
     const first = await h.settle({ prompt: userPrompt("one") })
     expect(String((first.error as Error).message)).toContain("was not stored")
+    // The stored mapping was invalidated, so a restart cannot resume a session
+    // whose delivery count it never learned.
+    expect(storage.values.has(STORAGE_SESSION + "session-1")).toBe(false)
     // The session itself is intact: the next turn reuses it in this process.
     storage.failWrites = false
     const second = await driveTurn(h.sessions, { prompt: conversation("one", "two") })
     expect(text(second)).toBe("b")
+    expect(h.storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ seen: { count: 2 } })
+    await h.dispose()
+  })
+
+  test("a write and its invalidation both failing reports resume as unsafe", async () => {
+    const storage = new MemoryStorage()
+    storage.failWrites = true
+    storage.failRemoves = true
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { storage })
+    const first = await h.settle({ prompt: userPrompt("one") })
+    const message = String((first.error as Error).message)
+    expect(message).toContain("could not be stored")
+    expect(message).toContain("automatic resume is unsafe")
+    expect(message).toContain("fresh OpenCode session")
+    // Nothing is trusted from disk afterwards: the next turn opens a new Vibe
+    // session seeded once instead of loading one with a stale delivery count.
+    storage.failWrites = false
+    storage.failRemoves = false
+    const second = await driveTurn(h.sessions, { prompt: conversation("one", "two") })
+    expect(text(second)).toBe("b")
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(0)
+    expect(occurrences(h.prompts()[1]!, "<user>")).toBe(2)
     expect(h.storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ seen: { count: 2 } })
     await h.dispose()
   })
@@ -297,6 +323,46 @@ describe("A9 streaming and usage", () => {
     await h.dispose()
   })
 
+  test("a call whose first sight is already terminal keeps its result", async () => {
+    const h = harness({
+      turns: [
+        [
+          // Vibe announces a finished call as one update: `_effect_start` carries the
+          // terminal status, its display content and its raw output
+          // (`vibe/acp/session_updates.py:335-347`).
+          {
+            call: {
+              id: "c1",
+              tool: "read_file",
+              input: { filePath: "a.txt" },
+              status: "completed",
+              text: "the contents",
+            },
+          },
+          // A shell's terminal content is empty; its transcript is only in rawOutput.
+          {
+            call: {
+              id: "c2",
+              tool: "bash",
+              input: { command: "ls" },
+              status: "completed",
+              rawOutput: { stdout: "", stderr: "", output: "a.txt\nb.txt", truncated: false },
+            },
+          },
+          { call: { id: "c3", tool: "bash", input: { command: "false" }, status: "failed" } },
+        ],
+      ],
+    })
+    const result = await driveTurn(h.sessions, { prompt: userPrompt("go") })
+    expect(toolCalls(result).map((part) => part.toolCallId)).toEqual(["c1", "c2", "c3"])
+    const results = toolResults(result)
+    expect(results).toHaveLength(3)
+    expect(results[0]).toMatchObject({ toolCallId: "c1", result: "the contents", isError: false })
+    expect(results[1]).toMatchObject({ toolCallId: "c2", result: "a.txt\nb.txt", isError: false })
+    expect(results[2]).toMatchObject({ toolCallId: "c3", isError: true })
+    await h.dispose()
+  })
+
   test("per-turn usage is the difference from the baseline", async () => {
     const h = harness({
       usages: [
@@ -360,6 +426,9 @@ describe("A9 streaming and usage", () => {
     abort.abort()
     const cancelled = await first
     expect(finish(cancelled.parts)?.finishReason.raw).toBe("cancelled")
+    // A cancelled turn ends the way a clean stop does, not as `other`, which the
+    // host reads as an unknown finish reason and reports as a provider failure.
+    expect(finish(cancelled.parts)?.finishReason.unified).toBe("stop")
     // The child was kept, so this is a later turn on the same Vibe session.
     const second = await driveTurn(h.sessions, { prompt: conversation("one", "two") })
     expect(finish(second)!.usage.inputTokens.total).toBe(40)
@@ -483,6 +552,54 @@ describe("session control", () => {
     const result = await h.settle({ prompt: userPrompt("one") })
     expect(String((result.error as Error).message)).toContain("reports the effective mode option as unknown")
     expect(h.prompts()).toHaveLength(0)
+    await h.dispose()
+  })
+
+  test("a mode reply that reports another model refuses the request", async () => {
+    // The mode write lands last, and a profile carries its own model: the reply
+    // confirms the mode while the model the user chose is no longer in force.
+    // `ask` differs from Vibe's own default mode, so the write does happen.
+    const h = harness({
+      models: [
+        { id: "test-model", name: "Test", thinking: ["low"] },
+        { id: "other", name: "Other", thinking: ["low"] },
+      ],
+      modeSelectsModel: "other",
+      turns: [[{ text: "a" }]],
+    })
+    const result = await h.settle({ prompt: userPrompt("one"), mode: "ask" })
+    expect(String((result.error as Error).message)).toContain("final settings report the effective model option")
+    expect(String((result.error as Error).message)).toContain('"other"')
+    // Nothing was dispatched on a setting the user did not choose.
+    expect(h.prompts()).toHaveLength(0)
+    // The session's settings are unknown, so the child was retired.
+    expect(h.entries("start")).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("an unsolicited profile switch is re-applied on the next turn, and the gate re-read", async () => {
+    const h = harness({
+      models: [
+        { id: "test-model", name: "Test", thinking: ["low"] },
+        { id: "other", name: "Other", thinking: ["low"] },
+      ],
+      turns: [
+        // Vibe moves itself off this provider's selection while the turn runs.
+        [{ text: "a" }, { profile: { model: "other", mode: "auto-approve" } }],
+        [{ text: "b" }],
+      ],
+    })
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(1)
+
+    await driveTurn(h.sessions, { prompt: conversation("one", "two") })
+    // The snapshot, not the old cache, decided what had to be written again: the
+    // first turn also wrote `ask`, so the pair is the re-application.
+    expect(writes(h, "model")).toEqual(["test-model"])
+    expect(writes(h, "mode")).toEqual(["ask", "ask"])
+    // The effective model may have changed under the attestation, so it is re-read.
+    expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(2)
+    expect(h.entries("recv").filter((entry) => entry.method === "_identity/read")).toHaveLength(2)
     await h.dispose()
   })
 

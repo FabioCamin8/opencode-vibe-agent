@@ -30,8 +30,10 @@ export interface LogEntry {
 
 export class MemoryStorage implements SessionStore {
   readonly values = new Map<string, unknown>()
-  /** Set to make every write fail, as a storage domain that is unavailable does. */
+  /** Set to make every write fail, as a storage domain that rejects writes does. */
   failWrites = false
+  /** Set to make the invalidation of a write that failed fail as well. */
+  failRemoves = false
   async get(key: string): Promise<unknown> {
     return this.values.get(key)
   }
@@ -40,7 +42,7 @@ export class MemoryStorage implements SessionStore {
     this.values.set(key, value)
   }
   async remove(key: string): Promise<void> {
-    if (this.failWrites) throw new Error("the storage domain is unavailable")
+    if (this.failRemoves) throw new Error("the storage domain is unavailable")
     this.values.delete(key)
   }
 }
@@ -185,6 +187,11 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
       .filter((line) => line.trim().length > 0)
       .map((line) => JSON.parse(line) as LogEntry)
 
+  // A host that is alive for the whole turn. The plugin's shutdown paths poll with
+  // unref'd timers so a process exit is never delayed, and a test that outlives
+  // every other handle would never see those polls advance: this is the handle.
+  const host = setInterval(() => {}, 1_000)
+
   return {
     dir,
     cwd,
@@ -204,7 +211,10 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     },
     drive: async (drive) => driveTurn(sessions, { ...drive, directory: drive.directory ?? cwd }),
     settle: (drive) => settleTurn(sessions, { ...drive, directory: drive.directory ?? cwd }),
-    dispose: () => sessions.dispose(),
+    dispose: async () => {
+      await sessions.dispose()
+      clearInterval(host)
+    },
   }
 }
 

@@ -36,6 +36,8 @@ describe("A10 cancellation", () => {
     const result = await turn
     expect(text(result.parts)).not.toContain("late")
     expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
+    // A cancelled turn is a normal stop for the host, not `other`.
+    expect(finish(result.parts)?.finishReason.unified).toBe("stop")
     expect(h.entries("cancel")).toHaveLength(1)
     // The session id survives, so the next turn can reopen it.
     expect(h.storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ vibeSessionId: "sess-1" })
@@ -58,6 +60,7 @@ describe("A10 cancellation", () => {
     const result = await first
     expect(result.error).toBeUndefined()
     expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
+    expect(finish(result.parts)?.finishReason.unified).toBe("stop")
     expect(h.events.some((entry) => entry.event === "session.retired" && entry.data?.reason === "setup")).toBe(true)
     await waitFor(() => (running() === 0 ? true : undefined))
     // Nothing was delivered, so the next turn starts a session of its own.
@@ -158,6 +161,7 @@ describe("A10 cancellation", () => {
     const result = await turn
     expect(result.error).toBeUndefined()
     expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
+    expect(finish(result.parts)?.finishReason.unified).toBe("stop")
     expect(h.entries("permission-answer").at(-1)?.answer).toEqual({ outcome: { outcome: "cancelled" } })
     await h.dispose()
   })
@@ -166,10 +170,84 @@ describe("A10 cancellation", () => {
     const h = harness({ turns: [[{ failPrompt: "the model answered an error" }], [{ text: "again" }]] })
     const first = await h.settle({ prompt: userPrompt("one") })
     expect(String((first.error as Error).message)).toContain("the model answered an error")
+    // A real failure is not a normal stop: only a fenced turn is, so nothing about
+    // this one is hidden behind a clean finish.
+    expect(finish(first.parts)?.finishReason.unified).toBe("other")
     // The child stays for the next turn, which reuses the same ACP session.
     const second = await driveTurn(h.sessions, { prompt: conversation("one", "two") })
     expect(text(second)).toBe("again")
     expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test.skipIf(!WINDOWS)("an abort during a held retirement never spawns the replacement", async () => {
+    // The old tree's job cannot report itself empty until the test says so, so the
+    // lineage restart is still retiring it when the abort arrives — a state in
+    // which the entry has no child, so a spawn here would start one for a turn
+    // nobody is left to use. The fake's `start` log is the proof it does not.
+    let members = 1
+    const job = {
+      active: () => members,
+      terminate: () => {},
+      close: () => {},
+    }
+    const h = harness(
+      { turns: [[{ text: "first" }], [{ text: "second" }]] },
+      { contain: () => job, cancelSettleMs: 100 },
+    )
+    await driveTurn(h.sessions, { prompt: conversation("original") })
+    const abort = new AbortController()
+    // An edited history is a lineage restart: the old child is retired first.
+    const restarted = settleTurn(h.sessions, { prompt: conversation("edited"), signal: abort.signal })
+    const queued = settleTurn(h.sessions, { prompt: userPrompt("queued"), signal: abort.signal })
+    await waitFor(() => (h.events.some((entry) => entry.event === "session.restarted") ? true : undefined))
+    abort.abort()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    // Released only after the abort: the retirement confirms into a fenced turn.
+    members = 0
+    const [restart, next] = await Promise.all([restarted, queued])
+    expect(restart.error).toBeUndefined()
+    expect(finish(restart.parts)?.finishReason.raw).toBe("cancelled")
+    // The queued turn observes the same abort instead of waiting on the new child.
+    expect(next.error).toBeUndefined()
+    expect(finish(next.parts)?.finishReason.raw).toBe("aborted before start")
+    // One child in the whole test: the replacement was never spawned.
+    expect(h.entries("start")).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test.skipIf(!WINDOWS)("a replacement is refused while the old tree cannot be confirmed gone", async () => {
+    // `active()` answering `undefined` is a job whose emptiness cannot be proven, so
+    // the teardown ends unconfirmed and the entry has to keep that outcome.
+    let members: number | undefined
+    const job = {
+      active: () => members,
+      terminate: () => {},
+      close: () => {},
+    }
+    const h = harness(
+      { turns: [[{ text: "partial" }, { afterMs: 5_000 }], [{ text: "recovered" }]] },
+      { contain: () => job, cancelSettleMs: 500 },
+    )
+    const abort = new AbortController()
+    const first = settleTurn(h.sessions, { prompt: userPrompt("one"), signal: abort.signal })
+    await waitFor(() => (h.entries("recv").some((entry) => entry.method === "session/prompt") ? true : undefined))
+    abort.abort()
+    await first
+    expect(h.events.some((entry) => entry.event === "teardown.unconfirmed")).toBe(true)
+
+    // No replacement starts beside a tree nobody proved gone, and the error says so.
+    const refused = await settleTurn(h.sessions, { prompt: conversation("one", "two") })
+    expect(String((refused.error as Error).message)).toContain("could not be confirmed gone")
+    expect(h.entries("start")).toHaveLength(1)
+
+    // Once the membership can be read, the retry confirms the old teardown.
+    members = 0
+    const third = await settleTurn(h.sessions, { prompt: conversation("one", "two") })
+    expect(third.error).toBeUndefined()
+    expect(text(third.parts)).toBe("recovered")
+    expect(h.entries("start")).toHaveLength(2)
+    expect(h.events.some((entry) => entry.event === "teardown.confirmed")).toBe(true)
     await h.dispose()
   })
 })

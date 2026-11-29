@@ -144,6 +144,12 @@ interface Entry {
   child?: AcpClient
   /** The retirement of the child this entry last owned, joined before a respawn. */
   closing?: Promise<void>
+  /**
+   * A retirement whose tree could not be confirmed gone (§3.5). Nothing new starts
+   * beside it: the next turn retries the teardown and refuses while it still cannot
+   * be proven.
+   */
+  unconfirmed?: { readonly client: AcpClient; readonly note: string }
   /** The persistent ACP session, reopened with `session/load` after a restart. */
   vibeSessionId?: string
   seen?: Seen
@@ -202,6 +208,11 @@ export class Refused extends Error {
     super(message)
     this.name = "Refused"
   }
+}
+
+/** The one refusal of a turn the fence already stopped. */
+function cancelled(): Refused {
+  return new Refused("vibe-agent: the request was cancelled")
 }
 
 const SUBSCRIPTION_PLAN = "chat"
@@ -369,7 +380,7 @@ export class Sessions {
     // Checked after the restore, so a request aborted while the mapping was being
     // read never spawns a child and never leaves one to join.
     if (input.signal.aborted) {
-      input.emit({ type: "finish", reason: "other", raw: "aborted before start" })
+      input.emit({ type: "finish", reason: "stop", raw: "aborted before start" })
       return
     }
     // Lineage (§3.4): a request that does not extend what was delivered starts a
@@ -433,19 +444,38 @@ export class Sessions {
 
   /**
    * Stores the delivered count and hash (§3.1). The in-memory value moves even when
-   * the write fails, so this process stays consistent; a stale stored value only
-   * makes the next restart restart the session, which is the conservative path.
+   * the write fails, so this process stays consistent. What storage still holds is
+   * then tried for removal: a mapping that disagrees with what Vibe was delivered
+   * would make the next restart resend messages the loaded session already has, so
+   * a fresh session is the only safe outcome, and a removal that fails as well is
+   * reported as such.
    */
   private async persist(entry: Entry, seen: Seen): Promise<Error | undefined> {
     if (entry.vibeSessionId === undefined) return undefined
     entry.seen = seen
+    const key = STORAGE_SESSION + entry.sessionID
     try {
-      await this.options.store.set(STORAGE_SESSION + entry.sessionID, { vibeSessionId: entry.vibeSessionId, seen } as never)
+      await this.options.store.set(key, { vibeSessionId: entry.vibeSessionId, seen } as never)
       return undefined
     } catch (error) {
+      try {
+        await this.options.store.remove(key)
+      } catch (removal) {
+        // Neither the write nor its invalidation holds: a restart could resume a
+        // session with a stale delivery count, so this one is dropped here too.
+        entry.vibeSessionId = undefined
+        entry.seen = undefined
+        return new Error(
+          `vibe-agent: the session mapping for this OpenCode session could not be stored ` +
+            `(${sanitize(error, 200)}) or invalidated (${sanitize(removal, 200)}), so automatic resume is unsafe: ` +
+            "start a fresh OpenCode session to continue, and treat this one as finished",
+          { cause: error },
+        )
+      }
       return new Error(
         `vibe-agent: the session mapping for this OpenCode session was not stored ` +
-          `(${sanitize(error, 300)}), so the next plugin restart restarts the Vibe session`,
+          `(${sanitize(error, 300)}), so the next plugin restart starts a fresh Vibe session instead of resuming ` +
+          "this one",
         { cause: error },
       )
     }
@@ -462,9 +492,12 @@ export class Sessions {
       // A lineage restart begins on a child of its own: the old Vibe session's
       // child is retired before the seeded session opens (§3.4).
       if (plan.restart) await this.restart(entry)
-      const client = await this.connection(entry)
+      // The abort may have arrived while that lineage teardown held the turn: an
+      // aborted turn never spawns, so the wait is followed by a fresh check.
+      if (live.fenced.value) throw cancelled()
+      const client = await this.connection(entry, live)
       const opened = await this.open(client, entry, live)
-      const options = await this.control(client, entry, live, opened, input)
+      const options = await this.control(client, entry, live, input)
       await this.allowance(client, entry, live, input.model, options)
       if (live.fenced.value) return
       if (plan.restart) live.emit({ type: "text", text: NOTICE })
@@ -489,7 +522,7 @@ export class Sessions {
       )
       const raced = await Promise.race([
         settle,
-        live.abandoned.then(() => ({ ok: false as const, error: new Refused("vibe-agent: the request was cancelled") })),
+        live.abandoned.then(() => ({ ok: false as const, error: cancelled() })),
       ])
       if (raced.ok) response = raced.value
       else throw raced.error
@@ -506,13 +539,16 @@ export class Sessions {
       const cumulative = countsFromResponse(response?.usage) ?? live.usage
       const usage = turnUsage(cumulative, entry.baseline) ?? EMPTY_USAGE
       if (cumulative !== undefined) entry.baseline = cumulative
-      if (live.fenced.value) this.stopped(live, "cancelled")
-      else if (failure !== undefined || stored !== undefined) this.stopped(live, "failed")
-      else if (response !== undefined) this.finish(live, usage, response)
       // A fenced turn is not over until its cancellation path has decided whether
       // the child is kept: otherwise the next turn on this session could start
       // while the retirement is in flight and reuse a child being terminated.
       if (live.stop) await live.stop
+      // The finish is emitted from the state the turn ended in: a fence that raced
+      // the closing path still reports a normal stop, never `other`, which OpenCode
+      // reads as an unknown finish reason and reports as a provider failure.
+      if (live.fenced.value) this.stopped(live, "cancelled")
+      else if (failure !== undefined || stored !== undefined) this.stopped(live, "failed")
+      else if (response !== undefined) this.finish(live, usage, response)
       failure ??= stored
     }
     if (live.fenced.value) return
@@ -522,10 +558,15 @@ export class Sessions {
   // -------------------------------------------------------------- connection
 
   /** Spawns the child on first use and keeps it for later turns (§3.1). */
-  private async connection(entry: Entry): Promise<AcpClient> {
+  private async connection(entry: Entry, live: Live): Promise<AcpClient> {
     // A retirement still in flight owns the old tree: no child starts before it is
     // gone, and the reopened session is loaded in the new one (§3.5).
     if (entry.closing) await entry.closing
+    await this.reap(entry)
+    // Both waits above can hold the turn for a while, and a fenced entry has no
+    // child: without this check the replacement would spawn and wait on a handshake
+    // for a turn nobody is waiting for. Nothing starts or is reused past a fence.
+    if (live.fenced.value) throw cancelled()
     const existing = entry.child
     if (existing) return existing
     const launcher = this.options.launcher
@@ -581,7 +622,7 @@ export class Sessions {
       entry.options = loaded.configOptions ?? []
       return { ...loaded, sessionId }
     } catch (error) {
-      if (live.fenced.value) throw new Refused("vibe-agent: the request was cancelled")
+      if (live.fenced.value) throw cancelled()
       throw loadFailure(sessionId, error)
     } finally {
       entry.loading = false
@@ -612,29 +653,45 @@ export class Sessions {
 
   /**
    * model, then thinking, then mode — each only when the effective value differs,
-   * and each verified against the answer Vibe returns (§3.2). Any doubt about what
-   * the session now holds retires the child and drops the cached options, so the
-   * next turn re-applies every setting from scratch instead of trusting half a
+   * and each verified against the answer Vibe returns (§3.2). The last full
+   * snapshot is then verified as a whole, because a later write can carry an
+   * earlier one away (a mode switch re-selects a profile's model). Any doubt about
+   * what the session now holds retires the child and drops the cached options, so
+   * the next turn re-applies every setting from scratch instead of trusting half a
    * sequence.
    */
-  private async control(
-    client: AcpClient,
-    entry: Entry,
-    live: Live,
-    opened: SessionResponse,
-    input: RunInput,
-  ): Promise<ReadonlyArray<ConfigOption>> {
+  private async control(client: AcpClient, entry: Entry, live: Live, input: RunInput): Promise<ReadonlyArray<ConfigOption>> {
     try {
-      let current = opened.configOptions ?? []
+      let current = entry.options ?? []
       current = await this.select(client, entry, live, current, "model", input.model)
       if (input.thinking !== undefined) {
         current = await this.select(client, entry, live, current, "thinking", input.thinking)
       }
-      return await this.select(client, entry, live, current, "mode", parseMode(input.mode))
+      current = await this.select(client, entry, live, current, "mode", parseMode(input.mode))
+      this.verify(current, input)
+      return current
     } catch (error) {
       entry.options = undefined
       await this.retire(entry, "immediate")
       throw error
+    }
+  }
+
+  /** The whole effective snapshot, checked against what the turn asked for (§3.2). */
+  private verify(options: ReadonlyArray<ConfigOption>, input: RunInput): void {
+    const wanted: Array<readonly [string, string]> = [
+      ["model", input.model],
+      ["mode", parseMode(input.mode)],
+    ]
+    if (input.thinking !== undefined) wanted.push(["thinking", input.thinking])
+    for (const [configId, value] of wanted) {
+      const effective = option(options, configId)?.currentValue
+      if (effective === value) continue
+      throw new Refused(
+        `vibe-agent: Vibe's final settings report the effective ${configId} option as ` +
+          `${typeof effective === "string" ? `"${effective}"` : "unknown"} instead of "${value}", so the request ` +
+          "is refused rather than run on a setting the user did not choose.",
+      )
     }
   }
 
@@ -647,12 +704,12 @@ export class Sessions {
     value: string,
   ): Promise<ReadonlyArray<ConfigOption>> {
     if (option(options, configId)?.currentValue === value) return options
-    if (live.fenced.value) throw new Refused("vibe-agent: the request was cancelled")
+    if (live.fenced.value) throw cancelled()
     let response
     try {
       response = await client.setConfigOption(entry.vibeSessionId ?? "", configId, value)
     } catch (error) {
-      if (live.fenced.value) throw new Refused("vibe-agent: the request was cancelled")
+      if (live.fenced.value) throw cancelled()
       throw new Refused(
         `vibe-agent: Vibe rejected the ${configId} option "${value}", so the request is refused ` +
           `(${sanitize(error, 300)})`,
@@ -693,7 +750,7 @@ export class Sessions {
       requireIdentity(await client.readIdentity(sessionId))
       decideAllowance(await client.readAccount(sessionId))
     } catch (error) {
-      if (live.fenced.value) throw new Refused("vibe-agent: the request was cancelled")
+      if (live.fenced.value) throw cancelled()
       if (error instanceof Refused) throw error
       throw new Refused(`vibe-agent: the credential check failed, so the request is refused (${sanitize(error, 400)})`)
     }
@@ -719,6 +776,24 @@ export class Sessions {
       return
     }
     if (entry.loading) return
+    if (update.sessionUpdate === "config_option_update") {
+      // An unsolicited profile switch: Vibe re-pushes the whole selector when its
+      // own agent changes, with no request pending (`vibe/acp/agent.py:748-757,1813-1821`).
+      // A snapshot that differs from what the open session holds becomes the cache,
+      // so the next turn re-applies what the user asked for, and the account
+      // attestation is dropped when the active model moved with it (§3.2, §5).
+      const options = update.configOptions
+      if (!Array.isArray(options)) return
+      const current = entry.options
+      if (current === undefined) return
+      const pushed = options as ReadonlyArray<ConfigOption>
+      if (sameOptions(pushed, current)) return
+      if (option(pushed, "model")?.currentValue !== option(current, "model")?.currentValue) {
+        entry.checkedModel = undefined
+      }
+      entry.options = pushed
+      return
+    }
     if (!live || live.fenced.value) return
     switch (update.sessionUpdate) {
       case "agent_message_chunk": {
@@ -745,7 +820,8 @@ export class Sessions {
    * One call's whole life: the `tool-call` part the first time it is announced, the
    * `tool-result` part when it reaches a terminal state, each exactly once. An
    * update that arrives before its announcement carries the call instead, so
-   * nothing is lost and nothing is emitted twice.
+   * nothing is lost and nothing is emitted twice, and a call whose first sight is
+   * already terminal still reports its result.
    */
   private track(live: Live, update: Record<string, unknown>): void {
     const id = typeof update.toolCallId === "string" ? update.toolCallId : undefined
@@ -760,7 +836,6 @@ export class Sessions {
       call = { id, tool, rawInput, consumed: false, settled: false }
       live.calls.set(id, call)
       live.emit({ type: "tool-call", id, tool, input: rawInput })
-      return
     }
     const status = typeof update.status === "string" ? update.status : undefined
     if (call.settled || (status !== "completed" && status !== "failed")) return
@@ -788,10 +863,18 @@ export class Sessions {
     live.emit({ type: "finish", reason: finishReason(response.stopReason), raw: response.stopReason })
   }
 
-  private stopped(live: Live, reason: string): void {
+  /**
+   * The finish of a turn that never answered a prompt. A cancelled one ended the
+   * way a stop does — `stop` is the reason the host treats as a clean end, while
+   * `other` becomes `unknown` and is reported as invalid output
+   * (`core/src/aisdk.ts:895-897`, `core/src/session/runner/step.ts:212-222`) — and a
+   * failed one stays `other` because its error is thrown separately and must not be
+   * hidden behind a normal stop.
+   */
+  private stopped(live: Live, reason: "cancelled" | "failed"): void {
     if (live.finished.value) return
     live.finished.value = true
-    live.emit({ type: "finish", reason: "other", raw: reason })
+    live.emit({ type: "finish", reason: reason === "cancelled" ? "stop" : "other", raw: reason })
   }
 
   // --------------------------------------------------------------- permissions
@@ -932,13 +1015,43 @@ export class Sessions {
   }
 
   private async closing(entry: Entry, client: AcpClient, mode: Mode): Promise<void> {
+    let note: string
     try {
       if (mode === "immediate") client.terminate()
       const teardown: Teardown = await client.close()
-      if (!teardown.confirmed) this.note("teardown.unconfirmed", { sessionID: entry.sessionID, note: teardown.note })
+      if (teardown.confirmed) {
+        entry.unconfirmed = undefined
+        return
+      }
+      note = teardown.note ?? "the teardown reported no confirmation"
     } catch {
-      this.note("teardown.unconfirmed", { sessionID: entry.sessionID, note: "the close call threw" })
+      note = "the close call threw"
     }
+    // The tree was not proven gone, so the entry keeps the outcome: a replacement
+    // must not start beside it (§3.5), and the next attempt retries the teardown.
+    entry.unconfirmed = { client, note }
+    this.note("teardown.unconfirmed", { sessionID: entry.sessionID, note })
+  }
+
+  /**
+   * Retries a retirement that could not be confirmed before anything new starts.
+   * While the old tree still cannot be proven gone the replacement is refused with
+   * the reason; the outcome stays on the entry, so a later turn tries again.
+   */
+  private async reap(entry: Entry): Promise<void> {
+    const pending = entry.unconfirmed
+    if (!pending) return
+    const teardown = await pending.client.close().catch(() => undefined)
+    if (teardown?.confirmed === true) {
+      entry.unconfirmed = undefined
+      this.note("teardown.confirmed", { sessionID: entry.sessionID })
+      return
+    }
+    throw new Refused(
+      `vibe-agent: the previous Vibe child for this OpenCode session could not be confirmed gone ` +
+        `(${pending.note}), so no replacement is started beside it. Close whatever it left running and retry; ` +
+        "the next attempt retries the teardown.",
+    )
   }
 }
 
@@ -947,6 +1060,12 @@ type Mode = "graceful" | "immediate"
 
 function option(options: ReadonlyArray<ConfigOption>, id: string): ConfigOption | undefined {
   return options.find((candidate) => candidate.id === id)
+}
+
+/** Whether two snapshots hold the same settings, by id and effective value. */
+function sameOptions(left: ReadonlyArray<ConfigOption>, right: ReadonlyArray<ConfigOption>): boolean {
+  if (left.length !== right.length) return false
+  return left.every((value) => right.some((other) => other.id === value.id && other.currentValue === value.currentValue))
 }
 
 function contentOf(update: Record<string, unknown>): string | undefined {
@@ -966,6 +1085,13 @@ function resultText(update: Record<string, unknown>, failure: boolean): string {
     .map((block) => (block as { content?: { text?: unknown } }).content?.text)
     .filter((text): text is string => typeof text === "string")
   if (typeof update.rawOutput === "string") parts.push(update.rawOutput)
+  if (parts.length === 0) {
+    // A shell's terminal update carries its transcript in `rawOutput.output`, and a
+    // call whose first sight is already terminal has no display block at all
+    // (`vibe/app_server/_effect_models.py:23-37`), so its result is not a placeholder.
+    const output = (update.rawOutput as { output?: unknown } | undefined)?.output
+    if (typeof output === "string") parts.push(output)
+  }
   const text = parts.join("\n").trim()
   if (text.length === 0) return failure ? "The call failed." : "The call completed."
   return text.length > 100_000 ? `${text.slice(0, 100_000)}…` : text

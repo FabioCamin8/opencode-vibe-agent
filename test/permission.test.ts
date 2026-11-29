@@ -12,6 +12,7 @@ import {
   allowing,
   denying,
   driveTurn,
+  finish,
   harness,
   rejecting,
   userPrompt,
@@ -245,9 +246,13 @@ describe("the relay end to end", () => {
 
   test("a plain rejection answers the reject option and fences the step", async () => {
     const h = harness({ turns: [[askCall, askPermission, { afterMs: 5_000 }, { text: "done" }]] }, { assert: rejecting, cancelSettleMs: 300 })
-    await driveTurn(h.sessions, { prompt: userPrompt("run the tests") }).catch(() => undefined)
+    const result = await h.settle({ prompt: userPrompt("run the tests") })
     expect(answered(h, "c1")).toBe("reject_once")
     expect(h.events.some((entry) => entry.event === "turn.fenced")).toBe(true)
+    // A decision the user just made is a normal stop for the host, not an unknown
+    // finish reason it reports as a provider failure.
+    expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
+    expect(finish(result.parts)?.finishReason.unified).toBe("stop")
     await h.dispose()
   })
 
