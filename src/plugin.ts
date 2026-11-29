@@ -1,4 +1,4 @@
-// The OpenCode V2 plugin entry (SPEC §3.7, §5).
+// The OpenCode V2 plugin entry (SPEC §3.7, §3.8, §5).
 //
 // Authored against the public *Effect* plugin entry, because that is where the
 // interruptible permission assertion lives: `ctx.permission.assert` returns an
@@ -15,6 +15,7 @@
 // OpenCode's own approval prompt. The plugin neither suppresses that prompt nor
 // evaluates rules itself.
 
+import { randomUUID } from "node:crypto"
 import { Model, Plugin, Provider } from "@opencode/plugin/effect"
 import { Effect, Stream } from "effect"
 import {
@@ -26,6 +27,7 @@ import {
   PROVIDER_ID,
   PROVIDER_NAME,
   PROVIDER_PACKAGE,
+  ROUTE_HEADER,
   STORAGE_CATALOG,
 } from "./config.ts"
 import { Sessions, type DirectorySource, type SessionStore } from "./acp/sessions.ts"
@@ -33,6 +35,7 @@ import { discover, strongest, type CatalogModel } from "./catalog.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { readLimits } from "./model/limits.ts"
 import { locate } from "./runtime/locate.ts"
+import { register, retire } from "./runtime/router.ts"
 
 const PROVIDER = Provider.ID.make(PROVIDER_ID)
 
@@ -75,6 +78,9 @@ export default Plugin.define({
             .get({ sessionID } as unknown as Parameters<typeof ctx.session.get>[0])
             .pipe(Effect.map((session) => sessionDirectory(session, sessionID))),
         )
+      // This activation's identity. It is what the `model.request` hook writes, so
+      // a cached language model resolves this runtime and never a disposed one.
+      const generation = randomUUID()
       const sessions = new Sessions({
         launcher: { binary, ...(args ? { args } : {}), env },
         store,
@@ -88,6 +94,19 @@ export default Plugin.define({
         assert: (input) =>
           ctx.permission.assert(input as unknown as Parameters<typeof ctx.permission.assert>[0]),
       })
+      register(generation, sessions)
+      // Registered here, before anything else can fail: an activation that dies
+      // during the rest of setup must not leave its runtime in the router.
+      const discovery = new AbortController()
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(async () => {
+          discovery.abort()
+          // Before the runtime goes: a request that arrives between these two lines
+          // must route nowhere rather than to a runtime that is being disposed.
+          retire(generation, sessions)
+          await sessions.dispose()
+        }),
+      )
 
       const cached = yield* Effect.promise(() => readCache(ctx))
       let catalog: CatalogModel[] = [...(cached?.models ?? [])]
@@ -107,15 +126,15 @@ export default Plugin.define({
         "sdk",
         (event) => {
           if (event.package !== PACKAGE_NAME) return Effect.void
-          event.sdk = { languageModel: (modelID: string) => new VibeLanguageModel(modelID, { sessions }) }
+          event.sdk = { languageModel: (modelID: string) => new VibeLanguageModel(modelID) }
           return Effect.void
         },
         { providerID: PROVIDER_ID },
       )
 
-      // The public handoff: the kind and the effective agent travel as
-      // provider-scoped headers. The session id is core's own (§3.3).
-      yield* ctx.session.hook("model.request", modelRequest(), { providerID: PROVIDER_ID })
+      // The public handoff: the kind, the effective agent and this generation's id
+      // travel as provider-scoped headers. The session id is core's own (§3.3).
+      yield* ctx.session.hook("model.request", modelRequest(generation), { providerID: PROVIDER_ID })
 
       // Vibe's own runtime owns retries; replaying a whole turn here could repeat
       // an effect whose result never arrived (§3.5).
@@ -137,8 +156,7 @@ export default Plugin.define({
       )
 
       // A refresh that starts after teardown must not spawn a child, so the
-      // controller is aborted by the finalizer below (which also joins it).
-      const discovery = new AbortController()
+      // controller is aborted by the finalizer above (which also joins it).
       const refresh = Effect.gen(function* () {
         if (!binary) return
         const discovered = yield* Effect.promise(() =>
@@ -159,26 +177,22 @@ export default Plugin.define({
       // Only a missing or stale cache is refreshed; a fresh one is served as is.
       if (!cached || Date.now() - cached.fetched > CATALOG_TTL_MS) yield* Effect.forkScoped(refresh)
 
-      yield* Effect.addFinalizer(() =>
-        Effect.promise(async () => {
-          discovery.abort()
-          await sessions.dispose()
-        }),
-      )
     }).pipe(Effect.orDie),
 })
 
 /**
  * The `model.request` handoff (SPEC §3.3): the request kind, so a title,
- * compaction or generate request can be refused with a clear error, and the
- * effective agent, which the permission relay asserts with. Nothing else is
- * carried and nothing is stored: the session id is core's own header.
+ * compaction or generate request can be refused with a clear error, the effective
+ * agent, which the permission relay asserts with, and the live generation, which is
+ * what a cached language model routes by. Nothing else is carried and nothing is
+ * stored: the session id is core's own header.
  */
-export function modelRequest(): (event: ModelRequestEvent) => Effect.Effect<void> {
+export function modelRequest(generation: string): (event: ModelRequestEvent) => Effect.Effect<void> {
   return (event) =>
     Effect.sync(() => {
       event.headers[KIND_HEADER] = event.kind
       event.headers[AGENT_HEADER] = event.agent
+      event.headers[ROUTE_HEADER] = generation
     })
 }
 

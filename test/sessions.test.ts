@@ -10,12 +10,15 @@ import { createHash } from "node:crypto"
 import { mkdtempSync, readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { STORAGE_SESSION } from "../src/config.ts"
-import { NOTICE, transcript } from "../src/model/prompt.ts"
+import { AGENT_HEADER, KIND_HEADER, ROUTE_HEADER, SESSION_HEADER, STORAGE_SESSION } from "../src/config.ts"
+import { NOTICE, followUp, transcript } from "../src/model/prompt.ts"
+import { VibeLanguageModel } from "../src/model/language-model.ts"
 import { running } from "../src/runtime/process.ts"
+import { register, retire } from "../src/runtime/router.ts"
 import {
   MemoryStorage,
   alive,
+  asking,
   conversation,
   driveTurn,
   fakeJob,
@@ -29,10 +32,16 @@ import {
   toolResults,
   userPrompt,
   waitFor,
+  type Harness,
 } from "./lib/harness.ts"
-import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
+import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 
 const WINDOWS = process.platform === "win32"
+
+/** How many notifications of one kind the fake has sent so far. */
+function count(h: Harness, kind: string): number {
+  return h.entries("send").filter((entry) => entry.update === kind).length
+}
 
 /** The session id the fake hands out first. */
 const FIRST = "sess-1"
@@ -230,9 +239,10 @@ describe("an unsafe mapping", () => {
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
     expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ seen: { count: 1 } })
     // Turn two is delivered, but its count cannot be stored and the old row stays.
-    // Turn one used both of its writes (the marker and the delivered count), so
-    // turn two writes its marker and then fails to record the delivered count.
-    storage.failWritesAfter = 3
+    // Turn one used three writes (the marker, the acknowledgement and the delivered
+    // count), so turn two writes its marker, then fails to acknowledge and to record
+    // the delivered count, and the marker is what is left.
+    storage.failWritesAfter = 4
     storage.failRemoves = true
     const second = await h.settle({ prompt: conversation("one", "two") })
     expect(String((second.error as Error).message)).toContain("automatic resume is unsafe")
@@ -260,10 +270,12 @@ describe("crash-safe admission", () => {
   // The persisted count advances only after the turn settles, so a host that dies
   // while a prompt is in Vibe leaves the row one message behind. What must not
   // happen next is a resend: whether Vibe ran those messages is unknown.
-  test("a host that dies after Vibe accepted the request never resends it", async () => {
+  test("a host that dies before Vibe's first notification never resends the message", async () => {
     const storage = new MemoryStorage()
+    // Turn two reaches Vibe and says nothing back before the host dies, so nothing
+    // proves it was accepted: no step of this turn emits an update.
     const h = harness(
-      { turns: [[{ text: "a" }], [{ text: "b" }, { afterMs: 60_000 }]], onCancel: "hang" },
+      { turns: [[{ text: "a" }], [{ afterMs: 60_000 }]], onCancel: "hang" },
       { storage, cancelSettleMs: 100 },
     )
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
@@ -279,11 +291,12 @@ describe("crash-safe admission", () => {
     expect(row.seen.count).toBe(1)
     expect(row.inflight?.count).toBe(2)
 
-    // A fresh host on the same storage: the marker refuses the resume instead of
-    // sending C on top of a session that may already hold B.
+    // A fresh host on the same storage: the marker is checked against the reopened
+    // session's replay, and a replay this one cannot check refuses instead of sending
+    // C on top of a session that may already hold B.
     const revived = harness({ turns: [[{ text: "wrong" }]] }, { storage })
     const resumed = await revived.settle({ prompt: conversation("one", "two", "three") })
-    expect(String((resumed.error as Error).message)).toContain("cannot be resumed")
+    expect(String((resumed.error as Error).message)).toContain("does not contain the message")
     expect(revived.prompts()).toEqual([])
     await revived.dispose()
 
@@ -343,9 +356,10 @@ describe("crash-safe admission", () => {
     const storage = new MemoryStorage()
     const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { storage })
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
-    // Turn one wrote twice (marker, delivered count); turn two writes its marker
-    // and then fails to record the delivery, and the removal fails too.
-    storage.failWritesAfter = 3
+    // Turn one wrote three times (marker, acknowledgement, delivered count); turn two
+    // writes its marker and then fails both to acknowledge and to record the
+    // delivery, and the removal fails too.
+    storage.failWritesAfter = 4
     storage.failRemoves = true
     const second = await h.settle({ prompt: conversation("one", "two") })
     expect(String((second.error as Error).message)).toContain("automatic resume is unsafe")
@@ -359,7 +373,7 @@ describe("crash-safe admission", () => {
 
     const revived = harness({ turns: [[{ text: "wrong" }]] }, { storage })
     const third = await revived.settle({ prompt: conversation("one", "two", "three") })
-    expect(String((third.error as Error).message)).toContain("cannot be resumed")
+    expect(String((third.error as Error).message)).toContain("does not contain the message")
     expect(revived.prompts()).toEqual([])
     await revived.dispose()
   })
@@ -1148,6 +1162,311 @@ describe("session control", () => {
     await h.dispose()
   })
 })
+
+describe("early acknowledgement", () => {
+  // Vibe's first notification after a prompt is proof that it took the request, so
+  // the delivered count is durable while the turn that delivered it still runs. A
+  // reload then resumes the session instead of finding a marker nothing can settle.
+  test("the delivered count is stored while the turn that delivered it still runs", async () => {
+    const storage = new MemoryStorage()
+    const h = harness(
+      {
+        turns: [
+          [{ text: "a" }],
+          // It takes the second prompt, says something, then stalls with the turn
+          // still in flight.
+          [{ accept: "two" }, { text: "working" }, { afterMs: 60_000 }],
+        ],
+        onCancel: "hang",
+      },
+      { storage, cancelSettleMs: 100 },
+    )
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    const second = h.settle({ prompt: conversation("one", "two") })
+    await waitFor(() => (h.prompts().length === 2 ? true : undefined))
+
+    const row = () =>
+      storage.values.get(STORAGE_SESSION + "session-1") as { seen?: { count: number }; inflight?: unknown }
+    await waitFor(() => (row()?.seen?.count === 2 ? true : undefined))
+    // The marker is gone: the row describes exactly what Vibe was given.
+    expect(row().inflight).toBeUndefined()
+
+    // A reload on the same storage resumes the session with only the message it
+    // adds; nothing already delivered is sent again.
+    await h.dispose()
+    await second
+    const revived = harness({ turns: [[{ text: "third" }]] }, { storage })
+    const third = await revived.settle({ prompt: conversation("one", "two", "three") })
+    expect(third.error).toBeUndefined()
+    expect(revived.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    expect(revived.prompts()).toHaveLength(1)
+    expect(revived.prompts()[0]).toContain("three")
+    expect(revived.prompts()[0]).not.toContain("two")
+    await revived.dispose()
+  })
+
+  test("a settings push from Vibe is not acceptance evidence", async () => {
+    const storage = new MemoryStorage()
+    const h = harness(
+      {
+        // Vibe re-pushes its selector on its own initiative and then says nothing
+        // about the prompt: bookkeeping, not an answer.
+        turns: [[{ text: "a" }], [{ profile: { model: "m1" } }, { afterMs: 60_000 }]],
+        onCancel: "hang",
+      },
+      { storage, cancelSettleMs: 100 },
+    )
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    // Vibe already pushed its selector while the session was opening, so the push
+    // this turn waits for is the next one, not any on the wire.
+    const before = count(h, "config_option_update")
+    const second = h.settle({ prompt: conversation("one", "two") })
+    await waitFor(() => (h.prompts().length === 2 ? true : undefined))
+    await waitFor(() => (count(h, "config_option_update") > before ? true : undefined))
+
+    // The push proves nothing about the request it arrived with, so the marker stays:
+    // recording delivery here would silently drop a message Vibe may never have taken.
+    const row = storage.values.get(STORAGE_SESSION + "session-1") as {
+      seen?: { count: number }
+      inflight?: { count: number }
+    }
+    expect(row.seen?.count).toBe(1)
+    expect(row.inflight?.count).toBe(2)
+
+    await h.dispose()
+    await second
+  })
+
+  test("a usage update is not acceptance evidence either", async () => {
+    const storage = new MemoryStorage()
+    const h = harness(
+      {
+        // Vibe also reports counters after a cancel, a stats flush and a session load,
+        // so a usage update can arrive for a prompt it has not journaled.
+        turns: [[{ text: "a" }], [{ usage: { promptTokens: 9, completionTokens: 1 } }, { afterMs: 60_000 }]],
+        onCancel: "hang",
+      },
+      { storage, cancelSettleMs: 100 },
+    )
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    // Opening a session reports counters too, so this waits for the turn's own.
+    const before = count(h, "usage_update")
+    const second = h.settle({ prompt: conversation("one", "two") })
+    await waitFor(() => (h.prompts().length === 2 ? true : undefined))
+    await waitFor(() => (count(h, "usage_update") > before ? true : undefined))
+
+    const row = storage.values.get(STORAGE_SESSION + "session-1") as {
+      seen?: { count: number }
+      inflight?: { count: number }
+    }
+    expect(row.seen?.count).toBe(1)
+    expect(row.inflight?.count).toBe(2)
+
+    await h.dispose()
+    await second
+  })
+
+  test("a reload during an active turn resumes without delivering anything twice", async () => {
+    const storage = new MemoryStorage()
+    const h = harness(
+      { turns: [[{ text: "a" }], [{ text: "b" }, { accept: "two" }, { afterMs: 60_000 }]], onCancel: "hang" },
+      { storage, cancelSettleMs: 100 },
+    )
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    const second = h.settle({ prompt: conversation("one", "two") })
+    await waitFor(() => (h.prompts().length === 2 ? true : undefined))
+    // The plugin is reloaded with that prompt still in flight.
+    await h.dispose()
+    await second
+
+    const revived = harness({ turns: [[{ text: "c" }]] }, { storage })
+    const third = await revived.settle({ prompt: conversation("one", "two", "three") })
+    expect(third.error).toBeUndefined()
+    expect(revived.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    // One prompt per user message across the fake's log, each carrying only the
+    // message it adds.
+    expect(h.prompts()).toHaveLength(2)
+    expect(h.prompts()[0]).toContain("one")
+    expect(h.prompts()[1]).toContain("two")
+    expect(h.prompts()[1]).not.toContain("one")
+    expect(revived.prompts()).toHaveLength(1)
+    expect(revived.prompts()[0]).toContain("three")
+    expect(revived.prompts()[0]).not.toContain("two")
+    await revived.dispose()
+  })
+
+  test("a reload while a permission ask is pending answers it cancelled and resumes", async () => {
+    const storage = new MemoryStorage()
+    const asked: Parameters<typeof asking>[0] = []
+    const h = harness(
+      {
+        turns: [
+          [{ text: "a" }],
+          [
+            { call: { id: "c1", tool: "read_file", input: { filePath: "/elsewhere/target.txt" } } },
+            { backgroundPermission: { id: "c1", scope: ["outside_directory"] } },
+            { afterMs: 60_000 },
+          ],
+        ],
+        onCancel: "hang",
+      },
+      { storage, assert: asking(asked), cancelSettleMs: 300 },
+    )
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    const second = h.settle({ prompt: conversation("one", "two") })
+    await waitFor(() => (asked.length > 0 ? true : undefined))
+    // Reloaded while OpenCode still owns the approval prompt.
+    await h.dispose()
+    await second
+
+    // The ask is answered, never left hanging: a disposed turn removes its prompt.
+    const answers = h.entries("permission-answer")
+    expect(answers).toHaveLength(1)
+    expect((answers[0]!.answer as { outcome: { outcome: string } }).outcome.outcome).toBe("cancelled")
+
+    const revived = harness({ turns: [[{ text: "c" }]] }, { storage })
+    const third = await revived.settle({ prompt: conversation("one", "two", "three") })
+    expect(third.error).toBeUndefined()
+    expect(revived.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    expect(revived.prompts()).toHaveLength(1)
+    expect(revived.prompts()[0]).toContain("three")
+    expect(revived.prompts()[0]).not.toContain("two")
+    await revived.dispose()
+  })
+})
+
+describe("reconciling a stranded marker", () => {
+  /** The row a host leaves behind when it died between accepting and recording. */
+  function stranded(storage: MemoryStorage, prior: number, inflight: number): void {
+    const users = conversation("one", "two")
+    storage.values.set(STORAGE_SESSION + "session-1", {
+      vibeSessionId: FIRST,
+      ...(prior === 0 ? {} : { seen: seenOf(users, prior) }),
+      inflight: seenOf(users, inflight),
+    })
+  }
+
+  test("a replay that ends with the marker's payload admits the turn and sends only what follows", async () => {
+    const storage = new MemoryStorage()
+    stranded(storage, 1, 2)
+    // The reopened session replays exactly what the marker describes: the second
+    // message, rendered as the follow-up prompt that carried it.
+    const replayed = followUp(transcript(conversation("one", "two")).users.slice(1, 2))
+    const h = harness({ load: { replay: [{ accept: replayed }] }, turns: [[{ text: "third" }]] }, { storage })
+
+    const third = await h.settle({ prompt: conversation("one", "two", "three") })
+    expect(third.error).toBeUndefined()
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    expect(h.prompts()).toHaveLength(1)
+    expect(h.prompts()[0]).toContain("three")
+    expect(h.prompts()[0]).not.toContain("two")
+    // The delivered count caught up with the marker and then followed the turn.
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toEqual({
+      vibeSessionId: FIRST,
+      seen: { count: 3, hash: expect.any(String) },
+    })
+    await h.dispose()
+  })
+
+  test("a replay that does not prove the marker's payload keeps the refusal and sends nothing", async () => {
+    const cases: ReadonlyArray<ReadonlyArray<{ readonly accept: string }>> = [
+      // A different message: the history was rewritten somewhere else.
+      [{ accept: "<user>\nsomething else\n</user>" }],
+      // No user message at all: a compacted or trimmed replay.
+      [],
+    ]
+    for (const replay of cases) {
+      const storage = new MemoryStorage()
+      stranded(storage, 1, 2)
+      const h = harness({ load: { replay }, turns: [[{ text: "never" }]] }, { storage })
+
+      const result = await h.settle({ prompt: conversation("one", "two", "three") })
+      expect(String((result.error as Error).message)).toContain("does not contain the message")
+      expect(h.prompts()).toEqual([])
+      // The marker stays: what the previous request did is still unknown here.
+      expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ inflight: { count: 2 } })
+      await h.dispose()
+    }
+  })
+
+  test("a seed row is recovered only when the replay ends with the seed's own tail", async () => {
+    const request = conversation("one", "two", "three")
+    // A marker written for the seed of a new session: it carries no delivered count.
+    const seed = transcript(conversation("one", "two")).seed
+
+    const carrying = new MemoryStorage()
+    stranded(carrying, 0, 2)
+    const h = harness({ load: { replay: [{ accept: seed }] }, turns: [[{ text: "third" }]] }, { storage: carrying })
+    const third = await h.settle({ prompt: request })
+    expect(third.error).toBeUndefined()
+    expect(h.prompts()).toHaveLength(1)
+    // The seed's own messages are the first two, so only the third is sent.
+    expect(h.prompts()[0]).toContain("three")
+    expect(h.prompts()[0]).not.toContain("two")
+    await h.dispose()
+
+    const trimmed = new MemoryStorage()
+    stranded(trimmed, 0, 2)
+    const other = harness(
+      { load: { replay: [{ accept: "<user>\none\n</user>" }] }, turns: [[{ text: "never" }]] },
+      { storage: trimmed },
+    )
+    const refused = await other.settle({ prompt: request })
+    expect(String((refused.error as Error).message)).toContain("does not contain the message")
+    expect(other.prompts()).toEqual([])
+    await other.dispose()
+  })
+})
+
+describe("generation routing", () => {
+  test("a cached model of a retired generation runs on the live one, and refuses without one", async () => {
+    const first = harness({ turns: [[{ text: "first" }]] })
+    const second = harness({ turns: [[{ text: "second" }]] })
+    register("generation-one", first.sessions)
+    register("generation-two", second.sessions)
+    // The model OpenCode cached while the first generation was live.
+    const cached = new VibeLanguageModel("test-model")
+    retire("generation-one", first.sessions)
+
+    const live = await collect(
+      (await cached.doStream({ prompt: userPrompt("hello"), headers: headersFor("generation-two") })).stream,
+    )
+    expect(text(live)).toBe("second")
+    expect(first.log()).toEqual([])
+    expect(second.prompts()).toHaveLength(1)
+
+    // No generation at all: nothing backs the model, and no child is started.
+    const refused = await collect((await cached.doStream({ prompt: userPrompt("hello"), headers: headersFor() })).stream)
+    expect(parts(refused, "error")).toHaveLength(1)
+    expect(String(parts(refused, "error")[0]?.error)).toContain("no live plugin generation")
+    expect(second.prompts()).toHaveLength(1)
+
+    retire("generation-two", second.sessions)
+    await first.dispose()
+    await second.dispose()
+  })
+})
+
+/** The provider headers core sends, with the generation a test wants routed. */
+function headersFor(generation?: string): Record<string, string> {
+  return {
+    [SESSION_HEADER]: "session-1",
+    [KIND_HEADER]: "primary",
+    [AGENT_HEADER]: "build",
+    ...(generation === undefined ? {} : { [ROUTE_HEADER]: generation }),
+  }
+}
+
+/** Everything a stream produced, as the language model's own tests collect it. */
+async function collect(stream: ReadableStream<LanguageModelV3StreamPart>): Promise<LanguageModelV3StreamPart[]> {
+  const list: LanguageModelV3StreamPart[] = []
+  const reader = stream.getReader()
+  for (;;) {
+    const next = await reader.read()
+    if (next.done) return list
+    list.push(next.value)
+  }
+}
 
 /** Every config write, in the order it crossed the wire, as `id:value`. */
 function selections(h: ReturnType<typeof harness>): string[] {

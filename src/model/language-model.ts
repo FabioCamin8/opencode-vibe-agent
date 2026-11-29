@@ -1,10 +1,15 @@
-// `LanguageModelV3` for vibe-agent (SPEC §3.2, §3.3).
+// `LanguageModelV3` for vibe-agent (SPEC §3.2, §3.3, §3.8).
 //
-// Streaming only, like claude-agent. `doStream` reads the two provider-scoped
-// headers the plugin's `model.request` hook wrote — the request kind and the
-// effective agent — plus the session id core sets on every request itself, and
-// runs one turn. A request without them, or with a kind this adapter does not
-// serve, fails closed: no child is started.
+// Streaming only, like claude-agent. `doStream` reads the provider-scoped headers
+// the plugin's `model.request` hook wrote — the request kind, the effective agent
+// and the live generation — plus the session id core sets on every request itself,
+// and runs one turn on the runtime that generation owns. A request without them,
+// with a kind this adapter does not serve, or with a generation no live plugin backs
+// fails closed: no child is started.
+//
+// The generation is why this model holds no runtime of its own: OpenCode caches one
+// of these per location and reuses it after a plugin reload, so a captured runtime
+// would be a disposed one. It is resolved per request instead.
 
 import type {
   LanguageModelV3,
@@ -12,23 +17,35 @@ import type {
   LanguageModelV3StreamPart,
   LanguageModelV3StreamResult,
 } from "@ai-sdk/provider"
-import { AGENT_HEADER, KIND_HEADER, PROVIDER_ID, SESSION_HEADER, UTILITY_SETTING, parseKind, parseMode } from "../config.ts"
+import {
+  AGENT_HEADER,
+  KIND_HEADER,
+  PROVIDER_ID,
+  ROUTE_HEADER,
+  SESSION_HEADER,
+  UTILITY_SETTING,
+  parseKind,
+  parseMode,
+} from "../config.ts"
 import type { RunInput, Sessions } from "../acp/sessions.ts"
+import { resolve } from "../runtime/router.ts"
 import { make as converter } from "./convert.ts"
 
-export interface Dependencies {
-  readonly sessions: Sessions
-}
+/**
+ * Why a request cannot run although its headers are complete: the plugin that
+ * served the model has been reloaded and the cached model outlived it.
+ */
+const NO_GENERATION =
+  "vibe-agent: no live plugin generation backs this request, because OpenCode keeps a cached Vibe model after the " +
+  "plugin that served it was reloaded, and nothing was sent to Vibe: reload the location or restart OpenCode to " +
+  "recover it."
 
 export class VibeLanguageModel implements LanguageModelV3 {
   readonly specificationVersion = "v3"
   readonly provider = PROVIDER_ID
   readonly supportedUrls: Record<string, RegExp[]> = {}
 
-  constructor(
-    readonly modelId: string,
-    private readonly dependencies: Dependencies,
-  ) {}
+  constructor(readonly modelId: string) {}
 
   async doGenerate(_options: LanguageModelV3CallOptions): Promise<never> {
     throw new Error(
@@ -41,19 +58,23 @@ export class VibeLanguageModel implements LanguageModelV3 {
   async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
     const abort = new AbortController()
     const signal = options.abortSignal ? AbortSignal.any([abort.signal, options.abortSignal]) : abort.signal
-    const headers = options.headers ?? {}
-    const refusal = refuse(headers)
-    const settings = providerOptions(options.providerOptions?.[PROVIDER_ID])
+    const routed = route(options.headers ?? {})
+    if ("refusal" in routed) return { stream: refused(routed.refusal) }
+    return { stream: this.stream(options, routed.sessions, signal, abort) }
+  }
 
+  /** One turn on the runtime the request routed to. */
+  private stream(
+    options: LanguageModelV3CallOptions,
+    sessions: Sessions,
+    signal: AbortSignal,
+    abort: AbortController,
+  ): ReadableStream<LanguageModelV3StreamPart> {
+    const headers = options.headers ?? {}
+    const settings = providerOptions(options.providerOptions?.[PROVIDER_ID])
     const controller = new StreamController()
     const stream = new ReadableStream<LanguageModelV3StreamPart>({
       start: (start) => {
-        if (refusal !== undefined) {
-          start.enqueue({ type: "error", error: new Error(refusal) })
-          start.enqueue(finishQuietly())
-          start.close()
-          return
-        }
         start.enqueue({ type: "stream-start", warnings: [] })
         const convert = converter()
         const input: RunInput = {
@@ -70,7 +91,7 @@ export class VibeLanguageModel implements LanguageModelV3 {
             for (const part of convert(event)) start.enqueue(part)
           },
         }
-        controller.task = this.dependencies.sessions.run(input).then(
+        controller.task = sessions.run(input).then(
           () => {
             if (!controller.cancelled) start.close()
           },
@@ -87,8 +108,20 @@ export class VibeLanguageModel implements LanguageModelV3 {
         return controller.task
       },
     })
-    return { stream }
+    return stream
   }
+}
+
+/** What one request runs on, or the reason it cannot run at all. */
+type Routed = { readonly sessions: Sessions } | { readonly refusal: string }
+
+/** The ingress decision: complete headers of a live generation, or a refusal. */
+function route(headers: Record<string, string | undefined>): Routed {
+  const refusal = refuse(headers)
+  if (refusal !== undefined) return { refusal }
+  const sessions = resolve(headers[ROUTE_HEADER])
+  if (sessions === undefined) return { refusal: NO_GENERATION }
+  return { sessions }
 }
 
 /** Why a request carries no usable ingress, or `undefined` when it does. */
@@ -99,6 +132,17 @@ function refuse(headers: Record<string, string | undefined>): string | undefined
   }
   if (!headers[AGENT_HEADER]) return "vibe-agent: the request carries no agent binding, so it is refused"
   return undefined
+}
+
+/** A request that never runs: one error part and one finish, then the end. */
+function refused(message: string): ReadableStream<LanguageModelV3StreamPart> {
+  return new ReadableStream<LanguageModelV3StreamPart>({
+    start: (start) => {
+      start.enqueue({ type: "error", error: new Error(message) })
+      start.enqueue(finishQuietly())
+      start.close()
+    },
+  })
 }
 
 /**

@@ -15,10 +15,12 @@ import {
   DEFAULT_APPROVAL_MODE,
   KIND_HEADER,
   PROVIDER_ID,
+  ROUTE_HEADER,
   SESSION_HEADER,
 } from "../src/config.ts"
 import { modelInfo, modelRequest, sessionDirectory, vetRetry, type ModelRequestEvent } from "../src/plugin.ts"
 import { VibeLanguageModel, providerOptions } from "../src/model/language-model.ts"
+import { register } from "../src/runtime/router.ts"
 import { parts, text, userPrompt, harness, type Harness } from "./lib/harness.ts"
 
 function event(overrides: Partial<ModelRequestEvent> = {}): ModelRequestEvent {
@@ -42,16 +44,22 @@ async function collect(stream: ReadableStream<LanguageModelV3StreamPart>): Promi
   }
 }
 
+/**
+ * A model routed to one harness: the harness's own directory is the generation id,
+ * so a test's runtime is what its headers resolve to and two tests never share one.
+ */
 function instance(h: Harness, model = "test-model"): VibeLanguageModel {
-  return new VibeLanguageModel(model, { sessions: h.sessions })
+  register(h.dir, h.sessions)
+  return new VibeLanguageModel(model)
 }
 
-function headers(overrides: Record<string, string | undefined> = {}): Record<string, string> {
+function headers(h: Harness, overrides: Record<string, string | undefined> = {}): Record<string, string> {
   const base: Record<string, string> = {}
   for (const [key, value] of Object.entries({
     [SESSION_HEADER]: "session-1",
     [KIND_HEADER]: "primary",
     [AGENT_HEADER]: "build",
+    [ROUTE_HEADER]: h.dir,
     ...overrides,
   })) {
     if (value !== undefined) base[key] = value
@@ -68,19 +76,26 @@ async function refused(h: Harness, header: Record<string, string>, prompt: Langu
 }
 
 describe("the model.request handoff", () => {
-  test("the kind and the effective agent travel as the only provider headers", async () => {
+  test("the kind, the effective agent and the generation travel as the provider headers", async () => {
     const request = event({ kind: "title", agent: "plan" })
-    await Effect.runPromise(modelRequest()(request))
+    await Effect.runPromise(modelRequest("generation-1")(request))
     expect(request.headers).toEqual({
       [KIND_HEADER]: "title",
       [AGENT_HEADER]: "plan",
+      [ROUTE_HEADER]: "generation-1",
     })
+  })
+
+  test("the generation is the activation's id, so a cached model resolves the live runtime", async () => {
+    const request = event()
+    await Effect.runPromise(modelRequest("5f0c1d7e")(request))
+    expect(request.headers[ROUTE_HEADER]).toBe("5f0c1d7e")
   })
 
   test("no per-request correlation id is written: the session header is core's own", async () => {
     const request = event()
-    await Effect.runPromise(modelRequest()(request))
-    expect(Object.keys(request.headers).sort()).toEqual([AGENT_HEADER, KIND_HEADER].sort())
+    await Effect.runPromise(modelRequest("generation-1")(request))
+    expect(Object.keys(request.headers).sort()).toEqual([AGENT_HEADER, KIND_HEADER, ROUTE_HEADER].sort())
     expect(Object.keys(request.headers)).not.toContain(SESSION_HEADER)
   })
 })
@@ -213,10 +228,10 @@ describe("the language model's ingress", () => {
   test("a request without its own headers is refused before any child", async () => {
     const h = harness({ turns: [[{ text: "never" }]] })
     const cases: Array<[Record<string, string>, string]> = [
-      [headers({ [SESSION_HEADER]: undefined }), "no OpenCode session id"],
-      [headers({ [KIND_HEADER]: undefined }), "no valid request kind"],
-      [headers({ [KIND_HEADER]: "nonsense" }), "no valid request kind"],
-      [headers({ [AGENT_HEADER]: undefined }), "no agent binding"],
+      [headers(h, { [SESSION_HEADER]: undefined }), "no OpenCode session id"],
+      [headers(h, { [KIND_HEADER]: undefined }), "no valid request kind"],
+      [headers(h, { [KIND_HEADER]: "nonsense" }), "no valid request kind"],
+      [headers(h, { [AGENT_HEADER]: undefined }), "no agent binding"],
     ]
     for (const [header, expected] of cases) {
       expect(await refused(h, header, prompt)).toContain(expected)
@@ -232,7 +247,7 @@ describe("the language model's ingress", () => {
       ["generate", "the model of the caller"],
     ] as const) {
       const h = harness({ turns: [[{ text: "never" }]] })
-      const list = await collect((await instance(h).doStream({ prompt, headers: headers({ [KIND_HEADER]: kind }) })).stream)
+      const list = await collect((await instance(h).doStream({ prompt, headers: headers(h, { [KIND_HEADER]: kind }) })).stream)
       const message = String(parts(list, "error")[0]?.error)
       expect(message).toContain(setting)
       expect(h.log()).toEqual([])
@@ -249,7 +264,7 @@ describe("the language model's ingress", () => {
       (
         await instance(h).doStream({
           prompt,
-          headers: headers(),
+          headers: headers(h),
           providerOptions: { [PROVIDER_ID]: { thinking: "high", mode: "smart-approve" } },
         })
       ).stream,
@@ -275,7 +290,7 @@ describe("the language model's ingress", () => {
         (
           await instance(h).doStream({
             prompt,
-            headers: headers(),
+            headers: headers(h),
             providerOptions: { [PROVIDER_ID]: { mode } },
           })
         ).stream,

@@ -366,11 +366,14 @@ injects a synthetic instruction telling the model to call it. Both reach the sam
   default; `mode` is per session and does not leak. Each session writes its own model and level on its first turn even
   when they already match, because Vibe otherwise inherits them from that shared file; the first write keeps parallel
   workers on their own settings, and it is also what changes your defaults. Upstream: [mistral-vibe#1704](https://github.com/mistralai/mistral-vibe/issues/1704).
-- **A request whose outcome is unknown is refused, not replayed.** The plugin records that a request is in flight
-  before the prompt leaves, and clears that record when the turn settles. If the host dies in between — or the write
-  that would clear it fails and so does its invalidation — the stored row still says "in flight", and the next host
-  refuses that OpenCode session with an explanation instead of resending a message Vibe may already have executed. The
-  same check fails a turn *before* it sends anything when the in-flight record itself cannot be written.
+- **A reload no longer strands a session, and a request of unknown outcome is never replayed.** The plugin records a
+  request as in flight before the prompt leaves, then replaces that record with the delivered count as soon as Vibe's
+  own first notification arrives — Vibe journals a prompt and echoes it as `user_message_chunk` before it runs anything
+  — so a host that dies mid-turn leaves a row that already says what was delivered. A row that still carries only the
+  in-flight marker is reopened with `session/load` and settled on evidence: when the replay ends with exactly the
+  message that marker describes, delivery is recorded and the turn continues on that session; when it does not, a
+  compacted or trimmed replay cannot prove the message never arrived, so the session keeps its refusal and nothing is
+  sent. A turn still fails *before* it sends anything when the in-flight record itself cannot be written.
 - **History lineage restarts the Vibe session.** If an OpenCode request no longer extends the user messages already
   delivered (you edited or reverted a message, switched provider, restored a fork), the plugin starts a new Vibe
   session seeded with the rendered OpenCode history and streams a short visible notice. That first request is not
@@ -386,8 +389,11 @@ injects a synthetic instruction telling the model to call it. Both reach the sam
   and waits. The same follow-up through the TUI or the server API proceeds and `session/load`s the session normally.
 - **A host plugin reload ends running Vibe turns.** OpenCode reloads every plugin when a watched plugin directory or
   skills directory changes, for example while another local plugin is being rebuilt. The reload disposes this plugin's
-  children; the next turn respawns and `session/load`s. `OPENCODE_DISABLE_FILEWATCHER=1` on the OpenCode process stops
-  that, at the cost of hot reload. Upstream: [opencode#67116](https://github.com/anomalyco/opencode/issues/67116).
+  children; the next turn respawns and `session/load`s. OpenCode also keeps the language model it built before the
+  reload, so each activation routes its cached models by a per-request generation header and they keep working instead
+  of failing with "the plugin is shutting down"; a request that arrives while no generation is registered is refused
+  with a message saying nothing was sent. `OPENCODE_DISABLE_FILEWATCHER=1` on the OpenCode process avoids the reload
+  entirely, at the cost of hot reload. Underlying host behaviour: [opencode#67116](https://github.com/anomalyco/opencode/issues/67116).
 - **A forced cancel restarts the child.** On cancel the plugin sends `session/cancel` and waits a bounded time. If the
   prompt does not settle, or the child's tree holds anything besides `vibe-acp`, the tree is terminated; the next turn
   joins that retirement, respawns and `session/load`s the session. A cancel during setup — before the prompt is sent —

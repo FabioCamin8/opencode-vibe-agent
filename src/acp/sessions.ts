@@ -29,7 +29,7 @@ import {
   type SessionResponse,
 } from "./client.ts"
 import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts"
-import { NOTICE, content, followUp, transcript } from "../model/prompt.ts"
+import { NOTICE, content, followUp, seedEndsWith, transcript } from "../model/prompt.ts"
 import {
   EMPTY_USAGE,
   carryCounters,
@@ -91,6 +91,22 @@ export interface SessionOptions {
 const CANCEL_SETTLE_MS = 5_000
 
 /**
+ * The updates Vibe emits only after it has taken a prompt (§3.1). Anything absent
+ * here is bookkeeping it sends on its own schedule — `usage_update` also follows a
+ * cancel, a stats flush and a session load, `available_commands_update` follows
+ * `session/new`, `config_option_update` follows a profile switch, and
+ * `session_info_update` a title change — so none of them says the prompt arrived.
+ */
+const ACCEPTANCE = new Set([
+  "user_message_chunk",
+  "agent_message_chunk",
+  "agent_thought_chunk",
+  "tool_call",
+  "tool_call_update",
+  "plan",
+])
+
+/**
  * What storage keeps for one OpenCode session (§3.1): the Vibe session id and
  * `seen` — the number of user messages already delivered and the hash of exactly
  * those. No user text is stored.
@@ -122,6 +138,12 @@ interface Live {
   readonly fibers: Set<Fiber.Fiber<void, unknown>>
   /** Set once this turn's prompt was sent; later usage updates are its own. */
   delivered: boolean
+  /** The count this turn's prompt delivers, which is what an acknowledgement records. */
+  seen?: Seen
+  /** Set by the first notification after the prompt: Vibe took the request. */
+  acknowledged?: boolean
+  /** The durable write that acknowledgement issued, joined before the turn records. */
+  ack?: Promise<void>
   /** The prompt this turn waits on, so a cancel can be raced against it. */
   pending?: Promise<unknown>
   /** The turn's one join: every terminal path awaits this exact promise. */
@@ -165,12 +187,23 @@ interface Entry {
   /** The model whose §5 gate passed on this ACP session. */
   checkedModel?: string
   /**
-   * Why the session may not be resumed at all (§3.1). Present when a row still
-   * carries an in-flight marker, whichever host finds it: the request that marker
-   * describes reached Vibe but its outcome was never recorded, so no turn may run
-   * on that session again.
+   * Why the session may not be resumed at all (§3.1). Present when a row's
+   * in-flight marker cannot be checked against a reopened session's replay, and when
+   * the mapping could neither be written nor invalidated: whether that request ran
+   * is unknown, so no turn may run on that session again.
    */
   stale?: string
+  /**
+   * A row whose in-flight marker outlived its turn, kept instead of refused outright:
+   * the reopened session's replay decides whether those messages arrived (§3.1).
+   * `prior` is the delivered count the marker was written over, absent for a row that
+   * describes a seed.
+   */
+  unverified?: { readonly inflight: Seen; readonly prior?: Seen }
+  /** The user messages a `session/load` replay carried, in arrival order. */
+  replayed?: string[]
+  /** The `messageId` `replayed` ends with, so that message's chunks concatenate. */
+  replayId?: string
   /** Set while a `session/load` replay is arriving, so its updates are dropped. */
   loading: boolean
   /** The config options in force: present while the session is open in this child. */
@@ -189,7 +222,6 @@ interface Plan {
   readonly seedSession: boolean
   readonly restart: boolean
   readonly seed: string
-  readonly fresh: ReadonlyArray<string>
   /** Every user message of this request, which becomes the new `seen`. */
   readonly all: ReadonlyArray<string>
 }
@@ -421,9 +453,14 @@ export class Sessions {
     const entry = this.entry(sessionID, cwd)
     const rendered = transcript(input.prompt)
     await this.restore(entry)
-    // A row left behind by a host that died mid-request is never resumed, and the
-    // turn stops here: no child is spawned, and the input is not silently dropped
-    // either — the refusal reaches the user with what to do instead.
+    // A row left behind by a host that died mid-request is checked against the
+    // reopened session's replay, never resumed blindly — and a request that cannot
+    // reconstruct the marker's payload cannot be checked at all. That row keeps the
+    // safe refusal, and the turn stops here: no child is spawned, and the input is
+    // not silently dropped either. See `confirm` for the reconcilable case.
+    if (entry.unverified !== undefined && !extendsDelivered(entry.unverified.inflight, rendered.users)) {
+      entry.stale = CANNOT_RESUME
+    }
     if (entry.stale !== undefined) throw new Refused(entry.stale)
     // Checked after the restore, so a request aborted while the mapping was being
     // read never spawns a child and never leaves one to join.
@@ -432,14 +469,17 @@ export class Sessions {
       return
     }
     // Lineage (§3.4): a request that does not extend what was delivered starts a
-    // new Vibe session seeded with the whole visible history.
-    const restart = entry.vibeSessionId !== undefined && !extendsDelivered(entry.seen, rendered.users)
-    const seedSession = entry.vibeSessionId === undefined || restart
+    // new Vibe session seeded with the whole visible history. A row whose outcome is
+    // unverified is never reseeded: a seeded copy would run messages the reopened
+    // session may already hold, so that row keeps its own session and `confirm`
+    // decides, after the replay, what was delivered.
+    const unverified = entry.unverified !== undefined
+    const restart = !unverified && entry.vibeSessionId !== undefined && !extendsDelivered(entry.seen, rendered.users)
+    const seedSession = !unverified && (entry.vibeSessionId === undefined || restart)
     const plan: Plan = {
       seedSession,
       restart,
       seed: rendered.seed,
-      fresh: seedSession ? rendered.users : rendered.users.slice(entry.seen?.count ?? 0),
       all: rendered.users,
     }
 
@@ -489,10 +529,16 @@ export class Sessions {
     if (isSeen(record.inflight)) {
       // The host died — or the write that closes the turn failed and so did its
       // invalidation — between Vibe accepting these messages and the count being
-      // recorded. Whether they ran is unknown, so this session is not resumed: a
-      // replay could execute them twice, and dropping them would lose input the
-      // user believes was delivered. The refusal is the honest third option.
-      entry.stale = CANNOT_RESUME
+      // recorded, so this row is not resumed on trust. Whether they ran is decided
+      // by the reopened session's own replay: `confirm` accepts the marker only when
+      // that replay ends with the message it describes, and refuses the session when
+      // the replay cannot prove either way. `seen` keeps the delivered count the
+      // marker was written over, and a row that carries none describes a seed.
+      entry.vibeSessionId = record.vibeSessionId
+      entry.unverified = {
+        inflight: record.inflight,
+        ...(isSeen(record.seen) ? { prior: record.seen } : {}),
+      }
       return
     }
     entry.vibeSessionId = record.vibeSessionId
@@ -500,10 +546,92 @@ export class Sessions {
   }
 
   /**
+   * Records the delivered count as soon as Vibe shows it took the prompt (§3.1): its
+   * first notification that can only follow an accepted prompt is that evidence, so a
+   * host that dies later leaves a resumable row instead of a marker nothing can settle.
+   * A write that fails changes nothing — the turn's own `persist` retries it and the
+   * marker keeps the session refused until then — and `entry.seen` is not moved from
+   * here.
+   */
+  private acknowledge(entry: Entry, live: Live | undefined, kind: string | undefined): void {
+    // Only what can follow an accepted prompt counts: Vibe sends the rest on its own
+    // initiative, and reading one as acceptance would record a message it may never
+    // have received.
+    if (kind === undefined || !ACCEPTANCE.has(kind)) return
+    // A turn that is already closing has run (or is running) its own record, and a
+    // write issued from here would land after it — on the next turn's row.
+    if (live === undefined || live.delivered !== true || live.closing.value || live.acknowledged === true) return
+    live.acknowledged = true
+    const seen = live.seen
+    const vibeSessionId = entry.vibeSessionId
+    if (seen === undefined || vibeSessionId === undefined) return
+    live.ack = this.options.store
+      .set(STORAGE_SESSION + entry.sessionID, { vibeSessionId, seen } as never)
+      .catch(() => {})
+  }
+
+  /**
+   * Collects the user messages of a `session/load` replay (§3.1). Vibe replays what
+   * it emitted, one journal entry under one `messageId`, so consecutive chunks that
+   * share an id are one message. A block that is not text says nothing about what the
+   * user sent and is ignored.
+   */
+  private replay(entry: Entry, update: Record<string, unknown> & { sessionUpdate?: string }): void {
+    if (update.sessionUpdate !== "user_message_chunk") return
+    const text = contentOf(update)
+    if (text === undefined) return
+    const id = typeof update.messageId === "string" ? update.messageId : undefined
+    const replayed = (entry.replayed ??= [])
+    const last = replayed[replayed.length - 1]
+    if (last !== undefined && entry.replayId === id) {
+      replayed[replayed.length - 1] = last + text
+      return
+    }
+    replayed.push(text)
+    entry.replayId = id
+  }
+
+  /**
+   * Reconciles a row whose in-flight marker outlived its turn (§3.1), on the replay
+   * the reopened session just carried. A replay that ends with exactly the message
+   * the marker describes proves Vibe took those messages, so the delivered count
+   * catches up and this turn continues on that very session. A replay that does not
+   * prove it is not proof of the opposite — a compacted or trimmed one lacks what
+   * would show the message arrived — so the session stays refused and nothing is
+   * sent: the child is not retired, the marker is not cleared, and no prompt is
+   * retried.
+   */
+  private async confirm(entry: Entry, users: ReadonlyArray<string>): Promise<void> {
+    const unverified = entry.unverified
+    if (unverified === undefined) return
+    const { inflight, prior } = unverified
+    const last = entry.replayed?.[entry.replayed.length - 1]
+    const seeded = users[inflight.count - 1]
+    // A row with a delivered count was a follow-up: its payload is the messages the
+    // marker added. A row without one describes a seed, whose text is the transcript.
+    const expected = prior === undefined ? seeded : followUp(users.slice(prior.count, inflight.count))
+    const proven =
+      last !== undefined &&
+      expected !== undefined &&
+      (prior === undefined ? seedEndsWith(last, expected) : last === expected)
+    if (!proven) {
+      throw new Refused(
+        "vibe-agent: the saved Vibe session was reopened, but its replay does not contain the message the " +
+          "previous request sent, so that request cannot be confirmed. A compacted or trimmed replay cannot prove " +
+          "the message never arrived, so nothing was sent: start a new OpenCode session to continue.",
+      )
+    }
+    entry.seen = inflight
+    entry.unverified = undefined
+    await this.persist(entry, inflight)
+  }
+
+  /**
    * Records the messages this turn is about to send, before it sends them (§3.1).
-   * The row keeps its delivered count and gains `inflight`: a restart that finds it
-   * refuses the session instead of resending, and a settled turn overwrites it with
-   * the delivered count in `persist`.
+   * The row keeps its delivered count and gains `inflight`, so whoever finds it next
+   * cannot assume the request was delivered: only a replay that proves the arrival
+   * lets the session continue (`confirm`). A settled turn overwrites it with the
+   * delivered count in `persist`, and Vibe's first notification already did.
    */
   private async mark(entry: Entry, delivering: Seen): Promise<void> {
     if (entry.vibeSessionId === undefined) return
@@ -550,6 +678,8 @@ export class Sessions {
    * session is refused in this process and after a restart alike.
    */
   private async persist(entry: Entry, seen: Seen): Promise<Error | undefined> {
+    // Disposal awaits every queued turn, so this write always lands before this
+    // generation is gone: a newer one cannot mark the same row in between.
     if (entry.vibeSessionId === undefined) return undefined
     entry.seen = seen
     const key = STORAGE_SESSION + entry.sessionID
@@ -597,12 +727,17 @@ export class Sessions {
       if (live.fenced.value) throw cancelled()
       const client = await this.connection(entry, live)
       const opened = await this.open(client, entry, live)
+      // A row storage still marks in flight is reconciled against the replay this
+      // very load carried, before any setting is written and before anything is sent.
+      if (entry.unverified !== undefined) await this.confirm(entry, plan.all)
       const options = await this.control(client, entry, live, input)
       await this.allowance(client, entry, live, input.model, options)
       if (live.fenced.value) return
       this.attested(entry, options, input)
       if (plan.restart) live.emit({ type: "text", text: NOTICE })
-      const text = plan.seedSession ? plan.seed : followUp(plan.fresh)
+      // What is still undelivered is derived here, not in `turn`: `confirm` can move
+      // the delivered count after that plan was made.
+      const text = plan.seedSession ? plan.seed : followUp(plan.all.slice(entry.seen?.count ?? 0))
       if (text.length === 0) {
         throw new Refused(
           "vibe-agent: this request adds no user message to the conversation, so nothing was sent to Vibe. If the " +
@@ -614,7 +749,9 @@ export class Sessions {
       // leaves a row that says so. A marker that cannot be written fails closed:
       // an admitted prompt whose arrival could not be recorded is exactly the
       // replay this guards against.
-      await this.mark(entry, seenOf(plan.all))
+      const delivering = seenOf(plan.all)
+      live.seen = delivering
+      await this.mark(entry, delivering)
       try {
         // The mark is the last wait before the prompt, and a cancel can land inside
         // it: nothing is sent then, so the marker must not claim a request was
@@ -651,6 +788,9 @@ export class Sessions {
       input.signal.removeEventListener("abort", onAbort)
       // Every terminal path joins the outstanding assertions before anything else.
       await this.joinFibers(live)
+      // The acknowledgement's write is joined before this turn records its own: a
+      // late one must never land on top of a newer row.
+      if (live.ack) await live.ack
       const stored = live.delivered ? await this.persist(entry, seenOf(plan.all)) : undefined
       // A turn that settled for any reason still consumed what Vibe counted: the
       // next turn's delta starts where this one ended (§3.6).
@@ -744,6 +884,11 @@ export class Sessions {
     }
     const sessionId = entry.vibeSessionId
     entry.loading = true
+    // The replay this load carries is the only evidence a stranded marker can be
+    // reconciled against, so what it says about the user's messages is collected
+    // from here on instead of dropped (`replay`).
+    entry.replayed = []
+    entry.replayId = undefined
     // A reopened session carries its saved pins into the next turn boundary, not
     // into this snapshot: nothing here is a write this child has made (§3.2).
     entry.pinned = undefined
@@ -962,6 +1107,10 @@ export class Sessions {
   private update(entry: Entry, sessionId: string, update: Record<string, unknown> & { sessionUpdate?: string }): void {
     if (entry.vibeSessionId !== undefined && sessionId !== entry.vibeSessionId) return
     const live = entry.live
+    // The first notification that can only follow an accepted prompt is Vibe's own
+    // evidence that it took the request, so the delivered count is recorded durably
+    // right here — not only when the turn's bookkeeping finally runs.
+    this.acknowledge(entry, live, update.sessionUpdate)
     if (update.sessionUpdate === "usage_update") {
       const counts = countsFromUpdate(update)
       if (counts === undefined) return
@@ -997,7 +1146,10 @@ export class Sessions {
       entry.baseline = carryCounters(counts, entry.baseline)
       return
     }
-    if (entry.loading) return
+    if (entry.loading) {
+      this.replay(entry, update)
+      return
+    }
     if (update.sessionUpdate === "config_option_update") {
       // An unsolicited profile switch: Vibe re-pushes the whole selector when its
       // own agent changes, with no request pending (`vibe/acp/agent.py:748-757,1813-1821`).
@@ -1021,6 +1173,11 @@ export class Sessions {
     }
     if (!live || live.fenced.value) return
     switch (update.sessionUpdate) {
+      case "user_message_chunk":
+        // Vibe's own copy of a message the user sent: acceptance evidence only, which
+        // the acknowledgement above already took. OpenCode renders the user's turn
+        // itself, so this is never emitted as an answer.
+        return
       case "agent_message_chunk": {
         const text = contentOf(update)
         if (text) live.emit({ type: "text", text })

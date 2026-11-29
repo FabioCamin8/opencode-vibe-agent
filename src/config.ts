@@ -26,6 +26,14 @@ export const KIND_HEADER = "x-opencode-vibe-agent-kind"
 export const AGENT_HEADER = "x-opencode-vibe-agent-agent"
 export const SESSION_HEADER = "x-opencode-session-id"
 
+/**
+ * The live plugin generation serving the request. The current generation's
+ * `model.request` hook writes its id, so a cached language model — OpenCode keeps
+ * one per location across a plugin reload — resolves the live runtime instead of
+ * the disposed one it captured.
+ */
+export const ROUTE_HEADER = "x-opencode-vibe-agent-generation"
+
 export type SessionKind = "primary" | "compaction" | "title" | "generate"
 
 export function parseKind(value: string | undefined): SessionKind | undefined {

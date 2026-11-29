@@ -96,6 +96,15 @@ export function followUp(users: ReadonlyArray<string>): string {
 }
 
 /**
+ * Whether a replayed message is the tail of a seed that carries `lastUser` (§3.1).
+ * The seed closes with its last block and the transcript tag, so a replay that ends
+ * with both is that seed's own final message.
+ */
+export function seedEndsWith(replay: string, lastUser: string): boolean {
+  return replay.endsWith(`${lastUser}\n${TRANSCRIPT_CLOSE}`)
+}
+
+/**
  * The visible notice a restarted session begins with (SPEC §3.4). It is a real
  * text part, so the user sees why the next request is not cache-warm.
  */

@@ -29,6 +29,9 @@
 //
 // Step shape:
 //   { "text": "..." } | { "thought": "..." }
+//   { "accept": "...", "messageId": "u1" }  // the user's own message, as Vibe
+//                                     journals it when it accepts a prompt and
+//                                     replays it on `session/load`
 //   { "call": { "id": "c1", "tool": "read_file", "input": { "filePath": "a" },
 //               "status": "completed", "text": "ok", "rawOutput": { "output": "…" } } }
 //   { "update": { "id": "c1", "status": "completed", "text": "ok" } }
@@ -56,6 +59,10 @@ interface Ask {
 interface Step {
   readonly text?: string
   readonly thought?: string
+  /** Vibe's copy of the user's message: what it accepted, and what it replays. */
+  readonly accept?: string
+  /** The journal entry an `accept` step belongs to, shared by its chunks. */
+  readonly messageId?: string
   readonly call?: {
     readonly id: string
     readonly tool: string
@@ -184,6 +191,10 @@ function send(message: Record<string, unknown>): void {
 }
 
 function notify(method: string, params: unknown): void {
+  // Logged as it leaves, so a test can wait for the exact notification the plugin is
+  // meant to have seen instead of sleeping on it.
+  const update = (params as { update?: { sessionUpdate?: unknown } } | undefined)?.update?.sessionUpdate
+  log({ ev: "send", method, ...(typeof update === "string" ? { update } : {}) })
   send({ method, params })
 }
 
@@ -303,6 +314,10 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
       update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: step.thought } }, sessionId)
       continue
     }
+    if (step.accept !== undefined) {
+      emitAccept(step, sessionId)
+      continue
+    }
     if (step.call) {
       const call = step.call
       update(
@@ -391,6 +406,24 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
     if (step.stop !== undefined) return step.stop
   }
   return "end_turn"
+}
+
+/**
+ * The `user_message_chunk` one step stands for: the journal entry Vibe holds for a
+ * message the user sent, emitted when it accepts the prompt and replayed by
+ * `session/load`. Both a prompt and a replay go through this one step.
+ */
+function emitAccept(step: Step, sessionId: string): boolean {
+  if (step.accept === undefined) return false
+  update(
+    {
+      sessionUpdate: "user_message_chunk",
+      content: { type: "text", text: step.accept },
+      messageId: step.messageId ?? "u1",
+    },
+    sessionId,
+  )
+  return true
 }
 
 /** One `session/request_permission`, answered or logged as failed. */
@@ -499,6 +532,7 @@ async function handle(line: string): Promise<void> {
       // counters past the reply, which is the other legal order.
       if (script.load?.usageAfterReply !== true) usage()
       for (const step of script.load?.replay ?? []) {
+        if (emitAccept(step, sessionId)) continue
         if (step.text !== undefined) {
           update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: step.text } }, sessionId)
         }

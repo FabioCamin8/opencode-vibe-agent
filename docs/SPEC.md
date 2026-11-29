@@ -43,11 +43,18 @@ managed/organisation deployments; client fs/terminal capabilities.
   policy, no trust-store handling. The environment is inherited minus `MISTRAL_API_KEY`; Vibe still selects the
   credential itself (it may load its own home `.env`), and §5 checks what it selected.
 - Plugin storage keeps `opencodeSessionId → {vibeSessionId, seen, inflight}` (`seen` = the count and hash of user
-  messages already delivered). `inflight` is written **before** a prompt is sent and replaced by the new `seen` when
-  the turn settles, so a row that still carries it describes a request whose outcome is unknown: such a row is refused
-  rather than resumed, and the turn is refused before anything is sent when the marker itself cannot be written.
-  After a plugin restart the same Vibe session is reopened with `session/load`; replayed updates are suppressed; a
-  busy lease (another live owner) or a missing saved session is reported as a clear error.
+  messages already delivered). `inflight` is written **before** a prompt is sent and is replaced by the new `seen` as
+  soon as Vibe's first notification that can only follow an accepted prompt arrives: Vibe journals the user message and
+  echoes it as a `user_message_chunk` before it runs anything, so a turn cut off mid-flight leaves a row that already
+  says what was delivered. A row that still carries `inflight` — the host died before that evidence, or the write and
+  its invalidation both failed — is never resumed on trust. The saved session is reopened with `session/load` and the
+  marker is settled against that replay: a replay ending with exactly the payload the marker describes proves delivery,
+  so the count catches up and the turn continues on that session with only the messages it adds. A replay that does not
+  prove it keeps the safe refusal with an explanation, because a compacted or trimmed replay lacks what would show the
+  arrival, and absence is not proof of non-delivery. Nothing is resent and no marker is cleared without that evidence.
+  After a plugin restart the same Vibe session is reopened with `session/load`; replayed updates are suppressed except
+  for this check; a busy lease (another live owner) or a missing saved session is reported as a clear error.
+  The turn is refused before anything is sent when the marker itself cannot be written.
 - Prompts for one session are serialised. Different sessions share the Vibe home through Vibe's per-session leases;
   two sessions in the same checkout are the user's responsibility (use worktrees).
 
@@ -66,8 +73,9 @@ managed/organisation deployments; client fs/terminal capabilities.
 ### 3.3 Utility requests
 OpenCode `title`, `compaction` and `generate` requests are not served by Vibe in v0.1.0. The `model.request` hook marks
 the request kind in a request header; a non-primary request reaching the provider fails with a clear error naming the
-OpenCode setting to change. The README configures OpenCode's title and compaction agents to a non-Vibe model. Vibe
-compacts its own session history natively.
+OpenCode setting to change. The same hook writes the effective agent and the serving plugin generation, which is what a
+cached language model routes by (§3.8). The README configures OpenCode's title and compaction agents to a non-Vibe
+model. Vibe compacts its own session history natively.
 
 ### 3.4 History lineage (the only fallback)
 If an OpenCode request does not extend the delivered user messages (edit, revert, fork, provider switch, host
@@ -118,6 +126,18 @@ is inferred. Output metadata is OpenCode's default 32 000 because Vibe publishes
 exists, so the figure is metadata for the host, never a capability claim. Advertised thinking levels are exactly the
 ones Vibe reports, with `Default` meaning no variant. `CATALOG_VERSION` is bumped whenever the shape changes, so a cache
 written without limits is discarded instead of served.
+
+### 3.8 Plugin reload and generation routing
+OpenCode caches one language model per location and serves it again after this plugin's hooks are replaced, so a model
+created by a retired generation would otherwise run on a disposed runtime
+(`packages/core/src/aisdk.ts:270-271,337-338`). Each activation therefore registers its runtime in a module-scope
+router under a fresh generation id, and the `model.request` hook — which OpenCode reads from the live generation on
+every request (`plugin/hooks.ts:88-96`, `session/model-request.ts:355`) — writes that id into a provider request header.
+The language model holds no runtime of its own: it resolves the generation per request, which keeps locations and
+sessions isolated. A request that no live generation backs is refused with a message stating that nothing was sent.
+Each generation still owns its children, permissions and storage. Disposal retires the generation before it disposes
+the runtime, and a stale finalizer cannot remove a newer registration of the same id. A reload still ends a turn that
+was running: the models are routed, the interrupted stream is not resumed.
 
 ## 4. Permissions
 
@@ -175,6 +195,11 @@ per-model `auto_compact_threshold` Vibe reports. A cancelled turn ends with `fin
 finish, although the session survives and the child is retired (§3.5). Skills are advertised by both sides: OpenCode's
 catalogue is forwarded with the system prompt while Vibe lists what it discovers itself, so a role whose catalogue is
 broad can load skills the host already described; the per-role catalogue belongs to the host's agent configuration.
+A plugin reload interrupts a running turn and does not resume its stream (§3.8): the delivered messages survive, so the
+next message continues the session, but the interrupted answer is not continued. Reconciliation is positive-only — a
+replay that does not end with the marker's payload keeps the session refused rather than risk a second execution
+(§3.1). A request served while no plugin generation is registered, as when the plugin fails to load, is refused with a
+message stating that nothing was sent; reloading the location or restarting OpenCode recovers it (§3.8).
 
 ## 7. README scope
 Install and sign-in; assigning Vibe models to OMO Slim agents (preset with DeepSeek V4.1 Flash and GLM 5.3 Flash, IDs
