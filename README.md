@@ -143,7 +143,7 @@ Every value below is read from the installed runtime, never hardcoded. Two sourc
   stand in for. When that check fails, or a counter reset, the prompt stays unknown rather than being guessed.
   Accumulated input and cache consumption cannot travel beside occupancy through OpenCode's provider interface, which
   offers one `tokens` object for both; the input side therefore describes the last call, and the meter's sum still
-  includes the turn's output.
+  includes the turn's output. Upstream: [opencode#67166](https://github.com/anomalyco/opencode/issues/67166).
 
 The values one pinned runtime reported on 2026-11-29 (`GET /api/model`, provider `vibe-agent`):
 
@@ -327,7 +327,10 @@ terminal or MCP capability to Vibe, so Vibe's own tools and servers are the only
 **Skills can be advertised twice, and loaded twice.** OpenCode appends its `<available_skills>` catalogue (every skill
 whose description it lists, 200+ on a machine with the usual collections) to the system prompt, and this adapter forwards
 that prompt verbatim; Vibe in turn advertises the skills it discovers for itself. Neither side is wrong, but a model that
-sees both can load a skill the host already described and pay its full content on top. Vibe's search order is
+sees both can load a skill the host already described and pay its full content on top. The forwarded catalogue is
+also what Vibe's slash-command preprocessing acts on, so a prompt that mentions a skill name can be executed as a
+command rather than read; upstream: [mistral-vibe#1703](https://github.com/mistralai/mistral-vibe/issues/1703).
+Vibe's search order is
 `skill_paths` → project `.vibe/skills` → project `.agents/skills` → `~/.vibe/skills` → `~/.agents/skills` (user global,
 Agent Skills standard). **Point `skill_paths` at the store you already have rather than copying files into a second
 one** — reusing a directory is not duplication, and nothing then needs syncing:
@@ -355,12 +358,12 @@ injects a synthetic instruction telling the model to call it. Both reach the sam
 - **Host MCP tools are capped at 60 s (B1).** Vibe 3.1.4 caps every tool call provided by an ACP *client* at 60 s —
   the program budget wins over any configured tool timeout. This design never exposes OpenCode tools to Vibe, so the cap
   does not apply here; it applies to MCP servers added by the *host*. Servers you configure in Vibe's own
-  `config.toml` run natively inside Vibe and are not affected.
+  `config.toml` run natively inside Vibe and are not affected. Upstream: [mistral-vibe#1692](https://github.com/mistralai/mistral-vibe/issues/1692).
 - **Approval feedback is grouped by session.** No OpenCode tool-call id reaches a provider, so OpenCode's UI attributes
   a relayed approval to the session, not to a specific message.
 - **Vibe writes to its own home.** Applying `model` and `thinking` persists them as your Vibe CLI defaults, and Vibe
   writes migration notes, session logs and caches there. Starting an adapter session can change what `vibe` runs by
-  default; `mode` is per session and does not leak.
+  default; `mode` is per session and does not leak. Upstream: [mistral-vibe#1704](https://github.com/mistralai/mistral-vibe/issues/1704).
 - **A request whose outcome is unknown is refused, not replayed.** The plugin records that a request is in flight
   before the prompt leaves, and clears that record when the turn settles. If the host dies in between — or the write
   that would clear it fails and so does its invalidation — the stored row still says "in flight", and the next host
@@ -382,7 +385,7 @@ injects a synthetic instruction telling the model to call it. Both reach the sam
 - **A host plugin reload ends running Vibe turns.** OpenCode reloads every plugin when a watched plugin directory or
   skills directory changes, for example while another local plugin is being rebuilt. The reload disposes this plugin's
   children; the next turn respawns and `session/load`s. `OPENCODE_DISABLE_FILEWATCHER=1` on the OpenCode process stops
-  that, at the cost of hot reload.
+  that, at the cost of hot reload. Upstream: [opencode#67116](https://github.com/anomalyco/opencode/issues/67116).
 - **A forced cancel restarts the child.** On cancel the plugin sends `session/cancel` and waits a bounded time. If the
   prompt does not settle, or the child's tree holds anything besides `vibe-acp`, the tree is terminated; the next turn
   joins that retirement, respawns and `session/load`s the session. A cancel during setup — before the prompt is sent —

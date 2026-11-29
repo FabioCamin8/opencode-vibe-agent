@@ -69,7 +69,7 @@ W1–W10 correctly require new evidence. Add exact install provenance, pre-assig
 
 ### m1 · The draft now labels the worker as a proposal
 
-The draft scopes the observations to 3.1.4 and distinguishes them from the proposed forwarding behavior. It treats the upstream pattern as precedent and asks about cancellable approvals. Its assertion question could ask whether the existing public Effect assertion is supported in a provider callback and whether interruption withdraws the host UI prompt. [Upstream draft](../upstream/COMMENT-DRAFT-ACP.md#L5).
+The draft scopes the observations to 3.1.4 and distinguishes them from the proposed forwarding behavior. It treats the upstream pattern as precedent and asks about cancellable approvals. Its assertion question could ask whether the existing public Effect assertion is supported in a provider callback and whether interruption withdraws the host UI prompt. [Upstream draft (superseded)](https://github.com/anomalyco/opencode/issues/65867#issuecomment-7259984353).
 
 ## New major · Pin credential origin before any live inference
 
