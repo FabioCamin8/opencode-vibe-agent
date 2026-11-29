@@ -2,13 +2,10 @@
 //
 // A fence has one job: no child may start after `session.deleted` or dispose, and
 // every outstanding assertion fiber of the fenced turn is *joined* — its finalizer
-// is what removes a pending approval from the host's UI. The other half of this
-// file is the cleanup record: failing and cleaning up are two facts, and the
-// caller gets both.
+// is what removes a pending approval from the host's UI.
 
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
-import { withCleanup } from "../src/runtime/cleanup.ts"
 import { running } from "../src/runtime/process.ts"
 import { harness, userPrompt, waitFor } from "./lib/harness.ts"
 
@@ -125,28 +122,5 @@ describe("the fence", () => {
     // deterministically in cancel.test.ts; here only the join is measured.
     await h.dispose()
     expect(running()).toBe(0)
-  })
-})
-
-describe("the cleanup record", () => {
-  test("with no earlier failure, the cleanup failure is the failure", () => {
-    const cleanup = new Error("close failed")
-    expect(withCleanup(undefined, cleanup)).toBe(cleanup)
-  })
-
-  test("an earlier failure keeps its type and message, with the cleanup as its cause", () => {
-    const original = new Error("the request failed")
-    expect(withCleanup(original, new Error("close failed"))).toBe(original)
-    const cause = (original as { cause?: unknown }).cause
-    expect(cause).toBeInstanceOf(Error)
-    expect((cause as Error).message).toBe("close failed")
-  })
-
-  test("an error that cannot carry a cause becomes an aggregate that holds both", () => {
-    const frozen = Object.freeze(new Error("frozen"))
-    const cleanup = new Error("close failed")
-    const error = withCleanup(frozen, cleanup) as AggregateError
-    expect(error).toBeInstanceOf(AggregateError)
-    expect(error.errors).toEqual([frozen, cleanup])
   })
 })

@@ -16,7 +16,6 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { AcpClient, type ConfigOption } from "./acp/client.ts"
-import { withCleanup } from "./runtime/cleanup.ts"
 import type { SpawnSeam, Teardown } from "./runtime/process.ts"
 
 export interface CatalogModel {
@@ -76,6 +75,25 @@ export async function discover(input: DiscoverInput): Promise<CatalogModel[]> {
   }
   if (failure !== undefined) throw failure
   return discovered ?? []
+}
+
+/**
+ * Failing and cleaning up are two facts. The request's own failure is what the
+ * caller propagates — its type and message decide the host's behaviour — so the
+ * cleanup is attached as its `cause`; an error that cannot carry one becomes an
+ * aggregate that holds both.
+ */
+function withCleanup(failure: unknown, cleanup: Error): unknown {
+  if (failure === undefined) return cleanup
+  if (failure instanceof Error) {
+    try {
+      Object.defineProperty(failure, "cause", { value: cleanup, configurable: true, writable: true })
+      return failure
+    } catch {
+      // A frozen error cannot carry a cause.
+    }
+  }
+  return new AggregateError([failure, cleanup], "vibe-agent: the request failed and its teardown also failed")
 }
 
 async function session(input: DiscoverInput, cwd: string): Promise<CatalogModel[]> {
