@@ -181,15 +181,20 @@ function nextSessionId(): string {
 
 /** The next 0-based value of one counter in the state directory. */
 function counter(name: string): number {
-  const path = join(stateDir, name)
-  let current = 0
-  try {
-    current = Number(readFileSync(path, "utf8").trim() || "0")
-  } catch {
-    current = 0
+  // Each fake agent is its own process and two sessions may prompt at the same
+  // moment, so a slot is claimed by creating it exclusively: exactly one process
+  // can create `<name>.<n>`, and the first slot it wins is its index. A
+  // read-modify-write on one file let two processes read the same value and both
+  // serve the same scripted turn.
+  const prefix = join(stateDir, name)
+  for (let index = 0; ; index += 1) {
+    try {
+      writeFileSync(`${prefix}.${index}`, "", { flag: "wx" })
+      return index
+    } catch (error) {
+      if ((error as { code?: string }).code !== "EEXIST") throw error
+    }
   }
-  writeFileSync(path, String(current + 1), "utf8")
-  return current
 }
 
 function log(entry: Record<string, unknown>): void {

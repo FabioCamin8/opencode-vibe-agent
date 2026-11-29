@@ -52,7 +52,9 @@ function alive(pid: number): boolean {
   }
 }
 
-describe("fail closed", () => {
+// The refusal only exists on Windows: on POSIX the process group is the owner and
+// a child is always containable, so these three cases cannot be reached there.
+describe.skipIf(!WINDOWS)("fail closed", () => {
   test("no containment path refuses the run and kills the child", async () => {
     const pidFile = join(dir(), "pid")
     const error = await (async () => {

@@ -84,7 +84,7 @@ describe("A2 discovery", () => {
     expect(Object.keys(env).sort()).toEqual(["MISTRAL_API_KEY", "PATH", "VIBE_HOME"])
   })
 
-  test("a child that cannot be contained is refused", async () => {
+  test.skipIf(process.platform !== "win32")("a child that cannot be contained is refused", async () => {
     const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
     await expect(
       discover({

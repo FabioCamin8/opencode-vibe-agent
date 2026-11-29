@@ -1,0 +1,62 @@
+{
+  "name": "opencode-vibe-agent",
+  "version": "0.1.0",
+  "description": "Mistral Vibe as an OpenCode V2 provider: the official ACP runtime, your Vibe subscription, Vibe's own agent loop and tools",
+  "type": "module",
+  "license": "MIT",
+  "author": "the opencode-vibe-agent authors",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "opencode-provider",
+    "mistral",
+    "mistral-vibe",
+    "vibe",
+    "acp",
+    "agent-client-protocol",
+    "ai-sdk",
+    "coding-agent"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PVLPM/opencode-vibe-agent.git"
+  },
+  "homepage": "https://github.com/PVLPM/opencode-vibe-agent#readme",
+  "bugs": {
+    "url": "https://github.com/PVLPM/opencode-vibe-agent/issues"
+  },
+  "exports": {
+    ".": "./src/plugin.ts",
+    "./plugin": "./src/plugin.ts"
+  },
+  "files": [
+    "src",
+    "NOTICE",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "packageManager": "bun@1.3.14",
+  "scripts": {
+    "verify": "bun run typecheck && bun run test",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test --timeout 30000",
+    "verify:release-version": "node scripts/verify-release-version.mjs",
+    "pack:release-package": "node scripts/pack-release-package.mjs",
+    "verify:release-artifact": "node scripts/verify-release-artifact.mjs",
+    "verify:package-contents": "node scripts/verify-package-contents.mjs",
+    "smoke:packed-package": "bun scripts/smoke-packed-package.mjs"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.12.0",
+    "@opencode/plugin": "2.4.2",
+    "effect": "4.1.0"
+  },
+  "devDependencies": {
+    "@ai-sdk/provider": "3.0.8",
+    "@types/bun": "^1.4.5",
+    "@types/node": "^24.12.2",
+    "typescript": "^7.0.2"
+  }
+}
