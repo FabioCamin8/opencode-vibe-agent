@@ -45,10 +45,11 @@ On Windows use forward slashes or escaped backslashes, and point `binary` at `..
 | `args` | string array | Extra arguments for `vibe-acp`. |
 
 When `binary` is unset the plugin looks, in order, at `VIBE_ACP_PATH`, the absolute entries of `PATH`,
-`~/.t3/tools/mistral-vibe/<version>/<platform>/`, and the `uv` tool directory. Only canonical absolute files are
-accepted; a relative `PATH` entry is skipped, and nothing is resolved through the working directory or through a link
-an unprivileged writer could replace. There is no provenance check beyond that. When nothing is found the provider stays
-registered with no models.
+`~/.t3/tools/mistral-vibe/<version>/<platform>/`, and the `uv` tool directory. A candidate is accepted only when it is
+an absolute path to an existing file and `realpath` resolves it to one (`src/runtime/locate.ts:34-45`); a relative
+`PATH` entry is skipped, so nothing resolves against this process's working directory. That is the whole check: the
+executable is followed to its target and no ownership, mode or provenance test is made, and a `PATH` entry is trusted
+the way any CLI trusts it. When nothing is found the provider stays registered with no models.
 
 ## Sign in (once)
 
@@ -69,8 +70,9 @@ plugin does not care which; it checks what Vibe selected, below.
 
 ### What the credential gate verifies
 
-Before the first prompt of each Vibe session, and again after any effective model change, the plugin reads
-`identity/read` and `account/read` and requires all of:
+Before the first prompt of each Vibe session, and again after any effective model change, the plugin calls Vibe's two ACP
+extensions — `_identity/read` and `_account/read`; the leading `_` is ACP's extension prefix, which the router strips
+before Vibe matches `identity/read` and `account/read` — and requires all of:
 
 - **no organisation or workspace** — this provider serves local, non-managed deployments only;
 - **status `ready`** — Vibe answers this only when the selected model runs on its own inference backend;
@@ -101,39 +103,67 @@ level.
 
 ### Assigning Vibe models to OMO Slim agents
 
-Oh My OpenCode Slim reads per-agent overrides from `~/.config/opencode/oh-my-opencode-slim.json` under
-`presets.<active-preset>.<agent>` (`model`, `variant`, `prompt`, `permission`, `temperature`, `color`, `options`,
-`inheritModelFrom`). A preset that routes the tree to Vibe:
+Oh My OpenCode Slim reads per-preset agent overrides from `~/.config/opencode/oh-my-opencode-slim.json` under
+`presets.<preset>.agents.<agent>` — the canonical form; the inline `presets.<preset>.<agent>` form is accepted too. Each
+agent takes `model`, `variant`, `prompt`, `permission`, `temperature`, `color`, `options` and `inheritModelFrom`
+(`.upstream/oh-my-opencode-slim/src/config/schema.ts`, `normalizePreset` in `presets.ts`). The roles are `orchestrator`,
+`explorer`, `oracle`, `designer`, `fixer`, `observer`, plus `council` and `councillor`
+(`src/agents/role-definitions.ts`, `src/config/agent-roles.ts`).
+
+**Keep the orchestrator on the host provider it already uses and put Vibe on the worker roles.** The orchestrator's job
+is to call host tools — `task`, `read`, `grep`, `edit`, the skills and MCP servers OpenCode provides — and this adapter
+exposes none of them to Vibe: Vibe runs its own tool loop, with its own tools, skills and MCP servers. An orchestrator on
+`vibe-agent` would therefore drive nothing in OpenCode. The workers are where Vibe fits: they receive a task as text and
+act inside the workspace.
 
 ```json
 {
   "presets": {
     "vibe": {
-      "orchestrator": { "model": "vibe-agent/deepseek-v4-1-flash-1017", "variant": "high" },
-      "explorer": { "model": "vibe-agent/zai-glm-5-3-flash", "variant": "low" },
-      "librarian": { "model": "vibe-agent/zai-glm-5-3-flash", "variant": "low" },
-      "fixer": { "model": "vibe-agent/deepseek-v4-1-flash-1017", "variant": "max" },
-      "oracle": { "model": "vibe-agent/deepseek-v4-1-flash-1017", "variant": "high" }
+      "extends": "claude-openai-mistral",
+      "agents": {
+        "explorer": { "model": "vibe-agent/zai-glm-5-3-flash", "variant": "low" },
+        "oracle": { "model": "vibe-agent/deepseek-v4-1-flash-1017", "variant": "high" },
+        "designer": { "model": "vibe-agent/deepseek-v4-1-flash-1017", "variant": "high" },
+        "fixer": { "model": "vibe-agent/deepseek-v4-1-flash-1017", "variant": "max" },
+        "observer": { "model": "vibe-agent/zai-glm-5-3-flash", "variant": "low" }
+      }
     }
   }
 }
 ```
 
-Replace both ids and every `variant` with what your discovery returned. Keep such a preset non-default: switching back
-to your own preset is the rollback path.
+`extends` inherits the rest — including the orchestrator's model — from the preset you already use; name your own preset
+there. Replace both ids and every `variant` with what your discovery returned. Keep such a preset non-default: switching
+back to your own preset is the rollback path.
 
-**Title and compaction must run on a non-Vibe model.** Vibe keeps its own title and compaction, and this provider serves
-only primary requests, so point OpenCode's `small_model` (titles) and `compaction.model` (or `small_model`) at a model
-from another provider. A `title`, `compaction` or `generate` request that still reaches this provider fails with an error
-naming the setting to change; nothing is sent to Vibe.
+**Title and compaction must run on a non-Vibe model, and neither setting is `small_model`.** Vibe keeps its own title
+and compaction, and this provider serves only primary requests, so OpenCode has to be told explicitly:
+
+```json
+{
+  "agents": {
+    "title": { "model": "anthropic/claude-haiku-4-5" },
+    "compaction": { "model": "anthropic/claude-haiku-4-5" }
+  }
+}
+```
+
+Those are the keys: a model selection is `"<provider>/<model>"` or `{ "providerID", "model", "variant" }`
+(`packages/schema/src/config/model.ts:16-20`), and both agents take one (`packages/schema/src/config/agent.ts:12`). The
+legacy `small_model` is migrated to the `title` agent only (`packages/core/src/config/normalize.ts:137-146`), so it
+never moves compaction; a compaction summary is written by the `compaction` agent's model, falling back to the session's
+own model when that agent has none (`packages/core/src/session/compaction.ts:283-292`). Any provider works — point both
+at a model you already run. A `title`, `compaction` or `generate` request that still reaches this provider fails with an
+error naming `agents.title.model` or `agents.compaction.model`; nothing is sent to Vibe.
 
 ## Approval modes
 
 `mode` is a per-model option with four values, default **`ask`**:
 
-| `mode` | What Vibe may do without asking |
+| `mode` | What Vibe may do without asking OpenCode |
 | --- | --- |
-| `ask` (default) | nothing; every operation Vibe considers an effect needs approval |
+| `ask` (default) | nothing is auto-approved, so every operation Vibe considers an effect asks. It is not a guarantee that OpenCode sees everything: operations Vibe never asks about still bypass it (see [what OpenCode does and does not decide](#what-opencode-does-and-does-not-decide)) |
 | `accept-edits` | edits inside the working directory |
 | `smart-approve` | whatever a Vibe utility model decides to allow |
 | `auto-approve` | everything |
@@ -194,10 +224,15 @@ non-Vibe agent.
 These live in your own Vibe configuration and are yours to change; the plugin never writes or overwrites them. They
 reduce the number of operations that bypass OpenCode:
 
-- **Read asks.** In `~/.vibe/config.toml`, listing `read_file` in `ask_tools` (or Vibe's equivalent per-tool mode)
-  makes reads ask too, so they reach OpenCode's rules. Expect more prompts.
-- **Empty shell allowlist.** Vibe ships a shell allowlist for commands it runs without asking. Emptying it makes every
-  command ask. Vibe's own migrations may refill an empty allowlist once, so re-check after an upgrade.
+- **Read asks.** In `~/.vibe/config.toml`, `[tools.read_file]` with `permission = "ask"` makes reads ask, so they reach
+  OpenCode's rules. Expect more prompts. The setting is Vibe's per-tool `permission`, one of `always`, `never`, `ask`
+  (`vibe/core/tools/models.py:14-17`), read when the tool's config is resolved (`vibe/core/tools/manager.py:434-456`);
+  `read_file` is the tool name Vibe announces (`vibe/core/config/_setting_keys.py:78`).
+- **Shell allowlist.** `[tools.bash] allowlist = [...]` names the commands Vibe runs without asking
+  (`vibe/core/tools/builtins/bash.py:962-964`). Emptying it makes every command ask — but an empty list is not stable:
+  Vibe's own migration adds `find` back whenever the key exists without it (`vibe/core/config/_migration.py:176-193`),
+  and a one-shot migration re-adds the default read-only commands after an upgrade
+  (`_migration.py:22-24,196-211`). Re-check after an upgrade instead of assuming the list stayed empty.
 
 Neither setting is enforced by this plugin, and neither is required for it to work.
 
@@ -228,8 +263,13 @@ terminal or MCP capability to Vibe, so Vibe's own tools and servers are the only
   cache-warm. There is no other recovery.
 - **A forced cancel restarts the child.** On cancel the plugin sends `session/cancel` and waits a bounded time. If the
   prompt does not settle, or the child's tree holds anything besides `vibe-acp`, the tree is terminated; the next turn
-  respawns and `session/load`s the session. A cancelled turn's external effects and cache state are not guaranteed, and
-  a prompt with an unknown outcome is never resubmitted (the host retry veto is kept).
+  joins that retirement, respawns and `session/load`s the session. A cancel during setup — before the prompt is sent —
+  retires the child the same way, so the session's queue cannot wait on a handshake. A cancelled turn's external effects
+  and cache state are not guaranteed, and a prompt with an unknown outcome is never resubmitted (the host retry veto is
+  kept).
+- **A crashed child is retired, not inherited.** If `vibe-acp` exits on its own mid-turn, the plugin terminates what is
+  left in its containment — descendants included — and the turn fails; it is not retried. The next turn respawns and
+  `session/load`s.
 - **Title, compaction and generate need a non-Vibe model** (see above).
 - **Local, non-managed deployments only.** Organisation or workspace tenancy is refused.
 - **No context window is reported.** ACP publishes none, and the size Vibe sends with its usage updates is its

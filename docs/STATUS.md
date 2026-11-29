@@ -602,3 +602,129 @@ config writing, no flags and no dormant modes.
   as a regression.
 - The `model` and `thinking` writes hit the user's own Vibe home, so a session can change the Vibe CLI's
   defaults. Documented as a limitation (SPEC §6); not mitigated by design.
+
+## Fix round after the review of Phase B (2026-11-30)
+
+The independent review of `7310a3f` returned one blocker, five majors and three minors on the ACP adapter, plus a list
+of simplifications. All are addressed inside the approved architecture: no new dependency, no flag, no dormant mode,
+no generated home, no tool policy, no permission evaluator. Production LOC came out flat rather than the requested
+−95…−165 (the findings add about 110 lines of behaviour, the simplifications remove about 120); the numbers are under
+"Verification".
+
+### Per finding
+
+**1 — extension method names (BLOCKER). FIXED.** `src/acp/client.ts:219,224` sends `_identity/read` and `_account/read`;
+the leading `_` is ACP's extension prefix, and the router strips it before Vibe matches `identity/read`
+(`.upstream/mistral-vibe/vibe/acp/agent.py:1259,1337,1342`). The JS SDK has no extension-method helper — `request` sends
+the string verbatim, and its documented way to register a custom method is a parser, not a prefixed name
+(`node_modules/@agentclientprotocol/sdk/dist/v1/stable/bindings.d.ts:580-593,659-670`) — so the wire name is written in
+the client and nothing double-prefixes it. `test/fake/agent.ts` now implements only the `_`-prefixed forms and logs every
+method it does not implement (`ev: "unsupported"`), so a bare name fails loudly instead of passing. Tests:
+`test/sessions.test.ts` "the credential gate uses the `_`-prefixed extension wire names"; the wire-name assertions in
+`test/allowance.test.ts` and `test/sessions.test.ts` were moved to the prefixed names.
+
+What could be verified locally: `.upstream/mistral-vibe/pyproject.toml:31` pins `agent-client-protocol==0.11.0`, but the
+router is not extracted anywhere on this machine — no site-packages, no uv/pip cache entry, and the installed bundle is a
+PyInstaller image whose payload carries no plaintext `agent_client_protocol` string. Vibe's own side is verifiable:
+`ext_method` matches the *bare* names, so something strips a prefix, and Vibe's tests reach `ext_method` in-process with
+bare names and never over the wire. The prefix itself is therefore inferred, not read.
+
+**2 — permission mapping (MAJOR). FIXED.** `git_bash` and `powershell` map to `shell` on `command`
+(`src/acp/permission.ts:79-80`; names from `vibe/app_server/_effect_models.py:13`), beside `bash` and `process.start`.
+The `outside_directory` scopes are computed before the native/generic branch (`src/acp/permission.ts:159`), so a relayed
+tool carrying that scope is checked too (`external()` at `:178`). Tests: `test/permission.test.ts` "bash, git_bash,
+powershell and process.start are the native shell action" and "an outside_directory scope becomes external_directory
+first, for any tool".
+
+**3 — config selection verification (MAJOR). FIXED.** A write counts only when the answer carries the requested effective
+value; a missing value is a failure like a different one (`src/acp/sessions.ts:641-680`). Each successful write updates
+the cached options at once, and any uncertainty — a rejected write, an unverified one, an error later in the sequence —
+drops the cache and retires the child (`src/acp/sessions.ts:620-639`), so the next turn re-applies every setting from
+scratch. Tests: `test/sessions.test.ts` "an effective value that disagrees with the request is refused" (now also
+asserting the respawn) and "an answer that omits the effective value is a failure too".
+
+**4 — child exit (MAJOR). FIXED.** The child's own exit goes through the same retirement as every other end, guarded by
+client identity so a stale exit cannot touch a newer child (`src/acp/client.ts:174`, `src/acp/sessions.ts:905-917`), and
+that retirement terminates the job or group, so surviving descendants die (`src/acp/sessions.ts:919-947`; the immediate
+mode calls `terminate()` before `close()`). The next turn awaits the retirement before it respawns and `session/load`s
+(`src/acp/sessions.ts:528`), and the failed prompt is not retried. Test: `test/sessions.test.ts` "a crash mid-turn is
+retired with its descendants, and the next turn loads" — the fake starts a real grandchild and exits; the test asserts
+the descendant dies, the registry returns to zero, and the next turn loads the session.
+
+**5 — abort during setup (MAJOR). FIXED.** The aborted signal is checked after the storage restore
+(`src/acp/sessions.ts:395-399`), and a fence while no prompt was sent retires the child instead of waiting for a settle
+(`src/acp/sessions.ts:884-893`), so the per-session queue cannot stick on a handshake, a `session/load` or the credential
+gate. Test: `test/cancel.test.ts` "an abort while the session is still opening retires the child and settles".
+
+**6 — README routing (MAJOR). FIXED.** The orchestrator stays on its host provider and Vibe is assigned to the worker
+roles — `explorer`, `oracle`, `designer`, `fixer`, `observer`
+(`.upstream/oh-my-opencode-slim/src/config/agent-roles.ts:2-8`) — with the reason stated: this adapter exposes no OMO
+host tool to Vibe, so a Vibe orchestrator could not dispatch. Title and compaction are shown explicitly as
+`agents.title.model` and `agents.compaction.model` (`.upstream/opencode/packages/schema/src/config/agent.ts:12`; model
+selection `packages/schema/src/config/model.ts:16-20`), with the legacy `small_model` → `title`-only migration
+(`packages/core/src/config/normalize.ts:137-146`) and compaction selection through the `compaction` agent
+(`packages/core/src/session/compaction.ts:283-292`). The refusal message names those keys (`src/config.ts:47-56`). Tests:
+`test/sessions.test.ts` A12 and `test/plugin.test.ts` ingress.
+
+**7 — usage (MINOR). FIXED.** Every terminal path folds the turn's cumulative counters into the baseline before it
+reports the delta (`src/acp/sessions.ts:503-515`), so a cancelled or failed turn is not charged to the next one. A
+`usage_update` is the baseline until this turn's prompt is sent — before or after the `session/load` reply — and this
+turn's fallback only while that prompt is in flight (`src/acp/sessions.ts:721-737`). Tests: `test/sessions.test.ts`
+"counters that arrive after the session/load reply are still the baseline", "a failed turn's counters advance the
+baseline", "a cancelled turn that settled with counters advances the baseline too".
+
+**8 — bookkeeping (MINOR). FIXED.** `seen` moves only once the prompt was dispatched (`src/acp/sessions.ts:491-501`); a
+storage write failure is an error on the turn (`src/acp/sessions.ts:439-456`); an empty prompt is never sent — a request
+that adds no user message is refused with a clear message (`src/acp/sessions.ts:471-477`); a lineage restart retires the
+old child before the seeded session opens (`src/acp/sessions.ts:595-609`). Tests: `test/sessions.test.ts` "a mapping that
+cannot be stored fails the turn instead of vanishing", "a request that adds no user message is refused instead of
+prompting an empty turn", and the A7 lineage test now asserts the second child.
+
+**9 — docs (MINOR). FIXED.** The `ask` row no longer implies silence and links to what OpenCode does and does not decide;
+the `ask_tools` example is gone, replaced by settings that exist in Vibe 3.1.4 — `[tools.read_file] permission = "ask"`
+(`vibe/core/tools/models.py:14-17`, `vibe/core/tools/manager.py:434-456`) — and `[tools.bash] allowlist` with the
+migration that refills it (`vibe/core/tools/builtins/bash.py:962-964`,
+`vibe/core/config/_migration.py:22-24,176-211`); the `locate.ts` claim is narrowed to what `realpath` actually gives; and
+`docs/CONFIG-CHANGES.md` records that discovery and config selection write model/thinking into the Vibe home and that a
+live gate needs a `~/.vibe/config.toml` backup.
+
+### Simplifications
+
+- One per-turn map (`live.calls`, with `consumed`/`settled` flags) replaces `calls`/`announced`/`settled`/`open`
+  (`src/acp/sessions.ts:106-130,750-786`), and one `track()` replaces `announce()` + `settle()`.
+- One retirement entry point with `graceful` and `immediate` modes (`src/acp/sessions.ts:919-947`), single-flight and
+  joined by the next spawn; the fence's bounded settle and the runtime's teardown share one helper (`settles`,
+  `src/runtime/process.ts:96-114`); the Windows membership check is unchanged.
+- Discovery's cleanup layering is folded into `src/catalog.ts:56-107`; `src/runtime/cleanup.ts` is gone, and a primary
+  failure still survives a failing scratch removal.
+- Dropped: `Rendered.system`, the `update.name` tool-name fallback, the speculative `rawOutput`/`_meta.error` result
+  fields, unused ACP response and option fields, and exports that were only internal or dead (`Rendered`, `isDirectory`,
+  `translate`, `AuthError`, `Tail.empty`, `job.available`). Repeated SPEC commentary in comments was trimmed.
+
+### Verification
+
+- `bun test`: 132 pass, 1 platform skip, 0 fail (133 across 10 files), stable over five consecutive runs.
+- `bunx tsc --noEmit`: clean. `tsc --noUnusedLocals --noUnusedParameters` over `src` alone: clean (throwaway config, not
+  committed).
+- Metrics, same counting as earlier rounds (every line of every `.ts` file, comments included):
+
+  | | before this round | after |
+  | --- | --- | --- |
+  | production | 3,177 LOC / 14 files | 3,188 LOC / 13 files |
+  | tests | 2,888 LOC / 15 files | 3,141 LOC / 15 files |
+  | runtime deps | 4 | 4 (`@agentclientprotocol/sdk`, `@ai-sdk/provider`, `@opencode/plugin`, `effect`) |
+  | dev deps | 2 | 2 (`@types/bun`, `@types/node`) |
+
+- The requested −95…−165 production LOC was **not** reached: the findings add real behaviour (exit retirement, cache
+  invalidation plus retirement, setup aborts, delivery and usage bookkeeping) and the simplifications above only offset
+  it, leaving +11 with one file fewer. Nothing was cut from user-facing error messages or from behaviour to reach a
+  number.
+- Nothing was published or tagged; no `vibe-acp`, OpenCode or model was run; `~/.vibe`, the OS keyring, the T3 state, any
+  `vibe-acp.exe` this round did not start, and `~/.t3/ORCHESTRATION.md` were not touched.
+
+### Open items
+
+- **A1, A4, A5, A8, A13 and the live halves of the rest** are still unrun (unchanged from Phase B).
+- **The `_` prefix on the extension methods is inferred, not read** (see finding 1). One live call settles it; if the
+  router did not strip the prefix, the gate would answer `-32601` and the request would fail closed, never run unverified.
+- **D4** (enforced read-only roles) is still the owner's call.
