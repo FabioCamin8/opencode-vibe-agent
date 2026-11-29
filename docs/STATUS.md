@@ -793,3 +793,26 @@ D4's record is the owner's reply, verbatim: "Yes, use Vibe. Continue". The READM
 - **An unconfirmed Windows teardown needs a human.** Findings 1 and 3 make the plugin refuse rather than start beside a
   tree nobody proved gone; when that refusal appears, something outside this plugin has to release it. No automated
   recovery is attempted, by design.
+
+## Re-check 2 of fix round C2, live gate L0 and the last two fixes (2026-11-29)
+
+Re-check 2 (Oracle, `gpt-6.2-sol` medium, at 5b39ace): go for a read-only probe, no-go for inference until three items
+were closed. All three are now closed:
+
+1. **Settings drift during the account preflight (Major)** — fixed in 9b45a45. The latest config snapshot is verified
+   again immediately before `session/prompt`. If the model moved during `_identity/read`/`_account/read`, the account
+   attestation is dropped and the turn is refused with nothing sent. Test: `test/allowance.test.ts`, "a model switch
+   pushed during the account read …".
+2. **A stale mapping reloaded after a double storage failure (Minor)** — fixed in 9b45a45. The entry is marked unsafe for
+   the process lifetime, `restore()` never rereads the row, and the next turn opens a fresh, seeded session. A later
+   successful write clears the flag. Test: `test/sessions.test.ts`, "a stale saved row is never reloaded …", which uses a
+   previously saved mapping.
+3. **PAYG `bool(payg)` upstream** — resolved by the owner, not by code. Upstream Vibe reports an unknown PAYG value as
+   `false`, so the gate cannot distinguish "off" from "unknown". The owner disabled pay-as-you-go in the Mistral account
+   ("Payg is off, i have only vibe quota left") and directed: "Keep the existing fail-closed PAYG check. Do not build
+   additional billing infrastructure." The gate still refuses anything other than a literal `false`.
+
+Live gate L0 (`docs/gates/L0.md`, 130b3f1) confirmed the `_`-prefixed extension names live, so the open item "the `_`
+prefix is still inferred" is closed. It also corrected the identity rule: an id is required, and the Team plan is refused.
+
+Verification at 9b45a45: `bun test` 142 tests, 141 pass, 1 platform skip, 0 fail; `bunx tsc --noEmit` clean.
