@@ -20,7 +20,16 @@ Backup dir: `C:\Users\User\.config\opencode\backup-opencode-mistral-vibe-2026112
 Active OMO preset at baseline: `claude-openai-mistral`.
 
 ## Change log
-(none yet)
+Live-gate backups (2026-11-29, before any live run): `opencode.json` 171aeef4…, `oh-my-opencode-slim.json` 71dee982…,
+`~/.vibe/config.toml` 3108a3c9… (the effective Vibe config; it changed since the 2026-11-28 baseline through ordinary Vibe
+use). Copies are in the session scratchpad, not in the repo.
+
+| When (UTC) | File | Change | Restore |
+| --- | --- | --- | --- |
+| 2026-11-29 07:55 onward | none | The test server gets the plugin entry, `agents.title`/`agents.compaction` and two host flags through its process environment only: `OPENCODE_CONFIG_CONTENT`, `OPENCODE_DISABLE_FILEWATCHER=1`, `OPENCODE_DISABLE_CLAUDE_CODE_SKILLS=1`. Runs use `--archived`. | Nothing to restore: no file is written. |
+| 2026-11-29 08:47 | `~/.config/opencode/oh-my-opencode-slim.json` | Added the non-default preset `vibe-test` (extends `claude-openai-mistral`; `fixer` → `vibe-agent/deepseek-v4-1-flash-1017` `low`, `explorer` → `vibe-agent/zai-glm-5-3-flash` `low`). The active `preset` is unchanged; the test server selects it with `OH_MY_OPENCODE_SLIM_PRESET=vibe-test`. | Copy the backup back and check the hash 71dee982…. |
+| 2026-11-29 ~09:00 | `~/.vibe/config.toml` | Not edited by hand: the live turns' `thinking=low` selection persisted as Vibe's default for `zai-glm-5-3-flash` and `deepseek-v4-1-flash-1017` (was `max`), as documented. | Restored from the backup (3108a3c9…). |
+| 2026-11-29 ~09:00 | `~/.config/opencode/oh-my-opencode-slim.json` | **Restored** from the backup; hash 71dee982… again. `opencode.json` was never changed (171aeef4…). | Done. |
 
 ## What this plugin changes on its own (read this before the first live run)
 

@@ -816,3 +816,11 @@ Live gate L0 (`docs/gates/L0.md`, 130b3f1) confirmed the `_`-prefixed extension 
 prefix is still inferred" is closed. It also corrected the identity rule: an id is required, and the Team plan is refused.
 
 Verification at 9b45a45: `bun test` 142 tests, 141 pass, 1 platform skip, 0 fail; `bunx tsc --noEmit` clean.
+
+## Phase D live gates (2026-11-29)
+
+A1–A6 and A8–A12 pass live (`docs/gates/LIVE.md`), including OMO Slim with Vibe `fixer` and `explorer` workers under the
+owner's own orchestrator. A7 stays a test gate. Six findings were recorded; four became README limitations (Git Bash
+paths, `opencode run` stalls, host plugin reloads, cancelled-turn usage). None is a defect in the plugin's own paths.
+The opt-in `VIBE_AGENT_DEBUG` diagnostics were added to produce the lifecycle evidence. All three configuration files are
+back to their pre-run hashes, and no test process remains.

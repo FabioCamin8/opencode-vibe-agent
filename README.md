@@ -270,6 +270,18 @@ terminal or MCP capability to Vibe, so Vibe's own tools and servers are the only
   delivered (you edited or reverted a message, switched provider, restored a fork), the plugin starts a new Vibe
   session seeded with the rendered OpenCode history and streams a short visible notice. That first request is not
   cache-warm. There is no other recovery.
+- **On Windows a model may pass Git Bash paths to file tools.** Vibe's shell there is Git Bash, and a model sometimes
+  writes `/c/Users/...` into `write_file` or `edit`. Vibe resolves that outside the workspace and asks for an
+  outside-directory scope, which reaches OpenCode as `external_directory` on `C:/c/Users/...`. Deny it: approving would
+  write under `C:\c\...`. In the live run the model then fell back to the shell, which OpenCode's `shell` rules govern.
+- **A cancelled turn's usage is not attributed.** The turn reports zero tokens; the next turn's delta starts from the
+  reloaded session's own counters.
+- **`opencode run` can stall after an interrupted turn** (OpenCode 2.4.2 CLI, observed live): the client posts nothing
+  and waits. The same follow-up through the TUI or the server API proceeds and `session/load`s the session normally.
+- **A host plugin reload ends running Vibe turns.** OpenCode reloads every plugin when a watched plugin directory or
+  skills directory changes, for example while another local plugin is being rebuilt. The reload disposes this plugin's
+  children; the next turn respawns and `session/load`s. `OPENCODE_DISABLE_FILEWATCHER=1` on the OpenCode process stops
+  that, at the cost of hot reload.
 - **A forced cancel restarts the child.** On cancel the plugin sends `session/cancel` and waits a bounded time. If the
   prompt does not settle, or the child's tree holds anything besides `vibe-acp`, the tree is terminated; the next turn
   joins that retirement, respawns and `session/load`s the session. A cancel during setup — before the prompt is sent —
@@ -284,6 +296,13 @@ terminal or MCP capability to Vibe, so Vibe's own tools and servers are the only
 - **No context window is reported.** ACP publishes none, and the size Vibe sends with its usage updates is its
   compaction budget, not the model window. Per-turn usage is a delta from the session baseline, tolerant of absent
   counters and resets.
+
+### Diagnostics
+
+Set `VIBE_AGENT_DEBUG=1` in the OpenCode process environment to print one line per lifecycle event to stderr
+(`child.started`, `session.created|loaded|reused`, `permission.answered`, `turn.fenced`, `session.retired`, ...). The
+lines carry session ids, tool names, outcomes and reasons, never prompt, file or credential content. Start the server
+with `--print-logs` to see them.
 
 ## What is written where, and rollback
 
