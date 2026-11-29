@@ -65,6 +65,70 @@ function seeded(storage: MemoryStorage, prompt: LanguageModelV3Prompt, count = 1
   storage.values.set(STORAGE_SESSION + "session-1", { vibeSessionId: id, seen: seenOf(prompt, count) })
 }
 
+describe("delivery accounting", () => {
+  // A prompt Vibe answered with an error was never taken. The counts must not move, and
+  // the next attempt has to send that message again instead of skipping it.
+  test("a prompt Vibe refused is not recorded as delivered", async () => {
+    const storage = new MemoryStorage()
+    const h = harness(
+      {
+        turns: [[{ text: "a" }], [{ failPrompt: "the turn was refused" }], [{ text: "b" }]],
+        // Silent, so acceptance can only come from the answer itself.
+        silent: true,
+      },
+      { storage },
+    )
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    const second = await h.settle({ prompt: conversation("one", "two") })
+    expect(String((second.error as Error).message)).toContain("the turn was refused")
+
+    const row = storage.values.get(STORAGE_SESSION + "session-1") as {
+      seen?: { count: number }
+      messages?: number
+      inflight?: unknown
+    }
+    // One message reached Vibe, the refused one did not, and no marker is left: the
+    // refusal is not the ambiguous case.
+    expect(row.seen?.count).toBe(1)
+    expect(row.messages).toBe(1)
+    expect(row.inflight).toBeUndefined()
+
+    // The next turn sends the refused message again rather than assuming it arrived.
+    const third = await driveTurn(h.sessions, { prompt: conversation("one", "two", "three") })
+    expect(text(third)).toBe("b")
+    expect(h.prompts()).toHaveLength(3)
+    expect(h.prompts()[2]).toContain("two")
+    expect(h.prompts()[2]).toContain("three")
+    await h.dispose()
+  })
+
+  test("a child that dies before any evidence leaves the marker for the replay", async () => {
+    const storage = new MemoryStorage()
+    // The prompt is dispatched and the runtime dies without echoing it: whether Vibe
+    // took it is unknown, so nothing may be recorded either way.
+    const h = harness({ turns: [[{ text: "a" }], [{ exit: 1 }]], silent: true }, { storage })
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    await h.settle({ prompt: conversation("one", "two") })
+
+    const row = storage.values.get(STORAGE_SESSION + "session-1") as {
+      seen?: { count: number }
+      inflight?: { count?: number }
+    }
+    expect(row.seen?.count).toBe(1)
+    expect(row.inflight?.count).toBe(2)
+
+    // The exit handler retires the dead child before anything else starts.
+    await waitFor(() => (h.events.some((event) => event.event === "child.exited") ? true : undefined))
+    // Nothing may continue on that session until `confirm` settles it against a replay,
+    // and this process reads it exactly as a restarted one would.
+    const next = await h.settle({ prompt: conversation("one", "two", "three") })
+    expect(String((next.error as Error).message)).toContain("does not contain the message")
+    expect(h.prompts()).toHaveLength(2)
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    await h.dispose()
+  })
+})
+
 describe("A6 persistence", () => {
   test("a later turn delivers only the input it adds to the same Vibe session", async () => {
     const h = harness({ turns: [[{ text: "first" }], [{ text: "second" }]] })
@@ -83,6 +147,8 @@ describe("A6 persistence", () => {
     expect(h.storage.values.get(STORAGE_SESSION + "session-1")).toEqual({
       vibeSessionId: FIRST,
       seen: { count: 2, hash: expect.any(String) },
+      // Two prompts reached Vibe, so its history holds two user messages.
+      messages: 2,
     })
     await h.dispose()
   })
@@ -275,7 +341,9 @@ describe("crash-safe admission", () => {
     // Turn two reaches Vibe and says nothing back before the host dies, so nothing
     // proves it was accepted: no step of this turn emits an update.
     const h = harness(
-      { turns: [[{ text: "a" }], [{ afterMs: 60_000 }]], onCancel: "hang" },
+      // Silent: this is the window before Vibe has echoed anything, which is the only
+      // one where dispatch is uncertain rather than accepted.
+      { turns: [[{ text: "a" }], [{ afterMs: 60_000 }]], silent: true, onCancel: "hang" },
       { storage, cancelSettleMs: 100 },
     )
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
@@ -1212,6 +1280,8 @@ describe("early acknowledgement", () => {
         // Vibe re-pushes its selector on its own initiative and then says nothing
         // about the prompt: bookkeeping, not an answer.
         turns: [[{ text: "a" }], [{ profile: { model: "m1" } }, { afterMs: 60_000 }]],
+        // Silent, so the push really is the only thing that arrives.
+        silent: true,
         onCancel: "hang",
       },
       { storage, cancelSettleMs: 100 },
@@ -1244,6 +1314,7 @@ describe("early acknowledgement", () => {
         // Vibe also reports counters after a cancel, a stats flush and a session load,
         // so a usage update can arrive for a prompt it has not journaled.
         turns: [[{ text: "a" }], [{ usage: { promptTokens: 9, completionTokens: 1 } }, { afterMs: 60_000 }]],
+        silent: true,
         onCancel: "hang",
       },
       { storage, cancelSettleMs: 100 },
@@ -1336,23 +1407,32 @@ describe("early acknowledgement", () => {
 })
 
 describe("reconciling a stranded marker", () => {
-  /** The row a host leaves behind when it died between accepting and recording. */
-  function stranded(storage: MemoryStorage, prior: number, inflight: number): void {
+  /**
+   * The row a host leaves behind when it died between accepting and recording.
+   * `messages` is how many user messages Vibe had accepted when the marker was written.
+   */
+  function stranded(storage: MemoryStorage, prior: number, inflight: number, messages: number): void {
     const users = conversation("one", "two")
     storage.values.set(STORAGE_SESSION + "session-1", {
       vibeSessionId: FIRST,
       ...(prior === 0 ? {} : { seen: seenOf(users, prior) }),
-      inflight: seenOf(users, inflight),
+      messages,
+      inflight: { ...seenOf(users, inflight), messages },
     })
   }
 
   test("a replay that ends with the marker's payload admits the turn and sends only what follows", async () => {
     const storage = new MemoryStorage()
-    stranded(storage, 1, 2)
-    // The reopened session replays exactly what the marker describes: the second
-    // message, rendered as the follow-up prompt that carried it.
-    const replayed = followUp(transcript(conversation("one", "two")).users.slice(1, 2))
-    const h = harness({ load: { replay: [{ accept: replayed }] }, turns: [[{ text: "third" }]] }, { storage })
+    // The session was seeded, so one user message was accepted before the marker.
+    stranded(storage, 1, 2, 1)
+    // The reopened session replays what it holds: the seed, then the second message
+    // as the follow-up prompt that carried it. Two messages for one accepted before.
+    const users = transcript(conversation("one", "two")).users
+    const replayed = [
+      { accept: transcript(conversation("one")).seed, messageId: "u1" },
+      { accept: followUp(users.slice(1, 2)), messageId: "u2" },
+    ]
+    const h = harness({ load: { replay: replayed }, turns: [[{ text: "third" }]] }, { storage })
 
     const third = await h.settle({ prompt: conversation("one", "two", "three") })
     expect(third.error).toBeUndefined()
@@ -1364,6 +1444,7 @@ describe("reconciling a stranded marker", () => {
     expect(storage.values.get(STORAGE_SESSION + "session-1")).toEqual({
       vibeSessionId: FIRST,
       seen: { count: 3, hash: expect.any(String) },
+      messages: 3,
     })
     await h.dispose()
   })
@@ -1377,7 +1458,7 @@ describe("reconciling a stranded marker", () => {
     ]
     for (const replay of cases) {
       const storage = new MemoryStorage()
-      stranded(storage, 1, 2)
+      stranded(storage, 1, 2, 1)
       const h = harness({ load: { replay }, turns: [[{ text: "never" }]] }, { storage })
 
       const result = await h.settle({ prompt: conversation("one", "two", "three") })
@@ -1389,13 +1470,61 @@ describe("reconciling a stranded marker", () => {
     }
   })
 
+  test("an identical message cannot stand in for the request that never arrived", async () => {
+    // "Fix the bug", then "Continue" accepted, then a second "Continue" marked and
+    // never accepted. Both follow-ups render to exactly the same text, so the replay's
+    // last message is indistinguishable from the pending one by content alone.
+    const users = transcript(conversation("Fix the bug", "Continue", "Continue")).users
+    const pending = conversation("Fix the bug", "Continue", "Continue")
+    const row = (messages: number) => ({
+      vibeSessionId: FIRST,
+      seen: seenOf(pending, 2),
+      messages,
+      inflight: { ...seenOf(pending, 3), messages },
+    })
+    const replayed = [
+      { accept: transcript(conversation("Fix the bug")).seed, messageId: "u1" },
+      { accept: followUp(users.slice(1, 2)), messageId: "u2" },
+    ]
+
+    // Vibe holds two user messages: the payload of the marker is not among them, even
+    // though the last one reads the same, so the session stays refused.
+    const refusedStorage = new MemoryStorage()
+    refusedStorage.values.set(STORAGE_SESSION + "session-1", row(2))
+    const refused = harness({ load: { replay: replayed }, turns: [[{ text: "never" }]] }, { storage: refusedStorage })
+    const result = await refused.settle({ prompt: conversation("Fix the bug", "Continue", "Continue", "Go on") })
+    expect(String((result.error as Error).message)).toContain("does not contain the message")
+    expect(refused.prompts()).toEqual([])
+    expect(refusedStorage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ messages: 2 })
+    await refused.dispose()
+
+    // The same row, once Vibe really holds the third message, is admitted.
+    const provedStorage = new MemoryStorage()
+    provedStorage.values.set(STORAGE_SESSION + "session-1", row(2))
+    const proved = harness(
+      { load: { replay: [...replayed, { accept: users[2], messageId: "u3" }] }, turns: [[{ text: "went on" }]] },
+      { storage: provedStorage },
+    )
+    const third = await proved.settle({ prompt: conversation("Fix the bug", "Continue", "Continue", "Go on") })
+    expect(third.error).toBeUndefined()
+    expect(proved.prompts()).toHaveLength(1)
+    expect(proved.prompts()[0]).toContain("Go on")
+    expect(proved.prompts()[0]).not.toContain("Continue")
+    expect(provedStorage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({
+      seen: { count: 4 },
+      messages: 4,
+    })
+    await proved.dispose()
+  })
+
   test("a seed row is recovered only when the replay ends with the seed's own tail", async () => {
     const request = conversation("one", "two", "three")
-    // A marker written for the seed of a new session: it carries no delivered count.
+    // A marker written for the seed of a new session: no delivered count, and nothing
+    // accepted before it.
     const seed = transcript(conversation("one", "two")).seed
 
     const carrying = new MemoryStorage()
-    stranded(carrying, 0, 2)
+    stranded(carrying, 0, 2, 0)
     const h = harness({ load: { replay: [{ accept: seed }] }, turns: [[{ text: "third" }]] }, { storage: carrying })
     const third = await h.settle({ prompt: request })
     expect(third.error).toBeUndefined()
@@ -1406,7 +1535,7 @@ describe("reconciling a stranded marker", () => {
     await h.dispose()
 
     const trimmed = new MemoryStorage()
-    stranded(trimmed, 0, 2)
+    stranded(trimmed, 0, 2, 0)
     const other = harness(
       { load: { replay: [{ accept: "<user>\none\n</user>" }] }, turns: [[{ text: "never" }]] },
       { storage: trimmed },

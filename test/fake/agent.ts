@@ -23,6 +23,10 @@
 //                                     // what another process saved in the shared
 //                                     // configuration, reported to a session that
 //                                     // has not written that field itself
+//     "silent": true,                  // take a prompt without echoing it: Vibe echoes
+//                                      // every prompt as `user_message_chunk` before it
+//                                      // runs anything, and only a silent fake can model
+//                                      // the window where no acceptance evidence exists
 //     "load": { "error": "…", "replay": [ step, ... ], "usageAfterReply": true },
 //     "turns": [[ step, ... ], ...]   // one step list per session/prompt, in order
 //   }
@@ -106,6 +110,12 @@ interface Script {
   /** Switch to this model, pushed unsolicited, before answering `_account/read`. */
   readonly switchOnAccount?: string
   readonly onCancel?: "hang" | "answer"
+  /**
+   * Take prompts without echoing them. Real Vibe journals the prompt and streams it back
+   * as `user_message_chunk` before it does any work, so a silent script is the only way
+   * to model the window in which dispatch is not yet acceptance.
+   */
+  readonly silent?: boolean
   readonly usage?: Record<string, number> | null
   /** One `PromptResponse.usage` per prompt, in order; overrides `usage`. */
   readonly usages?: ReadonlyArray<Record<string, number> | null>
@@ -600,6 +610,21 @@ async function handle(line: string): Promise<void> {
       cancelled = false
       const sessionId = String(params.sessionId)
       log({ ev: "recv", method, sessionId, prompt: params.prompt })
+      if (script.silent !== true) {
+        // What Vibe does on acceptance, before any work: the user message becomes a
+        // journal entry and is streamed back as its own chunk.
+        const text = (params.prompt as ReadonlyArray<{ text?: string }> | undefined)
+          ?.map((block) => block.text ?? "")
+          .join("")
+        update(
+          {
+            sessionUpdate: "user_message_chunk",
+            content: { type: "text", text: text ?? "" },
+            messageId: `u${counter("user-message")}`,
+          },
+          sessionId,
+        )
+      }
       const turn = counter("turn-index")
       const stopReason = await runSteps(script.turns?.[turn] ?? [], sessionId, id)
       if (script.onCancel === "hang" && cancelled) {

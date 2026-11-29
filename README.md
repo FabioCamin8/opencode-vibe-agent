@@ -367,13 +367,16 @@ injects a synthetic instruction telling the model to call it. Both reach the sam
   when they already match, because Vibe otherwise inherits them from that shared file; the first write keeps parallel
   workers on their own settings, and it is also what changes your defaults. Upstream: [mistral-vibe#1704](https://github.com/mistralai/mistral-vibe/issues/1704).
 - **A reload no longer strands a session, and a request of unknown outcome is never replayed.** The plugin records a
-  request as in flight before the prompt leaves, then replaces that record with the delivered count as soon as Vibe's
+  request as in flight before the prompt leaves, then replaces that record with the delivered counts as soon as Vibe's
   own first notification arrives — Vibe journals a prompt and echoes it as `user_message_chunk` before it runs anything
-  — so a host that dies mid-turn leaves a row that already says what was delivered. A row that still carries only the
-  in-flight marker is reopened with `session/load` and settled on evidence: when the replay ends with exactly the
-  message that marker describes, delivery is recorded and the turn continues on that session; when it does not, a
-  compacted or trimmed replay cannot prove the message never arrived, so the session keeps its refusal and nothing is
-  sent. A turn still fails *before* it sends anything when the in-flight record itself cannot be written.
+  — so a host that dies mid-turn leaves a row that already says what was delivered. Only acceptance is recorded, never
+  dispatch: a prompt Vibe answers with an error is taken back, so the next turn sends that message again instead of
+  skipping it. A row that still carries only the in-flight marker is reopened with `session/load` and settled on
+  evidence: the replay must end with exactly the message that marker describes *and* hold one user message more than
+  the marker started from, which is what tells a repeated "Continue" apart from the request that never arrived. When it
+  does not prove that, a compacted or trimmed replay cannot show the message never arrived, so the session keeps its
+  refusal and nothing is sent. A turn still fails *before* it sends anything when the in-flight record itself cannot be
+  written.
 - **History lineage restarts the Vibe session.** If an OpenCode request no longer extends the user messages already
   delivered (you edited or reverted a message, switched provider, restored a fork), the plugin starts a new Vibe
   session seeded with the rendered OpenCode history and streams a short visible notice. That first request is not

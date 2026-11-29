@@ -42,18 +42,23 @@ managed/organisation deployments; client fs/terminal capabilities.
 - The child uses the user's ordinary Vibe home (`~/.vibe`, or the user's `VIBE_HOME`). No generated home, no tool
   policy, no trust-store handling. The environment is inherited minus `MISTRAL_API_KEY`; Vibe still selects the
   credential itself (it may load its own home `.env`), and §5 checks what it selected.
-- Plugin storage keeps `opencodeSessionId → {vibeSessionId, seen, inflight}` (`seen` = the count and hash of user
-  messages already delivered). `inflight` is written **before** a prompt is sent and is replaced by the new `seen` as
-  soon as Vibe's first notification that can only follow an accepted prompt arrives: Vibe journals the user message and
-  echoes it as a `user_message_chunk` before it runs anything, so a turn cut off mid-flight leaves a row that already
-  says what was delivered. A row that still carries `inflight` — the host died before that evidence, or the write and
-  its invalidation both failed — is never resumed on trust. The saved session is reopened with `session/load` and the
-  marker is settled against that replay: a replay ending with exactly the payload the marker describes proves delivery,
-  so the count catches up and the turn continues on that session with only the messages it adds. A replay that does not
-  prove it keeps the safe refusal with an explanation, because a compacted or trimmed replay lacks what would show the
-  arrival, and absence is not proof of non-delivery. Nothing is resent and no marker is cleared without that evidence.
-  After a plugin restart the same Vibe session is reopened with `session/load`; replayed updates are suppressed except
-  for this check; a busy lease (another live owner) or a missing saved session is reported as a clear error.
+- Plugin storage keeps `opencodeSessionId → {vibeSessionId, seen, messages, inflight}` (`seen` = the count and hash of
+  user messages already delivered; `messages` = how many user messages the Vibe session has accepted, one per prompt).
+  `inflight` is written **before** a prompt is sent, carrying the `messages` count it starts from, and is replaced by
+  the new `seen` and `messages` as soon as Vibe's first notification that can only follow an accepted prompt arrives:
+  Vibe journals the user message and echoes it as a `user_message_chunk` before it runs anything, so a turn cut off
+  mid-flight leaves a row that already says what was delivered. Only acceptance is recorded, never dispatch: a prompt
+  Vibe answers with a protocol error was never taken, so its marker is removed and the messages stay undelivered, while
+  an abort, a fence or a runtime that died leaves the marker because the outcome is unknown.
+  A row that still carries `inflight` is never resumed on trust. The saved session is reopened with `session/load` and
+  the marker is settled against that replay, which proves delivery only when the replay ends with exactly the payload
+  the marker describes **and** holds one user message more than the marker started from — the count is what tells a
+  repeated message apart from the request that never arrived. Then the counts catch up and the turn continues on that
+  session with only the messages it adds. A replay that does not prove it keeps the safe refusal with an explanation,
+  because a compacted or trimmed replay lacks what would show the arrival, absence is not proof of non-delivery, and a
+  row written before the count was kept cannot be settled at all. Nothing is resent and no marker is cleared without
+  that evidence. After a plugin restart the same Vibe session is reopened with `session/load`; replayed updates are
+  suppressed except for this check; a busy lease (another live owner) or a missing saved session is reported clearly.
   The turn is refused before anything is sent when the marker itself cannot be written.
 - Prompts for one session are serialised. Different sessions share the Vibe home through Vibe's per-session leases;
   two sessions in the same checkout are the user's responsibility (use worktrees).
