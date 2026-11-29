@@ -1,5 +1,0 @@
-Do exactly these steps with your own native tools, no programs/run_typescript, no MCP:
-1. Use your shell tool once to run a command that waits 75 seconds and then prints NATIVE_DONE (set the tool's timeout to 150 seconds).
-2. Use write_file to create probe.txt in the working directory containing the single word ok.
-3. Use read_file to read probe.txt back.
-Then reply with the shell output and the file content, nothing else.

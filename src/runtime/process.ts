@@ -1,4 +1,4 @@
-// Child process ownership (SPEC §3.1, §3.5).
+// Child process ownership (ARCHITECTURE §3.1, §3.5).
 //
 // One launcher, used by turns and by discovery alike: args array, no shell,
 // `windowsHide`, and containment established *before* the caller can write a
@@ -15,7 +15,7 @@
 //   POSIX   — the child is spawned detached, so its pid is its process group id
 //             and the whole group is signalled even after the root exited.
 //
-// The child environment is the user's own, minus `MISTRAL_API_KEY` (SPEC §3.1):
+// The child environment is the user's own, minus `MISTRAL_API_KEY` (ARCHITECTURE §3.1):
 // Vibe selects its credential itself, and §5 checks what it selected.
 
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process"
@@ -125,7 +125,7 @@ export async function settles(value: Promise<unknown>, ms: number): Promise<bool
 }
 
 /**
- * The child environment (SPEC §3.1): the user's own, minus `MISTRAL_API_KEY`.
+ * The child environment (ARCHITECTURE §3.1): the user's own, minus `MISTRAL_API_KEY`.
  * Vibe still selects the credential itself — it may load its own home `.env` —
  * and §5 checks what it selected, so this is a scrub, not a guarantee. Dropping
  * a name is not reading a secret: no value is ever inspected here.

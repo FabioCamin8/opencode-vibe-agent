@@ -1,5 +1,5 @@
 // What Vibe receives: role instructions and the inputs not yet delivered
-// (SPEC §3.2, §3.4).
+// (ARCHITECTURE §3.2, §3.4).
 //
 // Vibe keeps its own history, so a turn normally sends only the user inputs
 // admitted since the last delivered one. The first prompt of a Vibe session
@@ -44,7 +44,7 @@ function textOf(content: unknown): string[] {
     }
     if (part.type === "reasoning") continue
     if (part.type === "file") {
-      // Attachments are not forwarded: Vibe receives text only (SPEC §1).
+      // Attachments are not forwarded: Vibe receives text only (ARCHITECTURE §1).
       lines.push(`[attachment: ${String(part.mediaType ?? "unknown")}]`)
       continue
     }
@@ -105,7 +105,7 @@ export function seedEndsWith(replay: string, lastUser: string): boolean {
 }
 
 /**
- * The visible notice a restarted session begins with (SPEC §3.4). It is a real
+ * The visible notice a restarted session begins with (ARCHITECTURE §3.4). It is a real
  * text part, so the user sees why the next request is not cache-warm.
  */
 export const NOTICE =

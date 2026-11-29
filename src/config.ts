@@ -1,4 +1,4 @@
-// Shared identifiers and constants (SPEC §3.1, §3.3, §3.7, §4.4).
+// Shared identifiers and constants (ARCHITECTURE §3.1, §3.3, §3.7, §4.4).
 //
 // The provider is registered under PROVIDER_ID, and each of its models is served
 // by an installed `vibe-acp`; the package name only has to satisfy the `aisdk:`
@@ -15,7 +15,7 @@ export const PROVIDER_PACKAGE = `aisdk:${PACKAGE_NAME}`
 export const CLIENT_INFO = { name: "opencode-vibe-agent", version: "0.1.0" } as const
 
 /**
- * The two provider-scoped request headers this plugin adds (SPEC §3.3). The
+ * The two provider-scoped request headers this plugin adds (ARCHITECTURE §3.3). The
  * session id is set by core itself on every `model.request`
  * (`packages/core/src/session/model-request.ts:323`); `kind` is what the
  * `model.request` hook marks so a title, compaction or generate request can be
@@ -49,7 +49,7 @@ export function parseKind(value: string | undefined): SessionKind | undefined {
 }
 
 /**
- * The OpenCode setting a non-primary request has to change (SPEC §3.3). Vibe
+ * The OpenCode setting a non-primary request has to change (ARCHITECTURE §3.3). Vibe
  * keeps its own title and compaction, and a secondary Vibe session is still an
  * agent session, so neither is served here. The keys are OpenCode V2's own agent
  * selections (`packages/schema/src/config/agent.ts:12`): the legacy `small_model`
@@ -65,7 +65,7 @@ export const UTILITY_SETTING: Readonly<Record<Exclude<SessionKind, "primary">, s
 
 /**
  * Vibe's approval policies as ACP session modes (`.upstream/mistral-vibe/vibe/core/agents/models.py:21-25`),
- * exposed as the per-model `mode` option (SPEC §4.4). `ask` is this plugin's
+ * exposed as the per-model `mode` option (ARCHITECTURE §4.4). `ask` is this plugin's
  * default, not Vibe's.
  */
 export const APPROVAL_MODES = ["ask", "accept-edits", "smart-approve", "auto-approve"] as const
@@ -78,5 +78,5 @@ export function parseMode(value: unknown): ApprovalMode {
 
 /** Storage keys. `PluginHost.storage` namespaces them per plugin. */
 export const STORAGE_CATALOG = "models"
-/** `opencodeSessionId → { vibeSessionId, seen }` (SPEC §3.1). */
+/** `opencodeSessionId → { vibeSessionId, seen }` (ARCHITECTURE §3.1). */
 export const STORAGE_SESSION = "session/"

@@ -1,4 +1,4 @@
-// The user boundary (SPEC §5): capped, redacted text.
+// The user boundary (ARCHITECTURE §5): capped, redacted text.
 //
 // Child stderr and child error messages are the two places a credential or a
 // path can leak into a message the host shows. Both go through `sanitize`.

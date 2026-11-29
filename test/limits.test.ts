@@ -1,4 +1,4 @@
-// Context windows from Vibe's own catalogue (SPEC §3.7).
+// Context windows from Vibe's own catalogue (ARCHITECTURE §3.7).
 //
 // ACP publishes no window, so this file is the only place a real one comes from.
 // Every rule here is about refusing to guess: an absent model, an unknown shape, a

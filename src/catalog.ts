@@ -1,4 +1,4 @@
-// Dynamic model and thinking discovery (SPEC §3.7).
+// Dynamic model and thinking discovery (ARCHITECTURE §3.7).
 //
 // One throwaway session in an empty directory: `session/new`, one
 // `set_config_option(model)` to make Vibe load the remote catalog, then per model

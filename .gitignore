@@ -6,7 +6,10 @@ dist/
 .env*
 coverage/
 tmp/
-poc/step0/run-*/
+poc/
 
 # Generated CodeGraph index (local tooling)
 .codegraph/
+
+# Release artifacts (packed locally, never committed)
+package-artifacts/

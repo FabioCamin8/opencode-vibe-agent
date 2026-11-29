@@ -1,4 +1,4 @@
-// Credentials and billing (SPEC §5; A3).
+// Credentials and billing (ARCHITECTURE §5; A3).
 //
 // Two layers: `decideAllowance`/`requireIdentity` as data, and the session layer,
 // which must fail closed *before* any prompt. Nothing here reads or stores a

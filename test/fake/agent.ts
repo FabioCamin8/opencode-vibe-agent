@@ -1,4 +1,4 @@
-// A scripted fake ACP agent for the deterministic tests (SPEC §9).
+// A scripted fake ACP agent for the deterministic tests.
 //
 // It speaks ACP JSON-RPC over stdio for the methods this provider uses, and it is
 // deterministic: no model, no network. Every received method is appended to the

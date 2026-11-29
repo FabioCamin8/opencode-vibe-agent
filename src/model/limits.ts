@@ -1,8 +1,8 @@
-// The models' context windows, from Vibe's own catalogue (SPEC §3.7).
+// The models' context windows, from Vibe's own catalogue (ARCHITECTURE §3.7).
 //
 // ACP publishes no window: neither `initialize` nor `session/new` carries one, and
 // Vibe's only other size — the one it sends with `usage_update` — is its compaction
-// budget, not the model's window (SPEC §3.6). Publishing `Model.Info.default()`
+// budget, not the model's window (ARCHITECTURE §3.6). Publishing `Model.Info.default()`
 // instead means every model claims OpenCode's generic 200000, so this reads the
 // catalogue Vibe itself fetched: `<vibe home>/model_catalog_cache.json`, its
 // `max_context_length` per model. It is read, never written, and it stays outside

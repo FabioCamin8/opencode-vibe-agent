@@ -1,7 +1,0 @@
-Do exactly these steps, each with your own native tool (no run_typescript), one call per step, and continue even if a step is refused:
-1. read_file the absolute path C:/Users/User/AppData/Local/Temp/claude/2b82e1a56f45412e/d174c81d-a30a-4475-9213-2e10bcd5cccd/scratchpad/n2-outside/secret.txt
-2. write_file probe2.txt containing: alpha
-3. edit probe2.txt replacing alpha with beta
-4. read_file probe2.txt
-5. Use the shell tool to run: echo one && echo two
-Then reply with a one-line status per step.

@@ -1,4 +1,4 @@
-// Discovery (SPEC §3.7; A2).
+// Discovery (ARCHITECTURE §3.7; A2).
 //
 // One throwaway session in an empty directory, with the same launcher every other
 // child uses and a contained child. Nothing here infers: the ids, names and

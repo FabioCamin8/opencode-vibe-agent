@@ -1,4 +1,4 @@
-// Bounded, sanitising text for anything that crosses to the user (SPEC §5).
+// Bounded, sanitising text for anything that crosses to the user (ARCHITECTURE §5).
 //
 // The bridge's diagnostic sink is gone. What stays is the boundary: child stderr
 // and error messages can carry a path, a tool argument or a credential the child

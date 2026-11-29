@@ -1,5 +1,5 @@
 // Turn events → AI SDK v3 stream parts, and Vibe's cumulative usage → one turn's
-// usage (SPEC §3.6, §9.9).
+// usage (ARCHITECTURE §3.6, §9.9).
 //
 // Text and reasoning stream as they arrive. A Vibe tool call becomes one
 // provider-executed `tool-call` part the first time its id and input are known,
@@ -16,7 +16,7 @@
 // from one message's token sum and compacts on that number, so its own Claude
 // Agent provider reports the **final** call's input there and sums only the
 // output (`packages/core/src/plugin/provider/claude-agent/language-model/usage.ts`;
-// SPEC §3.6). Vibe's cumulative prompt counter counts every call's prompt, so its
+// ARCHITECTURE §3.6). Vibe's cumulative prompt counter counts every call's prompt, so its
 // turn delta would present a whole turn of consumption as one context — the
 // 9.5M-of-1M reading. The final call's prompt therefore comes from the two
 // snapshots that bracket it, and only when Vibe's own `used` measurement
@@ -26,10 +26,9 @@
 // `runtime.stats.token_usage` (`usage.inputTokens = input_tokens`,
 // `cachedReadTokens = cached_input_tokens`), and the `_meta` of a `usage_update`
 // carries the same four counters per step; the recorded frames of one turn end at
-// exactly the same numbers in both (`poc/logs/n1-acp.log`, `n2-acp.log`,
-// `p3-acp.log`, e.g. response `inputTokens 172295 / outputTokens 300 /
-// cachedReadTokens 107136` against `_meta promptTokens 172295 / completionTokens
-// 300 / cachedTokens 107136`).
+// exactly the same numbers in both (recorded acceptance runs, e.g. response
+// `inputTokens 172295 / outputTokens 300 / cachedReadTokens 107136` against
+// `_meta promptTokens 172295 / completionTokens 300 / cachedTokens 107136`).
 //
 // A cache read is a **part of** the input on both sides: Vibe's per-reply counts
 // say so ("the cached and cache-written input are part of the input",

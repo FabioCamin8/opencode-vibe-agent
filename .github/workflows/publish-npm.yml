@@ -1,0 +1,184 @@
+name: Publish to npm (manual dispatch)
+
+# Manual-only release path. Nothing here runs on pushes, tag pushes, release events or
+# schedules. A maintainer dispatches this workflow with an existing tag; `publish` defaults to
+# false, so a rehearsal verifies, packs and smokes without staging anything. The `publish` job
+# only SUBMITS the verified tarball to npm Staged Packages — it never publishes publicly — and
+# additionally requires the repository variable NPM_PUBLISH_ENABLED to be exactly 'true'. The
+# final public release is a separate owner step: Approve + 2FA on npmjs.com. The npm trusted
+# publisher must allow `npm stage publish` only; direct publishing and dist-tag changes stay
+# disabled. No job creates or moves a tag, rewrites package.json or backfills a branch: the tag
+# and the package version must already match the checked-out commit.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to verify and (when confirmed) stage, e.g. v0.1.0"
+        required: true
+        type: string
+      publish:
+        description: "Submit the verified tarball to npm Staged Packages (explicit confirmation; the owner approves publicly on npmjs.com)"
+        required: true
+        type: boolean
+        default: false
+
+env:
+  PACKAGE_NAME: opencode-vibe-agent
+  BUN_VERSION: 1.3.14
+
+jobs:
+  release-package:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Assert tag, commit and package version agree
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -z "$RELEASE_TAG" ]; then
+            echo "A release tag input is required." >&2
+            exit 1
+          fi
+          if ! git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}" >/dev/null; then
+            echo "Tag '$RELEASE_TAG' does not exist in this repository." >&2
+            exit 1
+          fi
+
+          CHECKED_OUT_SHA="$(git rev-parse HEAD)"
+          TAG_SHA="$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+          if [ "$CHECKED_OUT_SHA" != "$TAG_SHA" ]; then
+            echo "Checked-out commit $CHECKED_OUT_SHA does not match tag $RELEASE_TAG ($TAG_SHA)." >&2
+            exit 1
+          fi
+
+          bun run verify:release-version
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Run canonical verification
+        run: bun run verify
+
+      - name: Pack the release artifact once
+        run: bun run pack:release-package package-artifacts
+
+      - name: Review the tarball's contents
+        run: bun run verify:package-contents package-artifacts
+
+      - name: Upload exact release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-package
+          path: package-artifacts/*
+          if-no-files-found: error
+
+  packed-smoke:
+    name: Smoke the packed artifact (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: release-package
+
+    strategy:
+      fail-fast: false
+      matrix:
+        # Bun is the runtime OpenCode loads plugins with, so the packed package is
+        # exercised on both platforms this provider supports.
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Download exact release artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: release-package
+          path: package-artifacts
+
+      - name: Install the tarball in an empty directory and load it
+        run: bun run smoke:packed-package package-artifacts
+
+  publish:
+    name: Submit to npm staging (the owner approves on npmjs.com)
+    runs-on: ubuntu-latest
+    needs: [release-package, packed-smoke]
+    # Staging needs both the repository opt-in variable and an explicit dispatch
+    # confirmation; the input defaults to false.
+    if: ${{ vars.NPM_PUBLISH_ENABLED == 'true' && inputs.publish == true }}
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+
+      - name: Setup Node.js 24 for npm
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org/
+
+      - name: Require npm CLI 11.15.0 or newer for staged publishing
+        run: |
+          npm install --global npm@11
+          NPM_VERSION="$(npm --version)"
+          echo "Using npm $NPM_VERSION"
+          node -e 'const [major, minor] = process.argv[1].split(".").map(Number); if (major < 11 || (major === 11 && minor < 15)) { console.error("npm stage publish needs npm >= 11.15.0, found " + process.argv[1]); process.exit(1); }' "$NPM_VERSION"
+
+      - name: Download exact release artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: release-package
+          path: package-artifacts
+
+      - name: Choose the npm dist-tag
+        id: dist-tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          case "$VERSION" in
+            *-*) DIST_TAG="next" ;;
+            *) DIST_TAG="latest" ;;
+          esac
+          echo "Staging $PACKAGE_NAME@$VERSION with the npm '$DIST_TAG' dist-tag (not public until the owner approves on npmjs.com)"
+          echo "dist-tag=$DIST_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Verify and submit the exact release artifact to npm staging
+        env:
+          DIST_TAG: ${{ steps.dist-tag.outputs.dist-tag }}
+        run: |
+          node scripts/verify-release-artifact.mjs package-artifacts
+          TARBALLS=(package-artifacts/*.tgz)
+          if [ "${#TARBALLS[@]}" -ne 1 ]; then
+            echo "Expected exactly one release tarball, found ${#TARBALLS[@]}." >&2
+            exit 1
+          fi
+          # verify-release-artifact.mjs proved the digest, so npm stages these exact bytes and
+          # never repacks a different artifact from the checkout.
+          npm stage publish "./${TARBALLS[0]}" --tag "$DIST_TAG" --access public --provenance --ignore-scripts
+          echo "Staged only. Review and Approve (2FA) on npmjs.com to release publicly."

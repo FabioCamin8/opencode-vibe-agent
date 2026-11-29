@@ -1,4 +1,4 @@
-// Find the installed `vibe-acp`. Never downloads anything (SPEC §3).
+// Find the installed `vibe-acp`. Never downloads anything (ARCHITECTURE §3).
 //
 // Order: option → VIBE_ACP_PATH → PATH → ~/.t3/tools/mistral-vibe/<newest>/<platform>
 // → uv tool dir. Everything is injectable so tests stay on the local filesystem.

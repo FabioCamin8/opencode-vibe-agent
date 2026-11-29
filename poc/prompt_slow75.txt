@@ -1,1 +1,0 @@
-Call the tool `slow` exactly once with seconds=75. Wait for its result. Then reply with exactly the text it returned. Do not call any other tool and do not call slow more than once.

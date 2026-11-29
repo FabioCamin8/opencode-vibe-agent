@@ -1,4 +1,4 @@
-// The permission relay (SPEC §4.1, §4.2).
+// The permission relay (ARCHITECTURE §4.1, §4.2).
 //
 // Vibe decides which operations need approval; this module decides what one ask
 // *means* for OpenCode, and nothing else:

@@ -1,4 +1,4 @@
-// Cancellation and cleanup (SPEC §3.5; A10).
+// Cancellation and cleanup (ARCHITECTURE §3.5; A10).
 //
 // The cancel path is the one place where the child may have to die: a prompt that
 // does not settle, a job that still holds something other than `vibe-acp`, or a

@@ -1,4 +1,4 @@
-// The generation router (SPEC §3.8): which runtime a request belongs to, and that a
+// The generation router (ARCHITECTURE §3.8): which runtime a request belongs to, and that a
 // registration is only ever removed by the generation that owns it.
 //
 // These cases use the `Sessions` type as an opaque handle — no child is started —

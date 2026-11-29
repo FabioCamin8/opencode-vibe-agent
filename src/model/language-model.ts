@@ -1,4 +1,4 @@
-// `LanguageModelV3` for vibe-agent (SPEC §3.2, §3.3, §3.8).
+// `LanguageModelV3` for vibe-agent (ARCHITECTURE §3.2, §3.3, §3.8).
 //
 // Streaming only, like claude-agent. `doStream` reads the provider-scoped headers
 // the plugin's `model.request` hook wrote — the request kind, the effective agent

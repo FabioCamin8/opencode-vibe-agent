@@ -1,4 +1,4 @@
-// The session registry and the turn runner (SPEC §3).
+// The session registry and the turn runner (ARCHITECTURE §3).
 //
 // One `vibe-acp` child per OpenCode session, spawned lazily and contained before
 // the first ACP byte; one persistent ACP session inside it, whose mapping
@@ -79,7 +79,7 @@ export interface SessionOptions {
   readonly store: SessionStore
   /** The public Effect assertion, `ctx.permission.assert`. */
   readonly assert: Assert
-  /** `ctx.session.get`'s location, read once per session (SPEC §3.1). */
+  /** `ctx.session.get`'s location, read once per session (ARCHITECTURE §3.1). */
   readonly directory: DirectorySource
   /** Decision trace: used by tests and by the packaged gates, never for secrets. */
   readonly note?: (event: string, data?: Record<string, unknown>) => void
@@ -188,7 +188,7 @@ interface Entry {
   /** The persistent ACP session, reopened with `session/load` after a restart. */
   vibeSessionId?: string
   seen?: Seen
-  /** Cumulative counters as of `session/new` or `session/load` (SPEC §3.6). */
+  /** Cumulative counters as of `session/new` or `session/load` (ARCHITECTURE §3.6). */
   baseline?: Counts
   /** The model whose §5 gate passed on this ACP session. */
   checkedModel?: string
@@ -304,9 +304,9 @@ const ORGANISATION_PLAN_TITLE = "Team"
 
 /**
  * The identity answer of §5: an account with an id. Every Mistral account reports a
- * workspace and an organisation, personal ones included (live probe L0,
- * docs/gates/L0.md), so their presence is not a managed-deployment signal; the
- * organisation plan is refused in `decideAllowance` instead.
+ * workspace and an organisation, personal ones included (a live probe confirmed
+ * it), so their presence is not a managed-deployment signal; the organisation
+ * plan is refused in `decideAllowance` instead.
  */
 export function requireIdentity(identity: Record<string, unknown>): void {
   if (typeof identity.id !== "string" || identity.id.length === 0) {
@@ -538,7 +538,7 @@ export class Sessions {
     return created
   }
 
-  /** Reads the persisted mapping once per entry (SPEC §3.1). */
+  /** Reads the persisted mapping once per entry (ARCHITECTURE §3.1). */
   private async restore(entry: Entry): Promise<void> {
     if (entry.vibeSessionId !== undefined) return
     const value = await this.options.store.get(STORAGE_SESSION + entry.sessionID).catch(() => undefined)
@@ -948,7 +948,7 @@ export class Sessions {
 
   /**
    * Opens the ACP session: `session/new` for a session this plugin has not seen,
-   * `session/load` for one it has (SPEC §3.1). The replay a load carries is
+   * `session/load` for one it has (ARCHITECTURE §3.1). The replay a load carries is
    * suppressed; its cumulative usage becomes the baseline (§3.6).
    */
   private async open(client: AcpClient, entry: Entry, live: Live): Promise<SessionResponse> {

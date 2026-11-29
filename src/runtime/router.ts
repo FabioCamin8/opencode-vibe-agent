@@ -1,4 +1,4 @@
-// Where a request finds the plugin generation that serves it (SPEC §3.8).
+// Where a request finds the plugin generation that serves it (ARCHITECTURE §3.8).
 //
 // OpenCode caches one `LanguageModelV3` per location and reuses it after a plugin
 // reload, so a model created by a disposed generation would still call the

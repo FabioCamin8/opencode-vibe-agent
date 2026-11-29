@@ -1,6 +1,6 @@
 // The persistent session: what a later turn delivers, what a restart reopens,
 // what a lineage change restarts, what a crash leaves behind, and what one turn
-// reports (SPEC §3.1, §3.2, §3.4, §3.6; A6, A7, A9, A12).
+// reports (ARCHITECTURE §3.1, §3.2, §3.4, §3.6; A6, A7, A9, A12).
 //
 // Every case is deterministic: the fake agent answers from a script, and each
 // assertion is about what actually crossed the ACP wire.
@@ -866,8 +866,8 @@ describe("A9 streaming and usage", () => {
 
 // OpenCode reads context occupancy from one message's token sum and compacts on
 // the same number, so a turn must report the final inference call's prompt there
-// and not the turn's accumulated input (SPEC §3.6). These cases replay the
-// recorded frames of `poc/logs/n1-acp.log` and `n2-acp.log`.
+// and not the turn's accumulated input (ARCHITECTURE §3.6). These cases replay the
+// frames recorded during acceptance runs.
 describe("context occupancy", () => {
   test("a turn of six model calls reports the final call's prompt, not their sum", async () => {
     // `n2-acp.log`, one turn: six calls, each `(prompt, completion, cached, used)`.
@@ -916,7 +916,7 @@ describe("context occupancy", () => {
     // refuses `cached > input`, so those become prompt 9,474,472 with cached
     // 9,316,736. That row keeps no final call; the delta used here (28,971 prompt,
     // 27,648 cached, 137 output, `used` 29,108) is the one recorded for the last of
-    // the six calls in `poc/logs/n2-acp.log`. The previous conversion reported the
+    // the six calls in that acceptance run. The previous conversion reported the
     // whole turn as 9,474,472; this reports the one call the row cannot show.
     const h = harness({
       usages: [{ inputTokens: 9_474_472, cachedReadTokens: 9_316_736, outputTokens: 50_177 }],
@@ -1086,7 +1086,7 @@ describe("session control", () => {
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
     // The first turn writes the model even though the effective value matches: an
     // unwritten value is inherited from the shared configuration, not owned
-    // (SPEC §3.2). Vibe's own default mode is `accept-edits`, so it must set `ask`.
+    // (ARCHITECTURE §3.2). Vibe's own default mode is `accept-edits`, so it must set `ask`.
     expect(writes(h, "model")).toEqual(["test-model"])
     expect(writes(h, "mode")).toEqual(["ask"])
 

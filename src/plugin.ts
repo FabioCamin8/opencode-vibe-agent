@@ -1,16 +1,16 @@
-// The OpenCode V2 plugin entry (SPEC §3.7, §3.8, §5).
+// The OpenCode V2 plugin entry (ARCHITECTURE §3.7, §3.8, §5).
 //
 // Authored against the public *Effect* plugin entry, because that is where the
 // interruptible permission assertion lives: `ctx.permission.assert` returns an
 // Effect, and the session runs it as a fiber it can interrupt on abort, fencing,
-// disposal and session deletion (SPEC §4.1).
+// disposal and session deletion (ARCHITECTURE §4.1).
 //
 // What it registers: the provider and its discovered models and variants, the
 // `aisdk` language model, the `model.request` hook that marks the request kind and
 // the effective agent, the retry veto, `session.deleted`, and a dispose that
 // terminates everything this plugin started.
 //
-// Authorization is OpenCode's own (SPEC §4.1): every relayed ask goes through
+// Authorization is OpenCode's own (ARCHITECTURE §4.1): every relayed ask goes through
 // `ctx.permission.assert` against the host's effective policy, which may publish
 // OpenCode's own approval prompt. The plugin neither suppresses that prompt nor
 // evaluates rules itself.
@@ -181,7 +181,7 @@ export default Plugin.define({
 })
 
 /**
- * The `model.request` handoff (SPEC §3.3): the request kind, so a title,
+ * The `model.request` handoff (ARCHITECTURE §3.3): the request kind, so a title,
  * compaction or generate request can be refused with a clear error, the effective
  * agent, which the permission relay asserts with, and the live generation, which is
  * what a cached language model routes by. Nothing else is carried and nothing is
@@ -196,7 +196,7 @@ export function modelRequest(generation: string): (event: ModelRequestEvent) => 
     })
 }
 
-/** The retry veto: a Vibe turn is never replayed by the host (SPEC §3.5). */
+/** The retry veto: a Vibe turn is never replayed by the host (ARCHITECTURE §3.5). */
 export function vetRetry(): (event: { decision: { retry: boolean; delay?: number } }) => Effect.Effect<void> {
   return (event) =>
     Effect.sync(() => {
@@ -214,7 +214,7 @@ export interface ModelRequestEvent {
 
 /**
  * The session's own directory: the child's cwd and the resource base for every
- * relayed path (SPEC §3.1). Anything else — no location, or not a string — is a
+ * relayed path (ARCHITECTURE §3.1). Anything else — no location, or not a string — is a
  * refusal, never a fallback to this process's cwd.
  */
 export function sessionDirectory(session: unknown, sessionID: string): string {
@@ -233,7 +233,7 @@ export function modelInfo(model: CatalogModel): Model.Info {
     ...defaults,
     name: model.name,
     // Vibe takes text prompts; attachments are not forwarded and never reach the
-    // model (SPEC §1). Its native tools are its own, not OpenCode's.
+    // model (ARCHITECTURE §1). Its native tools are its own, not OpenCode's.
     capabilities: { ...defaults.capabilities, tools: true, input: ["text"], output: ["text"] },
     // ACP publishes no window, so this is either the catalogue's
     // `max_context_length` or OpenCode's own default when it establishes none.

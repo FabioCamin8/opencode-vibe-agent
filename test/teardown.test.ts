@@ -1,4 +1,4 @@
-// Fencing and teardown (SPEC §3.5, §9.1).
+// Fencing and teardown (ARCHITECTURE §3.5, §9.1).
 //
 // A fence has one job: no child may start after `session.deleted` or dispose, and
 // every outstanding assertion fiber of the fenced turn is *joined* — its finalizer

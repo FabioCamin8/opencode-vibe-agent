@@ -1,4 +1,4 @@
-// The ACP client: one `vibe-acp` child, one ACP connection (SPEC §3.1).
+// The ACP client: one `vibe-acp` child, one ACP connection (ARCHITECTURE §3.1).
 //
 // Thin on purpose. It knows how to start a contained child, speak the ACP
 // methods this adapter uses plus Vibe's `_identity/read` and `_account/read`
@@ -55,7 +55,7 @@ export interface PermissionRequest {
  * One option of a permission request. `_meta.required_permissions` is carried on
  * the grant options only (`vibe/acp/utils.py:41-60`: `field_meta=session_meta`
  * on `allow_always`, `allow_always_permanent` and the path-scope options), which
- * is where an `outside_directory` scope is found (SPEC §4.2).
+ * is where an `outside_directory` scope is found (ARCHITECTURE §4.2).
  */
 export interface PermissionOption {
   readonly optionId?: string
@@ -187,7 +187,7 @@ export class AcpClient {
     await this.request("initialize", {
       protocolVersion: PROTOCOL_VERSION,
       // No fs, no terminal, no elicitation: Vibe reaches the workspace only
-      // through its own contained tools (SPEC §3.1).
+      // through its own contained tools (ARCHITECTURE §3.1).
       clientCapabilities: {},
       clientInfo: CLIENT_INFO,
     })
@@ -198,7 +198,7 @@ export class AcpClient {
   }
 
   /**
-   * `session/load` (SPEC §3.1): the same Vibe session reopened after a restart.
+   * `session/load` (ARCHITECTURE §3.1): the same Vibe session reopened after a restart.
    * Vibe replays its history during this request, which is why the caller has to
    * suppress updates while it is in flight.
    */
@@ -241,7 +241,7 @@ export class AcpClient {
    * Processes this child's tree still holds, or `undefined` when that cannot be
    * read — on POSIX, where there is no Job Object, and on Windows when the query
    * fails. `vibe-acp` itself is a member, so a settled cancel is clean only when
-   * this is exactly `1` (SPEC §3.5).
+   * this is exactly `1` (ARCHITECTURE §3.5).
    */
   members(): number | undefined {
     return this.job?.active()

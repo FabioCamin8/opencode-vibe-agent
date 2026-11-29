@@ -1,4 +1,4 @@
-// The permission relay (SPEC §4.1, §4.2; A11).
+// The permission relay (ARCHITECTURE §4.1, §4.2; A11).
 //
 // Two layers: `map()` decides what one ask means for OpenCode, and the session
 // layer runs the assertion and answers Vibe. Both are deterministic — the fake
@@ -108,10 +108,10 @@ describe("the §4.2 mapping", () => {
       tool: "grep",
       checks: [{ action: "grep", resources: ["TODO"] }],
     })
-    expect(mapped({ tool: "read_file", rawInput: { filePath: "docs/SPEC.md" } })).toEqual({
+    expect(mapped({ tool: "read_file", rawInput: { filePath: "docs/ARCHITECTURE.md" } })).toEqual({
       kind: "assert",
       tool: "read_file",
-      checks: [{ action: "read", resources: ["docs/SPEC.md"] }],
+      checks: [{ action: "read", resources: ["docs/ARCHITECTURE.md"] }],
     })
     expect(mapped({ tool: "web_fetch", rawInput: { url: "https://example.invalid/a" } })).toEqual({
       kind: "assert",

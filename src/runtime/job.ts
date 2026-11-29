@@ -1,4 +1,4 @@
-// Windows Job Object containment for one spawned child tree (SPEC §3.3, §9.8).
+// Windows Job Object containment for one spawned child tree (ARCHITECTURE §3.3, §9.8).
 //
 // A parent-chain enumeration cannot prove that a tree is empty: a grandchild
 // whose intermediate parent already exited is invisible, a child spawned after
