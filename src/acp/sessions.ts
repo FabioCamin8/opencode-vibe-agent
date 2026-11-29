@@ -328,6 +328,7 @@ export class Sessions {
       )
     }
     this.launchable(input.sessionID)
+    this.note("turn.queued", { sessionID: input.sessionID })
     return this.serialised(input.sessionID, () => this.turn(input))
   }
 
@@ -585,6 +586,7 @@ export class Sessions {
       else if (response !== undefined) this.finish(live, usage, response)
       failure ??= stored
     }
+    this.note("turn.ended", { sessionID: entry.sessionID, fenced: live.fenced.value })
     if (live.fenced.value) return
     if (failure !== undefined) throw failure
   }
@@ -621,6 +623,7 @@ export class Sessions {
       onPermission: (request) => this.permission(entry, request),
     })
     entry.child = client
+    this.note("child.started", { sessionID: entry.sessionID })
     // The child's own exit goes through the same retirement as every other end.
     client.onExit(() => this.exited(entry, client))
     try {
@@ -640,6 +643,7 @@ export class Sessions {
   private async open(client: AcpClient, entry: Entry, live: Live): Promise<SessionResponse> {
     // Already open in this child: a later turn reuses it as it is (§3.1).
     if (entry.options !== undefined && entry.vibeSessionId !== undefined) {
+      this.note("session.reused", { sessionID: entry.sessionID })
       return { sessionId: entry.vibeSessionId, configOptions: entry.options ?? [] }
     }
     if (entry.vibeSessionId === undefined) {
@@ -647,6 +651,7 @@ export class Sessions {
       entry.vibeSessionId = created.sessionId
       entry.baseline = {}
       entry.options = created.configOptions ?? []
+      this.note("session.created", { sessionID: entry.sessionID })
       return created
     }
     const sessionId = entry.vibeSessionId
@@ -654,6 +659,7 @@ export class Sessions {
     try {
       const loaded = await client.loadSession(sessionId, entry.cwd)
       entry.options = loaded.configOptions ?? []
+      this.note("session.loaded", { sessionID: entry.sessionID })
       return { ...loaded, sessionId }
     } catch (error) {
       if (live.fenced.value) throw cancelled()
@@ -1000,6 +1006,7 @@ export class Sessions {
     const settled =
       live.pending === undefined ? false : await settles(live.pending, this.options.cancelSettleMs ?? CANCEL_SETTLE_MS)
     const members = client.members()
+    this.note("turn.settled", { sessionID: live.sessionID, settled })
     if (settled && members === 1) return
     this.note("session.retired", {
       sessionID: entry.sessionID,

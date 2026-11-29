@@ -68,6 +68,11 @@ export default Plugin.define({
       const sessions = new Sessions({
         launcher: { binary, ...(args ? { args } : {}), env },
         store,
+        // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content)
+        // on stderr, which OpenCode's server log captures.
+        ...(env.VIBE_AGENT_DEBUG
+          ? { note: (event: string, data?: Record<string, unknown>) => console.error(`[vibe-agent] ${event} ${JSON.stringify(data ?? {})}`) }
+          : {}),
         directory,
         // The public Effect assertion: the session owns the fiber that runs it.
         assert: (input) =>
