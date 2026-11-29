@@ -47,9 +47,11 @@ managed/organisation deployments; client fs/terminal capabilities.
   `inflight` is written **before** a prompt is sent, carrying the `messages` count it starts from, and is replaced by
   the new `seen` and `messages` as soon as Vibe's first notification that can only follow an accepted prompt arrives:
   Vibe journals the user message and echoes it as a `user_message_chunk` before it runs anything, so a turn cut off
-  mid-flight leaves a row that already says what was delivered. Only acceptance is recorded, never dispatch: a prompt
-  Vibe answers with a protocol error was never taken, so its marker is removed and the messages stay undelivered, while
-  an abort, a fence or a runtime that died leaves the marker because the outcome is unknown.
+  mid-flight leaves a row that already says what was delivered. Only acceptance is recorded, never dispatch: the one
+  error taken as "nothing ran" is a request JSON-RPC rejects before dispatch (`-32600`, `-32601`, `-32602`), whose
+  marker is removed so those messages are sent again. Every other outcome leaves the marker, because the outcome is
+  unknown: an abort, a fence, a runtime that died, and any code Vibe can raise *inside* a turn — rate limit,
+  configuration, conversation limit, context too long, refusal, compaction failure (`vibe/acp/exceptions.py:1-30`).
   A row that still carries `inflight` is never resumed on trust. The saved session is reopened with `session/load` and
   the marker is settled against that replay, which proves delivery only when the replay ends with exactly the payload
   the marker describes **and** holds one user message more than the marker started from — the count is what tells a
@@ -57,8 +59,9 @@ managed/organisation deployments; client fs/terminal capabilities.
   session with only the messages it adds. A replay that does not prove it keeps the safe refusal with an explanation,
   because a compacted or trimmed replay lacks what would show the arrival, absence is not proof of non-delivery, and a
   row written before the count was kept cannot be settled at all. Nothing is resent and no marker is cleared without
-  that evidence. After a plugin restart the same Vibe session is reopened with `session/load`; replayed updates are
-  suppressed except for this check; a busy lease (another live owner) or a missing saved session is reported clearly.
+  that evidence, and a recovery that cannot be recorded refuses the request instead of running on a count storage never
+  took. After a plugin restart the same Vibe session is reopened with `session/load`; replayed updates are suppressed
+  except for this check; a busy lease (another live owner) or a missing saved session is reported clearly.
   The turn is refused before anything is sent when the marker itself cannot be written.
 - Prompts for one session are serialised. Different sessions share the Vibe home through Vibe's per-session leases;
   two sessions in the same checkout are the user's responsibility (use worktrees).

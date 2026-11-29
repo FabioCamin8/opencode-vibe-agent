@@ -44,7 +44,8 @@
 //   { "permission": { "id": "c1", "scope": ["outside_directory"] } }
 //   { "permissions": [{ "id": "c1" }, { "id": "c2" }] }   // concurrent asks
 //   { "backgroundPermission": { "id": "c1" } }            // ask, without waiting
-//   { "failPrompt": "message" }      // answer the in-flight prompt with an error
+//   { "failPrompt": "message", "failCode": -32603 }  // answer the in-flight prompt with
+//                                  // an error carrying that code (default -32000)
 //   { "spawnDescendant": "pid-file" }  // start a grandchild that outlives this one
 //   { "exit": 1 }                   // die now, as a crashed runtime does
 //   { "afterMs": 20 } | { "stop": "cancelled" }
@@ -91,6 +92,8 @@ interface Step {
   readonly permissions?: ReadonlyArray<Ask>
   readonly backgroundPermission?: Ask
   readonly failPrompt?: string
+  /** The code `failPrompt` answers with; `-32000` unless a test needs another one. */
+  readonly failCode?: number
   /** Start a grandchild that outlives this process, writing its pid there. */
   readonly spawnDescendant?: string
   /** Exit with this code now, as a crashed runtime does. */
@@ -406,7 +409,7 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
       continue
     }
     if (step.failPrompt !== undefined) {
-      send({ id: promptId, error: { code: -32000, message: step.failPrompt } })
+      send({ id: promptId, error: { code: step.failCode ?? -32000, message: step.failPrompt } })
       continue
     }
     if (step.permissions) {

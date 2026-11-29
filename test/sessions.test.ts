@@ -72,7 +72,8 @@ describe("delivery accounting", () => {
     const storage = new MemoryStorage()
     const h = harness(
       {
-        turns: [[{ text: "a" }], [{ failPrompt: "the turn was refused" }], [{ text: "b" }]],
+        // -32602 is JSON-RPC rejecting the request itself, so nothing ran.
+        turns: [[{ text: "a" }], [{ failPrompt: "the turn was refused", failCode: -32602 }], [{ text: "b" }]],
         // Silent, so acceptance can only come from the answer itself.
         silent: true,
       },
@@ -99,6 +100,70 @@ describe("delivery accounting", () => {
     expect(h.prompts()).toHaveLength(3)
     expect(h.prompts()[2]).toContain("two")
     expect(h.prompts()[2]).toContain("three")
+    await h.dispose()
+  })
+
+  test("an internal or application error keeps the marker, because it may follow acceptance", async () => {
+    // Vibe raises these inside a turn (vibe/acp/exceptions.py:1-30): internal errors,
+    // rate limits, refusals. None of them proves the prompt was never taken.
+    for (const code of [-32603, -31005, -32000]) {
+      const storage = new MemoryStorage()
+      const h = harness(
+        { turns: [[{ text: "a" }], [{ failPrompt: "it broke", failCode: code }]], silent: true },
+        { storage },
+      )
+      await driveTurn(h.sessions, { prompt: userPrompt("one") })
+      await h.settle({ prompt: conversation("one", "two") })
+
+      const row = storage.values.get(STORAGE_SESSION + "session-1") as {
+        seen?: { count: number }
+        inflight?: { count?: number }
+      }
+      expect(row.seen?.count).toBe(1)
+      expect(row.inflight?.count).toBe(2)
+
+      // The session is not continued on a guess: it is reopened and refused, because the
+      // replay cannot show the message arrived.
+      const next = await h.settle({ prompt: conversation("one", "two", "three") })
+      expect(String((next.error as Error).message)).toContain("does not contain the message")
+      expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+      expect(h.prompts()).toHaveLength(2)
+      await h.dispose()
+    }
+  })
+
+  test("a recovery that cannot be recorded does not run the request", async () => {
+    const storage = new MemoryStorage()
+    const users = transcript(conversation("one", "two")).users
+    // A marker the reopened session can prove: the seed, then the follow-up it describes.
+    storage.values.set(STORAGE_SESSION + "session-1", {
+      vibeSessionId: FIRST,
+      seen: seenOf(conversation("one", "two"), 1),
+      messages: 1,
+      inflight: { ...seenOf(conversation("one", "two"), 2), messages: 1 },
+    })
+    const replayed = [
+      { accept: transcript(conversation("one")).seed, messageId: "u1" },
+      { accept: followUp(users.slice(1, 2)), messageId: "u2" },
+    ]
+    const h = harness({ load: { replay: replayed }, turns: [[{ text: "third" }]] }, { storage })
+
+    // The recovery is proven but cannot be written: nothing may be sent on it. Every
+    // write fails, so a run that ignored this error would fail on the marker instead and
+    // report that, which is what the assertion below distinguishes.
+    storage.failWritesAfter = 0
+    const refused = await h.settle({ prompt: conversation("one", "two", "three") })
+    expect(String((refused.error as Error).message)).toContain("recovery could not be recorded")
+    expect(h.prompts()).toEqual([])
+
+    // Once storage is back the same request is admitted, which is only true because the
+    // unsettled reading survived the failure.
+    storage.failWritesAfter = undefined
+    const retry = await h.settle({ prompt: conversation("one", "two", "three") })
+    expect(retry.error).toBeUndefined()
+    expect(h.prompts()).toHaveLength(1)
+    expect(h.prompts()[0]).toContain("three")
+    expect(h.prompts()[0]).not.toContain("two")
     await h.dispose()
   })
 

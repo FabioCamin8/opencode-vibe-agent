@@ -655,7 +655,20 @@ export class Sessions {
     }
     entry.seen = inflight
     entry.unverified = undefined
-    await this.persist(entry, inflight, unverified.messages + 1)
+    const stored = await this.persist(entry, inflight, unverified.messages + 1)
+    if (stored !== undefined) {
+      // The recovery could not be recorded, so this session is still unproven: the turn
+      // must not run on it, and this process keeps reading it as unsettled instead of
+      // continuing on a count storage never took.
+      entry.seen = undefined
+      entry.unverified = unverified
+      entry.messages = unverified.messages
+      throw new Refused(
+        `vibe-agent: this request was not sent: the saved Vibe session was recovered but that recovery could not ` +
+          `be recorded (${stored.message.replace(/^vibe-agent: /, "")}), so what the session holds is still unproven. ` +
+          "Send the message again once storage is available.",
+      )
+    }
   }
 
   /**
@@ -854,7 +867,7 @@ export class Sessions {
       // attempt sends them. Anything else — an abort, a fence, a child that died —
       // leaves the marker for `confirm` to settle against a replay.
       const unmarked =
-        live.delivered && live.accepted !== true && !live.fenced.value && rejected(failure)
+        live.delivered && live.accepted !== true && !live.fenced.value && refusedBeforeAdmission(failure)
       if (unmarked) await this.unmark(entry)
       // Anything else that was dispatched without being accepted keeps its marker, and
       // this process has to read it exactly as a restarted one would: `confirm` settles
@@ -939,8 +952,10 @@ export class Sessions {
    * suppressed; its cumulative usage becomes the baseline (§3.6).
    */
   private async open(client: AcpClient, entry: Entry, live: Live): Promise<SessionResponse> {
-    // Already open in this child: a later turn reuses it as it is (§3.1).
-    if (entry.options !== undefined && entry.vibeSessionId !== undefined) {
+    // Already open in this child: a later turn reuses it as it is (§3.1). A session
+    // whose marker still has to be settled is the exception — that needs the replay, so
+    // it is reopened rather than trusted, exactly as a restarted host would find it.
+    if (entry.options !== undefined && entry.vibeSessionId !== undefined && entry.unverified === undefined) {
       this.note("session.reused", { sessionID: entry.sessionID })
       return { sessionId: entry.vibeSessionId, configOptions: entry.options ?? [] }
     }
@@ -1581,12 +1596,18 @@ function loadFailure(sessionId: string, error: unknown): Refused {
 }
 
 /**
- * Whether Vibe answered the request itself with a protocol error (§3.1): its handler
- * ran and refused, so nothing was taken. A transport failure carries no such code and
- * says nothing about whether the turn started.
+ * The codes that mean no handler ran at all (§3.1): JSON-RPC rejects the request before
+ * the method is dispatched. Every other code stays uncertain — Vibe's server and
+ * application codes are raised *inside* a turn (rate limit, configuration, conversation
+ * limit, context too long, refusal, compaction failure: `vibe/acp/exceptions.py:1-30`),
+ * and a transport failure carries no code, so neither says whether the prompt was taken.
  */
-function rejected(error: unknown): boolean {
-  return typeof (error as { readonly code?: unknown } | undefined)?.code === "number"
+const PRE_ADMISSION = new Set([-32600, -32601, -32602])
+
+/** Whether Vibe refused the request before anything could run (§3.1). */
+function refusedBeforeAdmission(error: unknown): boolean {
+  const code = (error as { readonly code?: unknown } | undefined)?.code
+  return typeof code === "number" && PRE_ADMISSION.has(code)
 }
 
 /** Whether a path is an existing directory; the session cwd must be one. */
