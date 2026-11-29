@@ -198,7 +198,7 @@ describe("A6 persistence", () => {
     await h.dispose()
   })
 
-  test("a write and its invalidation both failing reports resume as unsafe", async () => {
+  test("a write and its invalidation both failing refuses the session here too", async () => {
     const storage = new MemoryStorage()
     storage.failWritesAfter = 1
     storage.failRemoves = true
@@ -208,16 +208,17 @@ describe("A6 persistence", () => {
     expect(message).toContain("could not be stored")
     expect(message).toContain("automatic resume is unsafe")
     expect(message).toContain("fresh OpenCode session")
-    // Nothing is trusted from disk afterwards: the next turn opens a new Vibe
-    // session seeded once instead of loading one with a stale delivery count.
+    // The row still carries the marker, so the outcome is unknown exactly as it
+    // would be after a restart. With storage working again this host must reach the
+    // same answer: no seeded copy, no replay of messages Vibe may already have run.
     storage.failWritesAfter = undefined
     storage.failRemoves = false
-    const second = await driveTurn(h.sessions, { prompt: conversation("one", "two") })
-    expect(text(second)).toBe("b")
-    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
+    const second = await h.settle({ prompt: conversation("one", "two") })
+    expect(String((second.error as Error).message)).toContain("cannot be resumed")
+    expect(text(second.parts)).toBe("")
+    expect(h.prompts()).toHaveLength(1)
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
     expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(0)
-    expect(occurrences(h.prompts()[1]!, "<user>")).toBe(2)
-    expect(h.storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ seen: { count: 2 } })
     await h.dispose()
   })
 })
@@ -238,12 +239,19 @@ describe("an unsafe mapping", () => {
     expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ seen: { count: 1 } })
     storage.failWritesAfter = undefined
     storage.failRemoves = false
-    // Turn three must not load the stale row (seen 1) and resend "two" as new input.
-    const third = await driveTurn(h.sessions, { prompt: conversation("one", "two", "three") })
-    expect(text(third)).toBe("c")
+    // Turn three must not load the stale row (seen 1) either — and must not open a
+    // fresh session seeded with "two" instead, which would run the same messages
+    // again. The session is refused until the user starts a new one.
+    const third = await h.settle({ prompt: conversation("one", "two", "three") })
+    expect(String((third.error as Error).message)).toContain("cannot be resumed")
+    expect(text(third.parts)).toBe("")
+    expect(h.prompts()).toHaveLength(2)
     expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(0)
-    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
-    expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ seen: { count: 3 } })
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({
+      seen: { count: 1 },
+      inflight: { count: 2 },
+    })
     await h.dispose()
   })
 })
@@ -281,6 +289,51 @@ describe("crash-safe admission", () => {
 
     await h.dispose()
     await second
+  })
+
+  // The marker is written through an await, so a cancel can land between the write
+  // starting and finishing. Nothing is sent in that window, and the marker must not
+  // be left claiming a request was admitted.
+  test("a cancel during the in-flight marker write sends nothing", async () => {
+    const storage = new MemoryStorage()
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "c" }]] }, { storage, cancelSettleMs: 100 })
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    const row = () => storage.values.get(STORAGE_SESSION + "session-1") as Record<string, unknown>
+    expect(row()).toMatchObject({ seen: { count: 1 } })
+
+    let pending = false
+    let release = () => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    storage.holdSet = async () => {
+      pending = true
+      await held
+    }
+
+    const abort = new AbortController()
+    const second = h.settle({ prompt: conversation("one", "two"), signal: abort.signal })
+    await waitFor(() => (pending ? true : undefined))
+    abort.abort()
+    await waitFor(() => (h.events.some((entry) => entry.event === "turn.fenced") ? true : undefined))
+    release()
+
+    const cancelled = await second
+    // The turn ends as a clean stop, not `other`, which the host reads as a failure.
+    expect(finish(cancelled.parts)?.finishReason.unified).toBe("stop")
+    // Nothing was sent, and the row is back to the delivered count it had: no
+    // marker, so this session is still resumable.
+    expect(h.prompts()).toHaveLength(1)
+    storage.holdSet = undefined
+    expect(row()).toMatchObject({ seen: { count: 1 } })
+    expect(row().inflight).toBeUndefined()
+
+    // Normal recovery: "two" was never delivered, so the next turn carries it.
+    const third = await driveTurn(h.sessions, { prompt: conversation("one", "two", "three") })
+    expect(text(third)).toBe("c")
+    expect(h.prompts()).toHaveLength(2)
+    expect(h.prompts()[1]).toContain("two")
+    await h.dispose()
   })
 
   // The marker cannot be cleared when the write that closes the turn and its

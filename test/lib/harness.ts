@@ -36,11 +36,14 @@ export class MemoryStorage implements SessionStore {
   failWritesAfter?: number
   /** Set to make the invalidation of a write that failed fail as well. */
   failRemoves = false
+  /** A gate a test holds to keep a write pending, as a slow storage domain does. */
+  holdSet?: () => Promise<void>
   private writes = 0
   async get(key: string): Promise<unknown> {
     return this.values.get(key)
   }
   async set(key: string, value: unknown): Promise<void> {
+    if (this.holdSet) await this.holdSet()
     if (this.failWrites || (this.failWritesAfter !== undefined && this.writes >= this.failWritesAfter)) {
       throw new Error("the storage domain is unavailable")
     }

@@ -159,14 +159,10 @@ interface Entry {
   /** The model whose §5 gate passed on this ACP session. */
   checkedModel?: string
   /**
-   * Set when the mapping could neither be written nor removed: the stored row may be
-   * stale, so this process never resumes the session again.
-   */
-  unsafe?: boolean
-  /**
-   * Why the stored row may not be resumed at all (§3.1). Present when a row still
-   * carries an in-flight marker: the request that marker describes reached Vibe but
-   * its outcome was never recorded, so no turn may run on that session again.
+   * Why the session may not be resumed at all (§3.1). Present when a row still
+   * carries an in-flight marker, whichever host finds it: the request that marker
+   * describes reached Vibe but its outcome was never recorded, so no turn may run
+   * on that session again.
    */
   stale?: string
   /** Set while a `session/load` replay is arriving, so its updates are dropped. */
@@ -185,6 +181,18 @@ interface Plan {
   /** Every user message of this request, which becomes the new `seen`. */
   readonly all: ReadonlyArray<string>
 }
+
+/**
+ * Why an OpenCode session is refused for good (§3.1): a request reached Vibe and
+ * whether it ran was never recorded, so no prompt may be sent on that session
+ * again. The same sentence answers a restart and the process that hit the failure,
+ * because the outcome does not depend on which host asks.
+ */
+const CANNOT_RESUME =
+  "vibe-agent: this OpenCode session cannot be resumed. Its previous request reached Vibe, but the " +
+  "plugin was not able to record that the request was accepted, so whether it ran is unknown. Nothing " +
+  "was sent again: start a new OpenCode session and send the message there rather than replaying a " +
+  "prompt that may already have taken effect."
 
 function hash(users: ReadonlyArray<string>): string {
   return createHash("sha256").update(JSON.stringify(users)).digest("hex")
@@ -461,9 +469,7 @@ export class Sessions {
 
   /** Reads the persisted mapping once per entry (SPEC §3.1). */
   private async restore(entry: Entry): Promise<void> {
-    // A row that could not be invalidated is never trusted again in this process: the
-    // turn opens a fresh, seeded session instead of loading a stale delivery count.
-    if (entry.unsafe || entry.vibeSessionId !== undefined) return
+    if (entry.vibeSessionId !== undefined) return
     const value = await this.options.store.get(STORAGE_SESSION + entry.sessionID).catch(() => undefined)
     if (!value || typeof value !== "object") return
     const record = value as Record<string, unknown>
@@ -474,11 +480,7 @@ export class Sessions {
       // recorded. Whether they ran is unknown, so this session is not resumed: a
       // replay could execute them twice, and dropping them would lose input the
       // user believes was delivered. The refusal is the honest third option.
-      entry.stale =
-        "vibe-agent: this OpenCode session cannot be resumed. Its previous request reached Vibe, but the " +
-        "plugin was not able to record that the request was accepted, so whether it ran is unknown. Nothing " +
-        "was sent again: start a new OpenCode session and send the message there rather than replaying a " +
-        "prompt that may already have taken effect."
+      entry.stale = CANNOT_RESUME
       return
     }
     entry.vibeSessionId = record.vibeSessionId
@@ -511,12 +513,29 @@ export class Sessions {
   }
 
   /**
+   * Takes back a marker written for a prompt that was never sent (§3.1). The row
+   * goes back to the delivered count it had, or is removed when there was none. A
+   * clear that fails is left alone: the marker then keeps the session refused,
+   * which is the safe reading of a storage domain that will not take the write.
+   */
+  private async unmark(entry: Entry): Promise<void> {
+    if (entry.vibeSessionId === undefined) return
+    const key = STORAGE_SESSION + entry.sessionID
+    try {
+      if (entry.seen === undefined) await this.options.store.remove(key)
+      else await this.options.store.set(key, { vibeSessionId: entry.vibeSessionId, seen: entry.seen } as never)
+    } catch {
+      // The marker stays, and the session stays refused.
+    }
+  }
+
+  /**
    * Stores the delivered count and hash (§3.1). The in-memory value moves even when
    * the write fails, so this process stays consistent. What storage still holds is
    * then tried for removal: a mapping that disagrees with what Vibe was delivered
-   * would make the next restart resend messages the loaded session already has, so
-   * a fresh session is the only safe outcome, and a removal that fails as well is
-   * reported as such.
+   * would make the next restart resend messages the loaded session already has.
+   * When the removal fails as well, the row keeps its in-flight marker and the
+   * session is refused in this process and after a restart alike.
    */
   private async persist(entry: Entry, seen: Seen): Promise<Error | undefined> {
     if (entry.vibeSessionId === undefined) return undefined
@@ -524,17 +543,16 @@ export class Sessions {
     const key = STORAGE_SESSION + entry.sessionID
     try {
       await this.options.store.set(key, { vibeSessionId: entry.vibeSessionId, seen } as never)
-      entry.unsafe = false
       return undefined
     } catch (error) {
       try {
         await this.options.store.remove(key)
       } catch (removal) {
-        // Neither the write nor its invalidation holds: a restart could resume a
-        // session with a stale delivery count, so this one is dropped here too.
-        entry.vibeSessionId = undefined
-        entry.seen = undefined
-        entry.unsafe = true
+        // Neither the write nor its invalidation holds, so the row still carries
+        // the in-flight marker and there is no way to learn what Vibe ran. That is
+        // the same fact a restart would find, so it gets the same answer here:
+        // this session is refused for good rather than continued on a seeded copy.
+        entry.stale = CANNOT_RESUME
         return new Error(
           `vibe-agent: the session mapping for this OpenCode session could not be stored ` +
             `(${sanitize(error, 200)}) or invalidated (${sanitize(removal, 200)}), so automatic resume is unsafe: ` +
@@ -570,25 +588,7 @@ export class Sessions {
       const options = await this.control(client, entry, live, input)
       await this.allowance(client, entry, live, input.model, options)
       if (live.fenced.value) return
-      // An unsolicited profile switch may have landed during the account reads: the
-      // latest snapshot is what the prompt runs on, so it is checked again here, and
-      // a moved model drops the attestation the reads just made.
-      const latest = entry.options ?? options
-      if (option(latest, "model")?.currentValue !== option(options, "model")?.currentValue) {
-        entry.checkedModel = undefined
-      }
-      try {
-        this.verify(latest, input)
-      } catch (error) {
-        entry.options = undefined
-        throw error
-      }
-      if (entry.checkedModel === undefined) {
-        throw new Refused(
-          "vibe-agent: Vibe switched the active model while the account was being checked, so nothing was sent. " +
-            "Send the message again; the next turn re-applies the chosen model and re-checks the account.",
-        )
-      }
+      this.attested(entry, options, input)
       if (plan.restart) live.emit({ type: "text", text: NOTICE })
       const text = plan.seedSession ? plan.seed : followUp(plan.fresh)
       if (text.length === 0) {
@@ -603,6 +603,17 @@ export class Sessions {
       // an admitted prompt whose arrival could not be recorded is exactly the
       // replay this guards against.
       await this.mark(entry, seenOf(plan.all))
+      try {
+        // The mark is the last wait before the prompt, and a cancel can land inside
+        // it: nothing is sent then, so the marker must not claim a request was
+        // admitted. The attestation is re-asserted across that boundary too — the
+        // model, mode and account reads happened before it.
+        if (live.fenced.value) throw cancelled()
+        this.attested(entry, options, input)
+      } catch (error) {
+        await this.unmark(entry)
+        throw error
+      }
       live.prompting = true
       const pending = client.prompt(opened.sessionId, content(text))
       // Delivered from here on: the messages belong to this Vibe session whatever
@@ -781,6 +792,30 @@ export class Sessions {
   }
 
   /** The whole effective snapshot, checked against what the turn asked for (§3.2). */
+  /**
+   * What the prompt is admitted on: the attestation the account reads made, checked
+   * against the settings Vibe last reported. An unsolicited profile switch that
+   * landed while a write or a read was pending drops it, and nothing is sent.
+   */
+  private attested(entry: Entry, options: ReadonlyArray<ConfigOption>, input: RunInput): void {
+    const latest = entry.options ?? options
+    if (option(latest, "model")?.currentValue !== option(options, "model")?.currentValue) {
+      entry.checkedModel = undefined
+    }
+    try {
+      this.verify(latest, input)
+    } catch (error) {
+      entry.options = undefined
+      throw error
+    }
+    if (entry.checkedModel === undefined) {
+      throw new Refused(
+        "vibe-agent: Vibe switched the active model while the account was being checked, so nothing was sent. " +
+          "Send the message again; the next turn re-applies the chosen model and re-checks the account.",
+      )
+    }
+  }
+
   private verify(options: ReadonlyArray<ConfigOption>, input: RunInput): void {
     const wanted: Array<readonly [string, string]> = [
       ["model", input.model],
