@@ -143,12 +143,12 @@ roles; optional Vibe settings that reduce silent operations (read asks, empty sh
 refill an empty allowlist once); configuring Vibe skills and MCP with official Vibe mechanisms; Vibe limitations incl.
 B1; what is written where and rollback; differences from the Claude Agent provider.
 
-## 8. Owner decisions
-- **D1 default mode:** `ask` (recommended by orchestrator and reviewer).
-- **D2 Vibe home:** the ordinary home (recommended by both).
-- **D3 silent operations:** document at setup plus optional user-owned Vibe settings (recommended by both).
-- **D4 research roles:** allow Vibe in `ask` mode with OpenCode deny rules, labelled "not enforced read-only"
-  (recommended), or exclude Vibe from read-only roles entirely.
+## 8. Owner decisions (all decided 2026-11-29)
+- **D1 default mode:** `ask` — decided.
+- **D2 Vibe home:** the ordinary home — decided.
+- **D3 silent operations:** document at setup plus optional user-owned Vibe settings — decided.
+- **D4 research roles:** Vibe allowed in `ask` mode with OpenCode `edit`/`shell` deny rules, labelled "not enforced
+  read-only" — decided by the owner, recorded verbatim as "Yes, use Vibe. Continue".
 
 ## 9. Acceptance criteria (v0.1.0)
 (T) deterministic with the fake ACP agent; (L) live on Windows 11 with minimal prompts, config backed up and restored

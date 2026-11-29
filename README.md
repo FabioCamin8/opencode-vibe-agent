@@ -183,7 +183,7 @@ assertion, with the effective OpenCode agent and session, mapped to OpenCode's n
 | Vibe tool | OpenCode action |
 | --- | --- |
 | `write_file`, `edit` | `edit` |
-| `bash`, `process.start` | `shell` |
+| `bash`, `git_bash`, `powershell`, `process.start` | `shell` |
 | `read_file` | `read` |
 | `grep` | `grep` |
 | `web_fetch` | `webfetch` |
@@ -195,6 +195,11 @@ The resources are the invocation values from the call — the path, command, URL
 directory where they are inside it. A known action whose resource is missing is refused, never downgraded. OpenCode
 answers allow, deny or its own interactive prompt; a denial is returned to Vibe as the reject option and a plain
 rejection cancels the step. The plugin never answers a session or permanent grant and never saves an approval.
+
+An aborted turn clears its request from OpenCode's pending list and emits no `permission.replied` event for it. The
+request lives in the host's own registry and `permission.replied` is the host's own event, so a provider cannot emit
+it: the pending list is the authoritative record of what still waits, and a late reply to a cleared request grants
+nothing (`docs/gates/STEP0.md`, criterion 8).
 
 **OpenCode decides** whole-action rules and those resources. It does **not** reproduce its own native tool checks for
 Vibe (shell command parsing, path extraction, web redirect checks), and it never sees an operation Vibe performs
@@ -212,11 +217,11 @@ differently from an OpenCode-native agent, and no rule of yours can widen or nar
 ## Roles
 
 Vibe-backed agents are coding and research agents. **There are no enforced read-only Vibe roles** (OWNER DECISION D4,
-still open; the recommendation carried here is the default below).
+2026-11-29).
 
-A research role can use Vibe in `ask` mode with OpenCode `edit` and `shell` deny rules. That refuses the edits and
+A research role may use Vibe in `ask` mode with OpenCode `edit` and `shell` deny rules. That refuses the edits and
 commands Vibe asks about, but it is **not enforced read-only** — a Vibe operation that asks nothing never reaches
-OpenCode at all. Label such an agent accordingly in your own preset, or keep strictly read-only work on a
+OpenCode at all. Label such an agent "not enforced read-only" in your own preset, or keep strictly read-only work on a
 non-Vibe agent.
 
 ## Optional Vibe settings worth knowing
@@ -229,10 +234,13 @@ reduce the number of operations that bypass OpenCode:
   (`vibe/core/tools/models.py:14-17`), read when the tool's config is resolved (`vibe/core/tools/manager.py:434-456`);
   `read_file` is the tool name Vibe announces (`vibe/core/config/_setting_keys.py:78`).
 - **Shell allowlist.** `[tools.bash] allowlist = [...]` names the commands Vibe runs without asking
-  (`vibe/core/tools/builtins/bash.py:962-964`). Emptying it makes every command ask — but an empty list is not stable:
-  Vibe's own migration adds `find` back whenever the key exists without it (`vibe/core/config/_migration.py:176-193`),
-  and a one-shot migration re-adds the default read-only commands after an upgrade
-  (`_migration.py:22-24,196-211`). Re-check after an upgrade instead of assuming the list stayed empty.
+  (`vibe/core/tools/builtins/bash.py:962-964`). It governs Vibe's `bash` tool only: the other shell entry points,
+  `git_bash` and `powershell`, read their own `[tools.git_bash]` and `[tools.powershell]` settings, and a command run
+  through one of them never consults this list. Emptying it makes every `bash` command ask — in a mode that asks at
+  all, since `auto-approve` moves every decision into Vibe and `smart-approve` may approve a command on its own — but
+  an empty list is not stable: Vibe's own migration adds `find` back whenever the key exists without it
+  (`vibe/core/config/_migration.py:176-193`), and a one-shot migration re-adds the default read-only commands after an
+  upgrade (`_migration.py:22-24,196-211`). Re-check after an upgrade instead of assuming the list stayed empty.
 
 Neither setting is enforced by this plugin, and neither is required for it to work.
 

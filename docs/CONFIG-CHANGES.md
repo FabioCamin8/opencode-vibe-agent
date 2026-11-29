@@ -15,7 +15,7 @@ Backup dir: `C:\Users\User\.config\opencode\backup-opencode-mistral-vibe-2026112
 | `~/.config/opencode/oh-my-opencode-slim.json` | 71dee982fdd50f30e5c4e7c5b19dbdbeeaf02323b6bcdcc8bad41a8420c17f76 |
 | `~/.config/opencode/tui.json` | 006e49f272684276a1e73253fac139e19d8a3f40ead1938ce308d60063704bd2 |
 | `~/.config/opencode/package.json` | 4b956509e1c76d114311a0f09458c33378b2a5910377859db0373c7f18820396 |
-| `~/.vibe/config.toml` (the plugin writes no configuration; a session's `model`/`thinking` selection can still change its defaults — see below) | 8901359ee94cd0d4512aafafed456d22cfcd8380a68d08dd9a2f86544e4f2ff4 |
+| `~/.vibe/config.toml` — the effective config: `$VIBE_HOME/config.toml` when `VIBE_HOME` is set, else this path (the plugin writes no configuration; a session's `model`/`thinking` selection can still change its defaults — see below) | 8901359ee94cd0d4512aafafed456d22cfcd8380a68d08dd9a2f86544e4f2ff4 |
 
 Active OMO preset at baseline: `claude-openai-mistral`.
 
@@ -32,13 +32,18 @@ Two facts about the plugin itself, not about the changes below:
   plus Vibe's own migration notes, session logs and caches. The plugin writes no Vibe configuration of its own and never
   templates a home, but it cannot make a `set_config_option` call invisible to the CLI either. The approval `mode` is per
   session and does not persist.
-- **A live gate needs a backup of `~/.vibe/config.toml` as well.** Add it to the baseline below before any live run, so a
-  session's model or thinking selection can be rolled back exactly like the OpenCode files.
+- **A live gate needs a backup of the effective Vibe config as well.** Back up the file Vibe actually reads:
+  `$VIBE_HOME/config.toml` when `VIBE_HOME` is set, otherwise `~/.vibe/config.toml`. Copy it into the baseline directory
+  as `vibe-config.toml` before any live run, so a session's model or thinking selection can be rolled back exactly like
+  the OpenCode files — and restore it to that same effective path, not to `~/.vibe`, if the two differ.
 
 ## Full rollback
 ```powershell
 $B = "$HOME\.config\opencode\backup-opencode-mistral-vibe-20261128-baseline"
 Copy-Item "$B\opencode.json","$B\oh-my-opencode-slim.json","$B\tui.json","$B\package.json" "$HOME\.config\opencode\" -Force
-# ~/.vibe/config.toml: verify the hash; restore from "$B\vibe-config.toml" if a session's model or
-# thinking selection changed a default you care about.
+# The Vibe config Vibe actually reads: $VIBE_HOME\config.toml when VIBE_HOME is set, else ~\.vibe\config.toml.
+# Verify the hash; restore from "$B\vibe-config.toml" if a session's model or thinking selection changed a
+# default you care about.
+$V = if ($env:VIBE_HOME) { Join-Path $env:VIBE_HOME "config.toml" } else { "$HOME\.vibe\config.toml" }
+if (Test-Path "$B\vibe-config.toml") { Copy-Item "$B\vibe-config.toml" $V -Force }
 ```

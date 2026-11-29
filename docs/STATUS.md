@@ -593,8 +593,8 @@ config writing, no flags and no dormant modes.
 - **A1, A4, A5, A8, A13 and the live (L) halves of A2, A3, A6, A9, A10, A11, A12** are unrun: they need one `vibe --setup`
   sign-in on the owner's machine and a live `vibe-acp`, which this round was not allowed to do. What is proven
   deterministically is the (T) half of A2, A3, A6, A7, A9, A10, A11 and A12.
-- **D4 (research roles)** is still the owner's call. The README carries the recommended default — `ask` mode with
-  OpenCode `edit`/`shell` deny rules — and labels it **not enforced read-only**, per SPEC §4.5.
+- **D4 (research roles)** — decided by the owner on 2026-11-29; recorded in the last round, README and SPEC §8. The
+  README carries `ask` mode with OpenCode `edit`/`shell` deny rules, labelled **not enforced read-only**, per SPEC §4.5.
 - **D1** is implemented as `ask`. **D2** is implemented as the ordinary home. **D3** is implemented as documentation
   plus optional user-owned settings; no setting is written by the plugin.
 - **B1** (Vibe 3.1.4 caps host-provided MCP tool calls at 60 s) does not apply to this design, because no host tool is
@@ -727,4 +727,69 @@ live gate needs a `~/.vibe/config.toml` backup.
 - **A1, A4, A5, A8, A13 and the live halves of the rest** are still unrun (unchanged from Phase B).
 - **The `_` prefix on the extension methods is inferred, not read** (see finding 1). One live call settles it; if the
   router did not strip the prefix, the gate would answer `-32601` and the request would fail closed, never run unverified.
-- **D4** (enforced read-only roles) is still the owner's call.
+- **D4** (enforced read-only roles) — decided by the owner on 2026-11-29; see the last round.
+
+## Fix round after the Step-0 gate (2026-11-29): the six findings, and D1–D4 recorded
+
+The `docs/gates/STEP0.md` proof passed and the review of `0e8b375` returned six findings — three majors and three
+minors — of which one, and a documentation gap, the gate itself had first recorded: a fenced turn's finish reason and
+the missing per-request event on an abort. All six are fixed inside the approved architecture: no new dependency, no
+flag, no mode, no generated home, no tool policy, no permission evaluator. Findings 1 and 3 are about what a fence
+guarantees and what may start beside an old tree, finding 2 about settings that drift after they were verified, and
+findings 4–6 about what survives a failure or reaches the stream.
+
+### What changed
+
+| # | Finding | Fix | Test |
+| --- | --- | --- | --- |
+| 1 (major) | an abort while a turn waited for an earlier retirement fenced a child-less entry, and `connection()` could then spawn and wait on a handshake for a turn nobody was left to use | the fence is rechecked after the lineage teardown and after the closing/reap waits, immediately before a child is reused or spawned, so an aborted turn never spawns (`src/acp/sessions.ts`) | `A10 cancellation > an abort during a held retirement never spawns the replacement` |
+| 2 (major) | each `set_config_option` was verified on its own, so a later write could carry an earlier one away (a mode switch re-selects a profile's model), and an unsolicited `config_option_update` left the cached snapshot and the account attestation stale | the final full snapshot is verified against the requested model, thinking (when supplied) and mode before the allowance gate and the dispatch; an unsolicited snapshot that differs from the open session's replaces the cache and drops the account attestation when the model moved | `session control > a mode reply that reports another model refuses the request`; `session control > an unsolicited profile switch is re-applied on the next turn, and the gate re-read` |
+| 3 (major) | a teardown that could not be confirmed gone on Windows only logged a note, so a replacement could start beside the old tree | the entry keeps the unconfirmed outcome; the next turn retries the teardown and refuses with the reason while it still cannot be proven | `A10 cancellation > a replacement is refused while the old tree cannot be confirmed gone` |
+| 4 (minor) | a mapping write that failed after delivery left storage holding a stale delivery count, so a restart could resume a session and resend input it already had | the stored key is invalidated after a failed write; when that also fails the turn reports that automatic resume is unsafe and a fresh OpenCode session is the only safe continuation, and nothing is replayed into a loaded session | `A6 persistence > a write and its invalidation both failing reports resume as unsafe`; `A6 persistence > a mapping that cannot be stored fails the turn and leaves nothing to resume` |
+| 5 (minor) | a tool call whose first sight is already terminal was announced and then dropped, and a shell's terminal update had no display text at all | the announcement falls through to the terminal check in the same call, and `rawOutput.output` is used only when nothing else carried text | `A9 streaming and usage > a call whose first sight is already terminal keeps its result` |
+| 6 (minor) | a fenced/cancelled turn finished with `other`, which OpenCode maps to `unknown` and reports as `InvalidProviderOutputError` (`core/src/aisdk.ts:895-897`, `core/src/session/runner/step.ts:212-222`) | a fenced turn finishes as `stop` with the raw reason (`cancelled`, `aborted before start`); a genuine failure keeps `other` so a real error is never hidden behind a clean stop | `A10 cancellation > a cancel during a native command settles and answers with a cancelled finish`; `the relay end to end > a plain rejection answers the reject option and fences the step`; `A10 cancellation > a failing prompt reports the failure and leaves the session reusable` (asserts `other`) |
+
+Documentation (7): the README permission table now lists `powershell` and `git_bash` as `shell` (the mapping already
+did); the empty-allowlist note says which shell tool it governs and that it only matters in a mode that asks; and the
+approval section states that an abort emits no `permission.replied`, so OpenCode's pending list is authoritative — the
+host's own registry and event, not something a provider can emit (STEP0 criterion 8).
+`docs/CONFIG-CHANGES.md` now backs up and restores the effective Vibe config: `$VIBE_HOME/config.toml` when `VIBE_HOME`
+is set, otherwise `~/.vibe/config.toml`.
+
+### Owner decisions recorded (8)
+
+D1–D4 are decided (2026-11-29) and recorded in SPEC §8, the README and this file: **D1** default mode `ask`; **D2** the
+ordinary Vibe home; **D3** documentation plus optional user-owned settings, with nothing written by the plugin; **D4**
+research roles may use Vibe in `ask` mode with OpenCode `edit`/`shell` deny rules, labelled "not enforced read-only".
+D4's record is the owner's reply, verbatim: "Yes, use Vibe. Continue". The README no longer describes D4 as open.
+
+### Verification
+
+- `bun test`: 139 tests across 10 files — 138 pass, 1 platform skip (the POSIX process group), 0 fail.
+- `bunx tsc --noEmit`: clean. `tsc --noUnusedLocals --noUnusedParameters` over `src` alone: clean (throwaway config, not
+  committed).
+- Metrics, same counting as earlier rounds (every line of every `.ts` file, comments included):
+
+  | | before this round | after |
+  | --- | --- | --- |
+  | production | 3,188 LOC / 13 files | 3,314 LOC / 13 files |
+  | tests | 3,141 LOC / 15 files | 3,389 LOC / 15 files |
+  | runtime deps | 4 | 4 (`@agentclientprotocol/sdk`, `@ai-sdk/provider`, `@opencode/plugin`, `effect`) |
+  | dev deps | 2 | 2 (`@types/bun`, `@types/node`) |
+
+- The additions are behaviour, not scaffolding: a fence recheck on two waits, one snapshot check, one unconfirmed-teardown
+  retry, one invalidation path, one fall-through, and the reason a fenced turn reports. Nothing was cut from
+  user-facing error messages to reach a number.
+- The harness now holds one interval for its lifetime: the plugin's shutdown paths poll with unref'd timers so a process
+  exit is never delayed, and a test that outlives every other handle would otherwise never see those polls advance. No
+  product timer changed.
+- Nothing was published or tagged; no `vibe-acp`, OpenCode or model was run; `~/.vibe`, the OS keyring, the T3 state, any
+  `vibe-acp.exe` this round did not start, and `~/.t3/ORCHESTRATION.md` were not touched.
+
+### Open items
+
+- **A1, A4, A5, A8, A13 and the live halves of the rest** are still unrun (unchanged).
+- **The `_` prefix on the extension methods** is still inferred, not read (unchanged).
+- **An unconfirmed Windows teardown needs a human.** Findings 1 and 3 make the plugin refuse rather than start beside a
+  tree nobody proved gone; when that refusal appears, something outside this plugin has to release it. No automated
+  recovery is attempted, by design.
