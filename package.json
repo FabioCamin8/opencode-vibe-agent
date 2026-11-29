@@ -31,6 +31,9 @@
   },
   "files": [
     "src",
+    "docs/ARCHITECTURE.md",
+    "CONTRIBUTING.md",
+    "CHANGELOG.md",
     "NOTICE",
     "LICENSE"
   ],

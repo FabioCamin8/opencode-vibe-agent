@@ -1,4 +1,4 @@
-// Process ownership across plugin instances (ARCHITECTURE §3.5, §9.8).
+// Process ownership across plugin instances (ARCHITECTURE §3.5).
 //
 // The registry of children is global so a hot re-import and the exit hook still
 // see every tree. Normal disposal must not use that reach: disposing one

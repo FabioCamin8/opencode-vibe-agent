@@ -27,6 +27,11 @@ env:
   PACKAGE_NAME: opencode-vibe-agent
   BUN_VERSION: 1.3.14
 
+# Least privilege by default; only the staging job adds `id-token: write`, which
+# npm Trusted Publishing needs for OIDC.
+permissions:
+  contents: read
+
 jobs:
   release-package:
     runs-on: ubuntu-latest

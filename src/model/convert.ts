@@ -1,5 +1,5 @@
 // Turn events → AI SDK v3 stream parts, and Vibe's cumulative usage → one turn's
-// usage (ARCHITECTURE §3.6, §9.9).
+// usage (ARCHITECTURE §3.6).
 //
 // Text and reasoning stream as they arrive. A Vibe tool call becomes one
 // provider-executed `tool-call` part the first time its id and input are known,

@@ -1,4 +1,4 @@
-// Child ownership (ARCHITECTURE §3.3, §9.8).
+// Child ownership (ARCHITECTURE §3.1, §3.5).
 //
 // The Windows path is proven with real Bun fixture processes: a Job Object is
 // created and verified before the caller can write to stdin, a refused

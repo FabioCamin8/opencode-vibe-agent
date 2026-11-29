@@ -7,7 +7,7 @@ Protocol on stdio, authenticated by your own Vibe sign-in.
 Vibe keeps its own agent loop and its native capabilities: shell, file operations, search, `AGENTS.md` and project
 context, skills, MCP servers, sessions, compaction and caching. The plugin supplies only the integration OpenCode cannot
 do itself: one `vibe-acp` child per OpenCode session, one persistent Vibe session inside it, every approval request
-relayed to OpenCode, and usage reported back. It writes no Vibe configuration, generates no Vibe home and has no tool
+relayed to OpenCode, and usage reported back. It writes no Vibe configuration file itself, generates no Vibe home and has no tool
 policy of its own.
 
 | Who | Does what |
@@ -35,8 +35,8 @@ project, or in `opencode.json` at the root of one project:
 }
 ```
 
-An entry is either a bare npm specifier or an object with `options`. Both forms below work; a bare name follows the
-`latest` dist-tag.
+An entry is either a bare npm specifier or an object with `options`. Both forms below work; a bare name installs the
+`latest` dist-tag at install time — it does not auto-update.
 
 ```json
 {
@@ -390,7 +390,7 @@ with `--print-logs` to see them.
 
 | Location | What | Written by |
 | --- | --- | --- |
-| OpenCode plugin storage | `opencodeSessionId → {vibeSessionId, seen, inflight}`, where `seen` is a count and a hash of the user messages already delivered and `inflight` marks a request that was admitted but whose outcome was never recorded. No message text. | this plugin |
+| OpenCode plugin storage | `opencodeSessionId → {vibeSessionId, seen, messages, inflight}`, where `seen` is a count and a hash of the user messages already delivered and `inflight` marks a request that was admitted but whose outcome was never recorded. No message text. | this plugin |
 | Your Vibe home (`~/.vibe`, or your `VIBE_HOME`) | Vibe's own `config.toml` defaults (model and thinking, when a session selects them), migration notes, session logs, caches | Vibe |
 | OS keyring | the Vibe credential | Vibe's setup flow |
 

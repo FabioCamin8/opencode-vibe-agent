@@ -1,6 +1,6 @@
 // The persistent session: what a later turn delivers, what a restart reopens,
 // what a lineage change restarts, what a crash leaves behind, and what one turn
-// reports (ARCHITECTURE §3.1, §3.2, §3.4, §3.6; A6, A7, A9, A12).
+// reports (ARCHITECTURE §3.1, §3.2, §3.4, §3.6).
 //
 // Every case is deterministic: the fake agent answers from a script, and each
 // assertion is about what actually crossed the ACP wire.

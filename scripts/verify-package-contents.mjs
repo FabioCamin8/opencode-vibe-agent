@@ -26,7 +26,15 @@ async function runtimeFiles(directory = path.join(root, "src"), prefix = "packag
   return found;
 }
 
-const rootFiles = ["package/package.json", "package/README.md", "package/LICENSE", "package/NOTICE"];
+const rootFiles = [
+  "package/package.json",
+  "package/README.md",
+  "package/LICENSE",
+  "package/NOTICE",
+  "package/CONTRIBUTING.md",
+  "package/CHANGELOG.md",
+  "package/docs/ARCHITECTURE.md",
+];
 const expected = new Set([...rootFiles, ...(await runtimeFiles())]);
 
 const entries = listTarball(artifact.tarballPath);
@@ -42,7 +50,7 @@ if (unexpected.length > 0) failures.push(`unexpected in the tarball: ${unexpecte
 // someone later widens `files`.
 const forbidden = [
   { label: "tests", test: (entry) => entry.startsWith("package/test/") },
-  { label: "internal docs", test: (entry) => entry.startsWith("package/docs/") },
+  { label: "internal docs", test: (entry) => entry.startsWith("package/docs/") && entry !== "package/docs/ARCHITECTURE.md" },
   { label: "proof-of-concept scripts", test: (entry) => entry.startsWith("package/poc/") },
   { label: "release scripts", test: (entry) => entry.startsWith("package/scripts/") },
   { label: "workflows", test: (entry) => entry.startsWith("package/.github/") },
