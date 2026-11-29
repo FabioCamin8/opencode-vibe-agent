@@ -1,5 +1,6 @@
-<!-- Draft. Not published. Owner approval required before filing.
-Target: anomalyco/opencode. Prepared 2026-11-29 against v2.4.2 (commit fc31a48531, tag v2.4.2). -->
+<!-- Published 2026-11-29 as https://github.com/anomalyco/opencode/issues/67166
+(owner-authorized), refined against `dev`: no equivalent open issue; PR #60807 noted as related
+but not a fix for AI SDK providers. Original draft retained below. -->
 
 # Provider interface cannot report context occupancy separately from cumulative token consumption
 

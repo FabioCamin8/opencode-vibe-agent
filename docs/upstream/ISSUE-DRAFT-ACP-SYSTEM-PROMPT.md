@@ -1,5 +1,6 @@
-<!-- Draft. Not published. Owner approval required before filing.
-Target: mistralai/mistral-vibe. Prepared 2026-11-29 against 3.1.4. -->
+<!-- Published 2026-11-29 as https://github.com/mistralai/mistral-vibe/issues/1703
+(owner-authorized). Reviewed against mistral-vibe 3.1.5 and ACP schema v1.35.0 before filing.
+Original draft retained below. -->
 
 # ACP: advertise and honour `session.systemPrompt`, so client instructions are not scanned as user slash commands
 

@@ -1,4 +1,6 @@
-<!-- DRAFT for owner review. Not posted. Target: anomalyco/opencode#65867 (Mistral Vibe over ACP), with a link to #66354. Revised after the Oracle worker review (m1). -->
+<!-- OBSOLETE — superseded 2026-11-29. The architecture below was experimental and is not the implemented design.
+Posted instead as a status comment on anomalyco/opencode#65867:
+https://github.com/anomalyco/opencode/issues/65867#issuecomment-7259984353. Historical draft retained. -->
 
 **Observations from a Vibe-over-ACP experiment, and a question on direction**
 
