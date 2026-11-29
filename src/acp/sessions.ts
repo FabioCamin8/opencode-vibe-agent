@@ -157,6 +157,11 @@ interface Entry {
   baseline?: Counts
   /** The model whose §5 gate passed on this ACP session. */
   checkedModel?: string
+  /**
+   * Set when the mapping could neither be written nor removed: the stored row may be
+   * stale, so this process never resumes the session again.
+   */
+  unsafe?: boolean
   /** Set while a `session/load` replay is arriving, so its updates are dropped. */
   loading: boolean
   /** The config options in force: present while the session is open in this child. */
@@ -439,7 +444,9 @@ export class Sessions {
 
   /** Reads the persisted mapping once per entry (SPEC §3.1). */
   private async restore(entry: Entry): Promise<void> {
-    if (entry.vibeSessionId !== undefined) return
+    // A row that could not be invalidated is never trusted again in this process: the
+    // turn opens a fresh, seeded session instead of loading a stale delivery count.
+    if (entry.unsafe || entry.vibeSessionId !== undefined) return
     const value = await this.options.store.get(STORAGE_SESSION + entry.sessionID).catch(() => undefined)
     if (!value || typeof value !== "object") return
     const record = value as Record<string, unknown>
@@ -462,6 +469,7 @@ export class Sessions {
     const key = STORAGE_SESSION + entry.sessionID
     try {
       await this.options.store.set(key, { vibeSessionId: entry.vibeSessionId, seen } as never)
+      entry.unsafe = false
       return undefined
     } catch (error) {
       try {
@@ -471,6 +479,7 @@ export class Sessions {
         // session with a stale delivery count, so this one is dropped here too.
         entry.vibeSessionId = undefined
         entry.seen = undefined
+        entry.unsafe = true
         return new Error(
           `vibe-agent: the session mapping for this OpenCode session could not be stored ` +
             `(${sanitize(error, 200)}) or invalidated (${sanitize(removal, 200)}), so automatic resume is unsafe: ` +
@@ -506,6 +515,25 @@ export class Sessions {
       const options = await this.control(client, entry, live, input)
       await this.allowance(client, entry, live, input.model, options)
       if (live.fenced.value) return
+      // An unsolicited profile switch may have landed during the account reads: the
+      // latest snapshot is what the prompt runs on, so it is checked again here, and
+      // a moved model drops the attestation the reads just made.
+      const latest = entry.options ?? options
+      if (option(latest, "model")?.currentValue !== option(options, "model")?.currentValue) {
+        entry.checkedModel = undefined
+      }
+      try {
+        this.verify(latest, input)
+      } catch (error) {
+        entry.options = undefined
+        throw error
+      }
+      if (entry.checkedModel === undefined) {
+        throw new Refused(
+          "vibe-agent: Vibe switched the active model while the account was being checked, so nothing was sent. " +
+            "Send the message again; the next turn re-applies the chosen model and re-checks the account.",
+        )
+      }
       if (plan.restart) live.emit({ type: "text", text: NOTICE })
       const text = plan.seedSession ? plan.seed : followUp(plan.fresh)
       if (text.length === 0) {

@@ -220,6 +220,30 @@ describe("A6 persistence", () => {
   })
 })
 
+describe("an unsafe mapping", () => {
+  test("a stale saved row is never reloaded after its write and invalidation both failed", async () => {
+    const storage = new MemoryStorage()
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]] }, { storage })
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ seen: { count: 1 } })
+    // Turn two is delivered, but its count cannot be stored and the old row stays.
+    storage.failWrites = true
+    storage.failRemoves = true
+    const second = await h.settle({ prompt: conversation("one", "two") })
+    expect(String((second.error as Error).message)).toContain("automatic resume is unsafe")
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ seen: { count: 1 } })
+    storage.failWrites = false
+    storage.failRemoves = false
+    // Turn three must not load the stale row (seen 1) and resend "two" as new input.
+    const third = await driveTurn(h.sessions, { prompt: conversation("one", "two", "three") })
+    expect(text(third)).toBe("c")
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(0)
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ seen: { count: 3 } })
+    await h.dispose()
+  })
+})
+
 describe("A10 child exit", () => {
   test("a crash mid-turn is retired with its descendants, and the next turn loads", async () => {
     // The fixture's own grandchild: a process the plugin can only reach through

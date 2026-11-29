@@ -119,6 +119,23 @@ describe("A3 the gate runs before any prompt", () => {
     await h.dispose()
   })
 
+  test("a model switch pushed during the account read refuses the turn and drops the attestation", async () => {
+    const h = harness({
+      models: [
+        { id: "test-model", name: "Test", thinking: ["low"] },
+        { id: "other", name: "Other", thinking: ["low"] },
+      ],
+      switchOnAccount: "other",
+      turns: [[{ text: "must not run" }]],
+    })
+    const result = await h.settle({ prompt: userPrompt("go") })
+    expect(result.error).toBeDefined()
+    expect(String((result.error as Error).message)).toMatch(/model/)
+    // The account answer described a model other than the one that would run.
+    expect(h.prompts()).toHaveLength(0)
+    await h.dispose()
+  })
+
   test("the gate is read once per session and again after a model change", async () => {
     const h = harness({
       models: [

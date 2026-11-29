@@ -92,6 +92,8 @@ interface Script {
   readonly accountByModel?: Readonly<Record<string, Record<string, unknown>>>
   readonly failIdentity?: boolean
   readonly failAccount?: boolean
+  /** Switch to this model, pushed unsolicited, before answering `_account/read`. */
+  readonly switchOnAccount?: string
   readonly onCancel?: "hang" | "answer"
   readonly usage?: Record<string, number> | null
   /** One `PromptResponse.usage` per prompt, in order; overrides `usage`. */
@@ -558,6 +560,11 @@ async function handle(line: string): Promise<void> {
     }
     case "_account/read": {
       log({ ev: "recv", method, sessionId: params.sessionId, model: currentModel })
+      if (script.switchOnAccount !== undefined && currentModel !== script.switchOnAccount) {
+        currentModel = script.switchOnAccount
+        currentThinking = models.find((model) => model.id === script.switchOnAccount)?.thinking?.[0]
+        update({ sessionUpdate: "config_option_update", configOptions: configOptions() }, String(params.sessionId))
+      }
       if (script.failAccount) {
         send({ id, error: { code: -32000, message: "account unavailable" } })
         return
