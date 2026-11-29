@@ -33,10 +33,12 @@ import { NOTICE, content, followUp, transcript } from "../model/prompt.ts"
 import {
   EMPTY_USAGE,
   carryCounters,
+  contextFromUpdate,
   countsFromResponse,
   countsFromUpdate,
   finishReason,
-  turnUsage,
+  lastCallUsage,
+  sameCounts,
   type Counts,
   type TurnEvent,
 } from "../model/convert.ts"
@@ -128,6 +130,10 @@ interface Live {
   stop?: Promise<void>
   /** The last cumulative counters seen while this turn's prompt was in flight. */
   usage?: Counts
+  /** The snapshot immediately before `usage`, so the final call's prompt is a delta. */
+  before?: Counts
+  /** Vibe's measurement of its newest model call (`usage_update.used`), if any. */
+  context?: number
   /** Set while the prompt request is in flight, so only its own updates count. */
   prompting?: boolean
   /**
@@ -643,7 +649,7 @@ export class Sessions {
       // A turn that settled for any reason still consumed what Vibe counted: the
       // next turn's delta starts where this one ended (§3.6).
       const cumulative = countsFromResponse(response?.usage) ?? live.usage
-      const usage = turnUsage(cumulative, entry.baseline) ?? EMPTY_USAGE
+      const usage = lastCallUsage(cumulative, live.before, live.context, entry.baseline) ?? EMPTY_USAGE
       // A snapshot that omits a counter leaves that counter's baseline where it
       // was, so the omission never becomes a spike in a later turn.
       entry.baseline = carryCounters(cumulative, entry.baseline)
@@ -723,7 +729,9 @@ export class Sessions {
     if (entry.vibeSessionId === undefined) {
       const created = await client.newSession(entry.cwd)
       entry.vibeSessionId = created.sessionId
-      entry.baseline = {}
+      // A new session has consumed nothing: those are known zeros, not unknowns, so
+      // the first call of the first turn still has a bracket to measure against.
+      entry.baseline = { input: 0, cached: 0, output: 0 }
       entry.options = created.configOptions ?? []
       this.note("session.created", { sessionID: entry.sessionID })
       return created
@@ -905,9 +913,22 @@ export class Sessions {
       if (counts === undefined) return
       // A `usage_update` carries the session's cumulative counters. Before this
       // turn's prompt — and the load reply may land either side of it — that is the
-      // baseline; while the prompt is in flight it is this turn's fallback (§3.6).
+      // baseline; while the prompt is in flight it is this turn's last snapshot,
+      // with the one it displaced kept so the final call's prompt is their delta
+      // (§3.6). A repeat of the counters it already holds says nothing new and must
+      // not move that bracket.
       if (live?.delivered === true) {
-        if (live.prompting) live.usage = counts
+        if (live.prompting) {
+          // An omission says that counter did not move, so it keeps the value the
+          // turn already had: reading it as a zero would break the bracket.
+          const next = carryCounters(counts, live.usage ?? entry.baseline) ?? counts
+          const seen = live.usage
+          if (seen === undefined) live.before = entry.baseline
+          else if (!sameCounts(seen, next)) live.before = seen
+          live.usage = next
+          const measured = contextFromUpdate(update)
+          if (measured !== undefined) live.context = measured
+        }
         return
       }
       entry.baseline = carryCounters(counts, entry.baseline)

@@ -134,6 +134,16 @@ Every value below is read from the installed runtime, never hardcoded. Two sourc
   `cached > input`), so this provider reports `total` = the whole prompt, `cacheRead` = the cached part and `noCache` =
   the rest. OpenCode stores the uncached part as `tokens.input`, which is why a live row can read
   `input 69 519 / cache.read 499 712`: those are two halves of one 569 231-token prompt, not a counter above its total.
+- **Context occupancy** — OpenCode's context meter, and its automatic compaction, read one assistant message's token
+  sum. A Vibe turn makes many internal model calls, so reporting the turn's cumulative prompt there showed a whole
+  turn's consumption as one context (`Context: 100% — 9.5M of 1.0M`). This provider therefore reports the final call's
+  prompt and cache read, as OpenCode's own Claude Agent provider does, and keeps the turn's accumulated output. The
+  final call is taken from the two `usage_update` snapshots that bracket it, and only when they reproduce
+  `usage_update.used` — Vibe's own measurement of its newest call, which its code says the cumulative counters cannot
+  stand in for. When that check fails, or a counter reset, the prompt stays unknown rather than being guessed.
+  Accumulated input and cache consumption cannot travel beside occupancy through OpenCode's provider interface, which
+  offers one `tokens` object for both; the input side therefore describes the last call, and the meter's sum still
+  includes the turn's output.
 
 The values one pinned runtime reported on 2026-11-29 (`GET /api/model`, provider `vibe-agent`):
 

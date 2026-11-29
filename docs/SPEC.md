@@ -81,10 +81,28 @@ restarted. The first request after that is not cache-warm. No other recovery exi
 
 ### 3.6 Streaming and usage
 ACP updates map to OpenCode stream parts once each: text, reasoning, provider-executed tool calls (announced on first
-sight, settled on completion), usage. `PromptResponse.usage` is cumulative per session; per-turn usage is the
-difference from a baseline initialised at `session/new` or `session/load`, tolerant of absent counters, errors and
-resets. `usage_update.size` is Vibe's compaction budget and is not reported as the context window. Cached tokens are
-reported as observed.
+sight, settled on completion), usage. `PromptResponse.usage` and the `usage_update` `_meta` counters are cumulative for
+the session. A turn reports two different kinds of number, because OpenCode reads two different things from one message.
+
+`outputTokens` is the turn's accumulated output: the difference from a baseline initialised at `session/new` or
+`session/load`, tolerant of absent counters, errors and resets. Output does not repeat from call to call, so this is
+also its consumption.
+
+`inputTokens` is context occupancy, not consumption. OpenCode shows occupancy from one assistant message's token sum and
+compacts on that same anchor (`packages/tui/src/util/session.ts:46-60`,
+`packages/core/src/session/compaction.ts:1178-1202`), so its own Claude Agent provider reports the final API call's input
+there and sums only the output (`packages/core/src/plugin/provider/claude-agent/language-model/usage.ts:44-55`). This
+plugin reports the final *internal* call's prompt and cache read the same way: the delta between the two `usage_update`
+snapshots that bracket that call, accepted only when it reproduces `usage_update.used`, which is Vibe's own measurement
+of its newest call (`vibe/app_server/_unified_harness_backend_adapter.py:19252-19261`, whose docstring says the
+cumulative counters "climb past the window on their own"). When that check fails, when no measurement was reported, or
+when a counter reset, the prompt stays unknown rather than being guessed.
+
+Consequences, stated rather than worked around: `cacheWrite` is never reported (Vibe publishes no cache-write counter);
+`usage_update.size` is Vibe's compaction budget and is not reported as the context window; and accumulated input and
+cache consumption cannot travel beside occupancy through this interface, because OpenCode offers one `tokens` object for
+both. The reported occupancy is close to, not identical with, the meter's sum while a turn's accumulated output is part
+of that sum.
 
 ### 3.7 Models and efforts
 Discovered from the installed runtime through a throwaway session with a short TTL cache; never hard-coded; no prompt.
@@ -185,7 +203,8 @@ B1; what is written where and rollback; differences from the Claude Agent provid
 - **A7 Lineage (T).** Edit or revert starts a seeded new session with a visible notice; no duplicate history.
 - **A8 Parallel (L).** Two sessions in two worktrees with different models and efforts run concurrently and keep their
   own effective settings.
-- **A9 Streaming and usage (T, L).** Parts once each; per-turn usage from the baseline, including after load.
+- **A9 Streaming and usage (T, L).** Parts once each; a turn's output from the baseline, including after load; its
+  prompt from the final inference call, accepted only when `used` confirms the bracket, and unknown otherwise.
 - **A10 Cancel and cleanup (T, L).** Normal stop; cancel during a native command; cancel while awaiting approval; forced
   retirement leaves zero job members and completed history is recovered; delete and dispose leave no member; no foreign
   `vibe-acp` touched.

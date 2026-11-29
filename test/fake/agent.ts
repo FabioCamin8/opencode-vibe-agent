@@ -343,7 +343,19 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
       continue
     }
     if (step.usage) {
-      update({ sessionUpdate: "usage_update", used: 0, size: 200_000, _meta: step.usage }, sessionId)
+      // `used` is Vibe's measurement of that call (input + output); the counters are
+      // the cumulative `_meta`. A scripted step that omits `used` reports no measured
+      // call, which is what Vibe sends before any call has run.
+      const { used, ...meta } = step.usage as { used?: unknown } & Record<string, unknown>
+      update(
+        {
+          sessionUpdate: "usage_update",
+          used: typeof used === "number" ? used : 0,
+          size: 200_000,
+          _meta: meta,
+        },
+        sessionId,
+      )
       continue
     }
     if (step.permission) {

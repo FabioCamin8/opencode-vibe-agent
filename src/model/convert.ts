@@ -7,10 +7,20 @@
 // tracker in `acp/sessions.ts` owns that bookkeeping.
 //
 // `PromptResponse.usage` and the `usage_update` `_meta` counters are **cumulative
-// for the session** (P2: `used: 28237` for a 3-token reply), so a turn reports
+// for the session** (P2: `used: 28237` for a 3-token reply), so a turn's output is
 // the difference from the baseline taken at `session/new` or `session/load`.
 // Counters that are absent stay absent rather than becoming zero, and a counter
 // that went backwards is a reset, not a negative delta.
+//
+// Input is not a difference of the same kind. OpenCode shows context occupancy
+// from one message's token sum and compacts on that number, so its own Claude
+// Agent provider reports the **final** call's input there and sums only the
+// output (`packages/core/src/plugin/provider/claude-agent/language-model/usage.ts`;
+// SPEC §3.6). Vibe's cumulative prompt counter counts every call's prompt, so its
+// turn delta would present a whole turn of consumption as one context — the
+// 9.5M-of-1M reading. The final call's prompt therefore comes from the two
+// snapshots that bracket it, and only when Vibe's own `used` measurement
+// confirms the bracket is exactly one call.
 //
 // Both ACP sources mean the same thing. `PromptResponse.usage` is Vibe's
 // `runtime.stats.token_usage` (`usage.inputTokens = input_tokens`,
@@ -177,6 +187,53 @@ export function countsFromUpdate(update: Record<string, unknown>): Counts | unde
   return counts.input === undefined && counts.output === undefined ? undefined : counts
 }
 
+/**
+ * `usage_update.used`: Vibe's own measurement of its newest model call, which is
+ * that call's input plus its output
+ * (`vibe/app_server/_unified_harness_backend_adapter.py:19252-19261`). Vibe
+ * states there that the cumulative counters are not a substitute, because they
+ * "count every call's prompt and climb past the window on its own".
+ *
+ * `0` is Vibe reporting no measured call — `_snapshot_stats` maps an unmeasured
+ * context to zero — so it is not an empty context and never anchors a split.
+ */
+export function contextFromUpdate(update: Record<string, unknown>): number | undefined {
+  const used = number(update.used)
+  return used === undefined || used === 0 ? undefined : used
+}
+
+/** Whether two snapshots carry the same counters, so a repeat says nothing new. */
+export function sameCounts(left: Counts, right: Counts): boolean {
+  return left.input === right.input && left.cached === right.cached && left.output === right.output
+}
+
+/** A counter's increase, or `undefined` when absent or backwards (a reset, not a delta). */
+function forward(cumulative: number | undefined, previous: number | undefined): number | undefined {
+  if (cumulative === undefined || previous === undefined) return undefined
+  return cumulative >= previous ? cumulative - previous : undefined
+}
+
+/**
+ * The final inference call's prompt, from the two snapshots that bracket it.
+ *
+ * Vibe does not promise one `usage_update` per model call, so a delta between
+ * two snapshots is only that call's when it reproduces `used`, which measures
+ * exactly that call. A coalesced or missing snapshot then fails the check and
+ * the split stays unknown instead of being guessed. `used` anchors the check;
+ * the split itself always comes from the counters, never from `used`.
+ */
+function finalCall(
+  cumulative: Counts,
+  previous: Counts,
+  context: number | undefined,
+): { readonly prompt: number; readonly cached?: number } | undefined {
+  if (context === undefined) return undefined
+  const prompt = forward(cumulative.input, previous.input)
+  const output = forward(cumulative.output, previous.output)
+  if (prompt === undefined || output === undefined || prompt + output !== context) return undefined
+  return { prompt, cached: forward(cumulative.cached, previous.cached) }
+}
+
 /** The AI SDK's shape for one set of counters. */
 function usageOf(counts: Counts): LanguageModelV3Usage {
   return {
@@ -227,17 +284,47 @@ function delta(cumulative: number | undefined, baseline: number | undefined): nu
 }
 
 /**
- * The usage of one turn from its cumulative counters and the session's baseline.
- * A baseline of `undefined` means the session just started, so the cumulative
- * count already is the turn's. `undefined` when nothing was reported at all.
+ * One turn's usage in the shape OpenCode reads.
+ *
+ * OpenCode shows context occupancy from one assistant message's
+ * `input + output + reasoning + cache.read + cache.write`
+ * (`packages/tui/src/util/session.ts:46-60`, `packages/client/src/solid/usage.ts:8-21`)
+ * and compacts on the same anchor
+ * (`packages/core/src/session/compaction.ts:1178-1202`). Its own Claude Agent
+ * provider reports occupancy the only way that shape allows: the final call's
+ * input, with output summed across the turn
+ * (`packages/core/src/plugin/provider/claude-agent/language-model/usage.ts:44-55`,
+ * "Context occupancy is the last API call's input, not the sum of repeated
+ * contexts").
+ *
+ * This reports the same two things from Vibe's counters: the final inference
+ * call's prompt and cache read, and the turn's accumulated output. The prompt is
+ * the delta between the two snapshots that bracket that call, accepted only when
+ * `used` confirms it; otherwise it stays unknown. `cacheWrite` stays unknown
+ * because Vibe reports no cache-write counter, and a counter that is absent or
+ * went backwards stays unknown rather than becoming a zero.
+ *
+ * The consequence is documented, not worked around: input and cache consumption
+ * summed over a turn cannot travel alongside occupancy through this interface,
+ * so the input side describes the last call. OpenCode's own interface offers one
+ * field for both.
  */
-export function turnUsage(cumulative: Counts | undefined, baseline: Counts | undefined): LanguageModelV3Usage | undefined {
+export function lastCallUsage(
+  cumulative: Counts | undefined,
+  previous: Counts | undefined,
+  context: number | undefined,
+  baseline: Counts | undefined,
+): LanguageModelV3Usage | undefined {
   if (cumulative === undefined) return undefined
+  const final = previous === undefined ? undefined : finalCall(cumulative, previous, context)
   const counts: Counts = {
-    ...(cumulative.input === undefined ? {} : { input: delta(cumulative.input, baseline?.input) }),
-    ...(cumulative.cached === undefined ? {} : { cached: delta(cumulative.cached, baseline?.cached) }),
+    ...(final === undefined
+      ? {}
+      : { input: final.prompt, ...(final.cached === undefined ? {} : { cached: final.cached }) }),
+    // Output does not repeat from call to call, so the turn's growth is its own.
     ...(cumulative.output === undefined ? {} : { output: delta(cumulative.output, baseline?.output) }),
   }
+  if (counts.input === undefined && counts.output === undefined) return undefined
   return usageOf(counts)
 }
 
