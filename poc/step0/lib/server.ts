@@ -5,16 +5,24 @@
 // generated (`OPENCODE_PASSWORD`), so nothing here reaches into OpenCode's
 // internals.
 //
-// The installed `C:/Users/User/.bun/bin/opencode.exe` is a 15 KB launcher that
-// spawns the real binary as its own child, so the harness tracks the launcher and
+// The installed launcher (`$HOME/.bun/bin/opencode.exe` on Windows) is a 15 KB
+// executable that spawns the real binary as its own child, so the harness tracks
+// the launcher and
 // the child it owns: a stop kills the whole tree, and a scenario that has to
 // prove kill-on-close kills only the real server, leaving the job object as the
 // only thing that can take the fake child with it.
 
 import { spawn } from "node:child_process"
+import { homedir } from "node:os"
+import { join } from "node:path"
 
-export const OPENCODE = "C:/Users/User/.bun/bin/opencode.exe"
-export const BUN = "C:/Users/User/AppData/Roaming/npm/node_modules/bun/bin/bun.exe"
+// Resolved from the user profile rather than hard-coded; override with
+// `OPENCODE_BIN` / `BUN_BIN` when the tools live elsewhere.
+const home = homedir()
+const appData = process.env.APPDATA ?? join(home, "AppData", "Roaming")
+
+export const OPENCODE = process.env.OPENCODE_BIN ?? join(home, ".bun", "bin", "opencode.exe")
+export const BUN = process.env.BUN_BIN ?? join(appData, "npm", "node_modules", "bun", "bin", "bun.exe")
 
 export interface ProcessInfo {
   readonly pid: number

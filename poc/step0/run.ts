@@ -11,6 +11,7 @@
 // Run: bun poc/step0/run.ts
 
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { Api, BUN, Events, delay, gone, killOne, processes, serve, type Event, type Server } from "./lib/server.ts"
 import { environment, offenders, profile, type ProfilePaths } from "./lib/env.ts"
@@ -22,7 +23,7 @@ const stamp = new Date().toISOString().replace(/[:.]/g, "-")
 const root = join(repo, "poc", "step0", `run-${stamp}`)
 mkdirSync(root, { recursive: true })
 
-const owner = process.env.USERPROFILE ?? "C:/Users/User"
+const owner = process.env.USERPROFILE ?? homedir()
 /**
  * `watched` marks a root that a server of ours would write into if the isolation
  * failed, and that the owner's own service does not touch: any change there is a

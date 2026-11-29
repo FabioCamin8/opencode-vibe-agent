@@ -89,7 +89,8 @@ Each model's context window is read from Vibe's own catalogue, `<vibe home>/mode
 (`max_context_length`), because ACP publishes none and `usage_update.size` is the compaction budget (§3.6). An exact id
 wins; a unique alias is accepted; an id claimed by several entries with different windows counts as unknown. Every
 failure — no file, unreadable, malformed, unusable size — leaves OpenCode's own default rather than a guess, and nothing
-is inferred. Output stays OpenCode's default because Vibe publishes no cap. Advertised thinking levels are exactly the
+is inferred. Output metadata is OpenCode's default 32 000 because Vibe publishes no cap; no officially verified Vibe output limit
+exists, so the figure is metadata for the host, never a capability claim. Advertised thinking levels are exactly the
 ones Vibe reports, with `Default` meaning no variant. `CATALOG_VERSION` is bumped whenever the shape changes, so a cache
 written without limits is discarded instead of served.
 

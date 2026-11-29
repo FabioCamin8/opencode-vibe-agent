@@ -834,7 +834,7 @@ Sessions were driven through the owner's running Desktop backend against tempora
 `src/model/limits.ts` now reads Vibe's `model_catalog_cache.json` (`max_context_length`) and discovery publishes it as
 `limit.context`, exact id first, unique alias second, ambiguity and every failure treated as unknown. Live values:
 `mistral-large-4-0` 1 048 576, `mistral-medium-latest` 262 144, `zai-glm-5-3` 1 048 576, `zai-glm-5-3-flash` 1 048 576,
-`deepseek-v4-1-flash-1017` 1 048 576; output stays OpenCode's 32 000 because Vibe publishes no cap. `Default` in the
+`deepseek-v4-1-flash-1017` 1 048 576; output metadata stays OpenCode's 32 000 (Vibe publishes no cap, and no verified Vibe output limit exists). `Default` in the
 variant menu means no variant; every other entry is an explicit level. `CATALOG_VERSION` is 2, so a cache from an older
 build is discarded.
 
@@ -866,3 +866,15 @@ unverified, while exposing the service password to the model is refused.
 
 **Cancel.** Interrupt retires the child (8 → 10 → 8 `vibe-acp`) and the session answers the next prompt, but the
 cancelled turn lands as `finish: "error"`, so a client cannot distinguish a cancel from a failure.
+
+## Package name for publication (checked 2026-11-29)
+
+The agreed name `opencode-mistral-vibe` is **not available**: the npm registry returns 200 for it, owned by
+maintainer `sivvis` (`itsSivvis`), repository `github.com/itsSivvis/opencode-mistral-vibe`, latest published
+version 0.1.6 on 2026-11-20. That package is a different integration — it registers Vibe through `/connect`, has no
+`vibe-acp` and no ACP layer, and installs with `opencode plugin add github:itsSivvis/opencode-mistral-vibe` — so it is
+neither this project nor a namespace this project controls.
+
+The package therefore keeps its own name, `opencode-vibe-agent` (HTTP 404 on the registry, available), and `private: true`
+stays until publication is explicitly approved. The provider id remains `vibe-agent` in either case, since it is a
+protocol identifier rather than a package name.

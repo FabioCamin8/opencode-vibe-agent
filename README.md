@@ -120,19 +120,23 @@ Every value below is read from the installed runtime, never hardcoded. Two sourc
 - **Context window** — `~/.vibe/model_catalog_cache.json`, `<cache-key>.payload.models[].max_context_length`. This is the
   catalogue Vibe fetches for itself; the plugin only reads it (`src/model/limits.ts`). Independently corroborated in
   `~/.vibe/logs/session/unified/.session-index.json` (`completion_catalogue`, `context_window`).
-- **Output limit** — Vibe publishes none. The catalogue's model entries carry `id`, `aliases`, `max_context_length`,
-  `parameters.reasoning` and `parameters.auto_compact_threshold` and no output field at all, so OpenCode's default
-  32 000 stands rather than a zero that would read as "no output".
+- **Output limit** — **this number is OpenCode metadata, not a Vibe limit, and no officially verified Vibe output limit
+  exists.** Vibe publishes no output cap: the catalogue's model entries carry `id`, `aliases`, `max_context_length`,
+  `parameters.reasoning` and `parameters.auto_compact_threshold` and no output field at all, and no ACP message reports
+  one either. 32 000 is OpenCode's own default, carried so the field is not a zero that would read as "no output at
+  all". Do not treat it as a Vibe capability, and do not size requests to it.
 
 The values one pinned runtime reported on 2026-11-29 (`GET /api/model`, provider `vibe-agent`):
 
-| Model | Context | Output | Advertised levels (ascending) | Default resolves to |
+| Model | Context | Output (metadata) | Advertised levels (ascending) | Default resolves to |
 | --- | --- | --- | --- | --- |
 | `mistral-large-4-0` | 1 048 576 | 32 000 | `low`, `medium`, `high` | `high` |
 | `mistral-medium-latest` | 262 144 | 32 000 | `off`, `high` | `high` |
 | `zai-glm-5-3` | 1 048 576 | 32 000 | `low`, `high`, `max` | `max` |
 | `zai-glm-5-3-flash` | 1 048 576 | 32 000 | `low`, `high`, `max` | `max` |
 | `deepseek-v4-1-flash-1017` | 1 048 576 | 32 000 | `off`, `low`, `high`, `max` | `max` |
+
+The `Output (metadata)` column is OpenCode's default 32 000 in every row; it is not a verified Vibe limit (see above).
 
 **The default is the strongest advertised level, not the weakest.** `Default` in OpenCode's variant menu resolves to no
 variant at all, so the model's own `settings` run; discovery publishes `settings.thinking` as the last level Vibe
