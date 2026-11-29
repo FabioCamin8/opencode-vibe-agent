@@ -46,15 +46,23 @@ meter or compaction code reads it.
 
 Deterministic, no model needed:
 
-1. Register a provider whose one stream ends with
-   `usage = { inputTokens: { total: 157736, noCache: 157736 }, outputTokens: { total: 50177 } }` and, in the same
-   message, several earlier step usages summing to `cache.read 9316736` (any ACP client agent does this: one host turn,
-   many internal requests).
+1. Register a provider whose one stream ends with a valid AI SDK usage object, cached input included in total input:
+
+   ```ts
+   {
+     inputTokens: { total: 9_474_472, noCache: 157_736, cacheRead: 9_316_736, cacheWrite: 0 },
+     outputTokens: { total: 50_177 },
+   }
+   ```
+
+   Those are a real host turn's accumulated counters: many internal requests, each re-sending almost the same prompt,
+   so cached reads dominate the total. Any ACP client agent produces this shape for one turn.
 2. Point a 1,000,000-token model at it and run one turn.
-3. Observe `session_message.data.tokens` for the assistant message:
-   `{"input":157736,"output":50177,"reasoning":0,"cache":{"read":9316736,"write":0}}` — one message for the whole turn.
-4. The meter reads `157736 + 50177 + 9316736 = 9,514,249` against a 1,000,000 window: **100% — 9.5M of 1.0M**, and
-   automatic compaction fires at the 850,000 ceiling (`RESERVE_SHARE = 0.15`) on a conversation whose real prompt was
+3. Normalization keeps the split: `tokens.input` is the **non-cached** part, so the assistant message reads
+   `{"input":157736,"output":50177,"reasoning":0,"cache":{"read":9316736,"write":0}}` — one message for the whole turn,
+   the cached input carried in `cache.read` instead of `input`.
+4. The meter adds all of it: `157736 + 50177 + 9316736 = 9,524,649` against a 1,000,000 window: **100% — 9.5M of 1.0M**,
+   and automatic compaction fires at the 850,000 ceiling (`RESERVE_SHARE = 0.15`) on a conversation whose real prompt was
    under 200k.
 
 The same arithmetic runs in `estimatePrompt`, so the wrong number also drives background summaries and shrinks a
@@ -76,4 +84,4 @@ read it in `contextUsage`/`estimatePrompt` when present:
 - `packages/tui/src/util/session.ts:46-60` and `packages/core/src/session/compaction.ts:1178-1202` — use it when set.
 
 Until then every SDK-hosted agent must choose between a wrong context meter and under-reported input/cache totals, and
-OpenCode's own provider chooses the former by dropping the accumulated input.
+OpenCode's own provider chooses an approximately correct context meter at the expense of accumulated input accounting.

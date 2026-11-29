@@ -749,26 +749,34 @@ describe("context occupancy", () => {
     expect(usage.inputTokens.noCache).toBe(1_323)
     // Output does not repeat from call to call, so the turn's growth is kept whole.
     expect(usage.outputTokens.total).toBe(300)
-    // 28,971 + 300, not the 172,595 the cumulative counters reached.
-    expect(
-      usage.inputTokens.total! +
-        usage.outputTokens.total! +
-        (usage.inputTokens.cacheRead ?? 0) +
-        (usage.inputTokens.cacheWrite ?? 0),
-    ).toBe(56_919)
+    // What OpenCode sums for the meter: `tokens.input` is the *non-cached* part
+    // (`core/src/session/usage.ts:11-20`), so the cached share is not counted twice
+    // by adding `total`. 1,323 + 300 + 27,648, not the 172,595 of the turn.
+    const shown =
+      usage.inputTokens.noCache! +
+      usage.outputTokens.total! +
+      (usage.inputTokens.cacheRead ?? 0) +
+      (usage.inputTokens.cacheWrite ?? 0)
+    expect(shown).toBe(29_271)
     await h.dispose()
   })
 
   test("a session whose cumulative cache read reaches millions still reports one context", async () => {
-    // The live reading this fixes: a session at `input 157.7K / cache read 9.3M`
-    // displayed "Context: 100% — 9.5M of 1.0M". Only the final call's prompt is a
-    // context; the rest is what the turn consumed.
+    // Synthetic regression data, not a measurement of one session. The stored row of
+    // the reported session carries OpenCode's *normalized* totals — uncached input
+    // 157,736, cache read 9,316,736, output 50,177 — which the meter summed as
+    // 9,524,649. Vibe's ACP counters are *inclusive* of cached input and its model
+    // refuses `cached > input`, so those become prompt 9,474,472 with cached
+    // 9,316,736. That row keeps no final call; the delta used here (28,971 prompt,
+    // 27,648 cached, 137 output, `used` 29,108) is the one recorded for the last of
+    // the six calls in `poc/logs/n2-acp.log`. The previous conversion reported the
+    // whole turn as 9,474,472; this reports the one call the row cannot show.
     const h = harness({
-      usages: [{ inputTokens: 157_736, cachedReadTokens: 9_316_736, outputTokens: 50_177 }],
+      usages: [{ inputTokens: 9_474_472, cachedReadTokens: 9_316_736, outputTokens: 50_177 }],
       turns: [
         [
-          { usage: { promptTokens: 128_765, completionTokens: 50_040, cachedTokens: 9_290_240, used: 29_000 } },
-          { usage: { promptTokens: 157_736, completionTokens: 50_177, cachedTokens: 9_316_736, used: 29_108 } },
+          { usage: { promptTokens: 9_445_501, completionTokens: 50_040, cachedTokens: 9_289_088, used: 29_000 } },
+          { usage: { promptTokens: 9_474_472, completionTokens: 50_177, cachedTokens: 9_316_736, used: 29_108 } },
           { text: "done" },
         ],
       ],
@@ -776,11 +784,15 @@ describe("context occupancy", () => {
     const result = await driveTurn(h.sessions, { prompt: userPrompt("go") })
     const usage = finish(result)!.usage
     expect(usage.inputTokens.total).toBe(28_971)
-    expect(usage.inputTokens.cacheRead).toBe(26_496)
+    expect(usage.inputTokens.cacheRead).toBe(27_648)
+    expect(usage.inputTokens.noCache).toBe(1_323)
+    // Output does not repeat, so the turn's 50,177 stays whole.
     expect(usage.outputTokens.total).toBe(50_177)
-    // Under a million-token window: 2,475 + 50,177 (turn output) + 26,496.
     const shown =
-      usage.inputTokens.noCache! + usage.outputTokens.total! + (usage.inputTokens.cacheRead ?? 0)
+      usage.inputTokens.noCache! +
+      usage.outputTokens.total! +
+      (usage.inputTokens.cacheRead ?? 0) +
+      (usage.inputTokens.cacheWrite ?? 0)
     expect(shown).toBe(79_148)
     expect(shown).toBeLessThan(1_000_000)
     await h.dispose()
@@ -803,6 +815,28 @@ describe("context occupancy", () => {
     })
     const result = await driveTurn(h.sessions, { prompt: userPrompt("one") })
     expect(finish(result)!.usage.inputTokens.total).toBe(100)
+    expect(finish(result)!.usage.outputTokens.total).toBe(20)
+    await h.dispose()
+  })
+
+  test("a distinct snapshot without `used` cannot inherit the previous measurement", async () => {
+    // The second snapshot moves the counters but omits `used`. The stale 110
+    // measured the call that ended at the first snapshot, and the growth from
+    // that snapshot to the response happens to be 100 + 10 again: keeping the
+    // old measurement would validate the wrong call and report 100. The prompt
+    // stays unknown; only the turn's own output growth is reported.
+    const h = harness({
+      usages: [{ inputTokens: 200, outputTokens: 20 }],
+      turns: [
+        [
+          { usage: { promptTokens: 100, completionTokens: 10, used: 110 } },
+          { usage: { promptTokens: 200, completionTokens: 20 } },
+          { text: "a" },
+        ],
+      ],
+    })
+    const result = await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    expect(finish(result)!.usage.inputTokens.total).toBeUndefined()
     expect(finish(result)!.usage.outputTokens.total).toBe(20)
     await h.dispose()
   })

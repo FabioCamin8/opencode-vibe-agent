@@ -923,8 +923,17 @@ export class Sessions {
           // turn already had: reading it as a zero would break the bracket.
           const next = carryCounters(counts, live.usage ?? entry.baseline) ?? counts
           const seen = live.usage
-          if (seen === undefined) live.before = entry.baseline
-          else if (!sameCounts(seen, next)) live.before = seen
+          // A measurement describes the snapshot it arrived with. Once another
+          // snapshot is newest, the call the old `used` measured is no longer the
+          // newest one, so it cannot anchor this bracket. A repeat of the same
+          // counters is still the same call and keeps its measurement.
+          if (seen === undefined) {
+            live.before = entry.baseline
+            live.context = undefined
+          } else if (!sameCounts(seen, next)) {
+            live.before = seen
+            live.context = undefined
+          }
           live.usage = next
           const measured = contextFromUpdate(update)
           if (measured !== undefined) live.context = measured
