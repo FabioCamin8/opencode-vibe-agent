@@ -13,3 +13,6 @@ poc/
 
 # Release artifacts (packed locally, never committed)
 package-artifacts/
+
+# Scratch directories from manual package inspection
+pkgcheck/
