@@ -46,3 +46,40 @@ run used.
 `opencode.json` 171aeef4…, `oh-my-opencode-slim.json` 71dee982…, `~/.vibe/config.toml` 3108a3c9… — all three match the
 pre-run backups. No `vibe-acp.exe` and no test server remain. The owner's background OpenCode service and T3 sessions
 were not touched.
+
+# Round 2 gates (2026-11-29 afternoon, owner's Desktop backend, Vibe 3.1.4, OpenCode 2.4.2)
+
+Run against the owner's running OpenCode Desktop service (port from `~/.config/opencode/service.json`). Every gate
+below used `vibe-agent/*` models, so the Vibe side cost nothing; the only host-model calls were one orchestrator turn
+before the owner's quota instruction and one `claude-agent/haiku` compaction.
+
+| Gate | What was run | Result |
+| --- | --- | --- |
+| Skills root cause | A `fixer` session, prompt `Reply with exactly: skills-off-ok`, config varied three ways | Loaded `ponytail-review` + `rust-skills` (65 185 input tokens) with `skill_paths` set; loaded **the same two** with `skill_paths` removed (they also live in `~/.agents/skills`); 52 649 input tokens only once both were disabled globally, which was then reverted as the wrong scope |
+| Skills catalogue | Counted the `<available_skills>` block in the request Vibe received | 204 skills advertised to the role; `fixer`'s own `skills_add` lists 11 and contains neither `rust-skills` nor `ponytail-review` |
+| Skills lever | `skills_include_local: false` on the ten Vibe-backed roles of `vibe-test` | Applied, **not observable yet**: a fresh session in a fresh location still advertised 204, and `/api/location/reload` does not re-run OMO Slim's config hook. Needs a backend restart |
+| Auto compaction | Project `opencode.json` with `session.compaction.buffer = 1048512` (threshold ≈ 64 tokens) in two workspaces, one of them fresh; 160 s event listener | **Did not fire**; the turn answered normally and reported 67 674 input tokens. No `session.compaction.*` event |
+| Manual compaction | `POST /api/session/{id}/compact` on that Vibe session | Works: `session.compaction.started` → 52 `delta` → `ended`, message `completed`, reason `manual`, `keepID` set. So the summary agent and `agents.compaction.model` are sound; the project threshold override is what did not apply |
+| Cancel | Long shell turn, `POST /api/session/{id}/interrupt` after 12 s, then a follow-up prompt | Turn ends `finish: "error"` with the tool `status: "error"`; `vibe-acp` count 8 → 10 → 8; the same session answers the next prompt (`after-cancel-ok`, cache read 25 728) |
+| Delegation surface | Read the installed client/protocol/plugin types and the live `openapi.json` | Native background delegation is the job with `kind: "subagent"`; the public surfaces expose `job.list` and `job.cancel` only. Nothing public starts one — the model-facing `task` tool does. No `subagent`/`delegate`/`spawn` HTTP route exists (152 paths) |
+| Hindsight | `hindsight_sync_status` + a search through this session's connector | Connected both ways: Vibe spawns the server from `~/.vibe/config.toml` (`HINDSIGHT_MCP_HARNESS=vibe`, 8 tools), and OpenCode's Hindsight plugin injects a synthetic `<hindsight_pages>` instruction that the provider forwards |
+
+Findings this round, in order of cost:
+
+1. **Two skill loads per session were prompt-driven, not config-driven.** The forwarded OpenCode prompt advertises a
+   204-skill catalogue and the `superpowers` plugin prepends a bootstrap to the first user message saying a skill should
+   be loaded if there is even a 1% chance one applies. A cheap model obeys: it loads `ponytail-review` and `rust-skills`
+   for a JavaScript edit, ~12.5K input tokens. `rust-skills` is not in `fixer`'s `skills_add` and appears nowhere in
+   OMO Slim's package — it is picked off the catalogue on its generic "writing, reviewing, refactoring code" description.
+   The correction belongs to OMO Slim (`skills_include_local: false` per role), not to Vibe, and needs a restart.
+2. **A project-level `session.compaction.buffer` did not take effect**, while manual compaction works on the same Vibe
+   session. Automatic compaction therefore relies on the per-model `auto_compact_threshold` Vibe reports, not on an
+   aggressive project override.
+3. **Cancellation is correct in effect, wrong in presentation**: the session survives and the child is retired, but the
+   turn lands as `error` rather than an interrupted finish.
+4. **Full Vibe-backed OMO orchestration has no small supported path.** `session/new` with `parentID` produces a child
+   session and the host does deliver its completion, but that is the transport, not the mechanism: agent routing,
+   permissions and job bookkeeping belong to the `task` tool, which a plugin cannot invoke, and the job API has no start
+   verb. The remaining options are a plugin-owned MCP server injected over ACP `session/new` (our client currently sends
+   `mcpServers: []`), which Vibe's ACP server would have to honour — unverified — or exposing the service password to
+   the model, which is refused. Deferred; see `docs/STATUS.md`.

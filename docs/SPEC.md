@@ -85,6 +85,13 @@ reported as observed.
 
 ### 3.7 Models and efforts
 Discovered from the installed runtime through a throwaway session with a short TTL cache; never hard-coded; no prompt.
+Each model's context window is read from Vibe's own catalogue, `<vibe home>/model_catalog_cache.json`
+(`max_context_length`), because ACP publishes none and `usage_update.size` is the compaction budget (§3.6). An exact id
+wins; a unique alias is accepted; an id claimed by several entries with different windows counts as unknown. Every
+failure — no file, unreadable, malformed, unusable size — leaves OpenCode's own default rather than a guess, and nothing
+is inferred. Output stays OpenCode's default because Vibe publishes no cap. Advertised thinking levels are exactly the
+ones Vibe reports, with `Default` meaning no variant. `CATALOG_VERSION` is bumped whenever the shape changes, so a cache
+written without limits is discarded instead of served.
 
 ## 4. Permissions
 
@@ -135,7 +142,13 @@ but it is not a read-only guarantee (§4.3) and is labelled so in the README (OW
 migrations and session logs to its own home, so starting or changing an adapter session can change the user's Vibe CLI
 defaults; the user's Vibe skills, MCP servers and hooks apply to every Vibe-backed agent; lineage changes restart the
 Vibe session (§3.4); a forced cancel restarts the child (§3.5); title/compaction need a non-Vibe model (§3.3); local
-non-managed deployments only.
+non-managed deployments only. The context window is catalogue-derived, not protocol-derived (§3.7), so a model Vibe does
+not list keeps OpenCode's 200 000 default. A project-level `session.compaction.buffer` did not take effect in either of
+two live workspaces while manual compaction on the same session succeeded, so automatic compaction relies on the
+per-model `auto_compact_threshold` Vibe reports. A cancelled turn ends with `finish: "error"` rather than an interrupted
+finish, although the session survives and the child is retired (§3.5). Skills are advertised by both sides: OpenCode's
+catalogue is forwarded with the system prompt while Vibe lists what it discovers itself, so a role whose catalogue is
+broad can load skills the host already described; the per-role catalogue belongs to the host's agent configuration.
 
 ## 7. README scope
 Install and sign-in; assigning Vibe models to OMO Slim agents (preset with DeepSeek V4.1 Flash and GLM 5.3 Flash, IDs

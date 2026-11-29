@@ -102,6 +102,17 @@ On the pinned runtime the two ids this project uses are `deepseek-v4-1-flash-101
 Vibe build advertised on 2026-11-28, not a contract. OpenCode rejects a variant a model does not have, so never invent a
 level.
 
+Each model's **context window** comes from Vibe's own catalogue, because ACP publishes none (see SPEC §3.7). Discovery
+reads `<vibe home>/model_catalog_cache.json` — the file the runtime fetches for itself — and maps each model's
+`max_context_length` onto OpenCode's `limit.context`. An exact id wins; a unique alias is accepted; an id claimed by
+several entries with different windows is treated as unknown. Nothing is inferred: a missing, unreadable or malformed
+catalogue, or a model it does not list, leaves OpenCode's own default (200 000) in place. Output stays at OpenCode's
+default 32 000, because Vibe publishes no output cap and a zero would read as "no output at all". Discovery caches the
+result with `CATALOG_VERSION = 2`; a cache written by an older build is discarded rather than served without limits.
+
+Choosing `Default` in the variant menu means **no variant**, so the model runs with Vibe's own `thinking` setting; every
+other menu entry is an explicit level.
+
 ### Assigning Vibe models to OMO Slim agents
 
 Oh My OpenCode Slim reads per-preset agent overrides from `~/.config/opencode/oh-my-opencode-slim.json` under
@@ -116,6 +127,14 @@ is to call host tools — `task`, `read`, `grep`, `edit`, the skills and MCP ser
 exposes none of them to Vibe: Vibe runs its own tool loop, with its own tools, skills and MCP servers. An orchestrator on
 `vibe-agent` would therefore drive nothing in OpenCode. The workers are where Vibe fits: they receive a task as text and
 act inside the workspace.
+
+That is a statement about OMO Slim's *orchestrator role*, not a restriction on the provider. A Vibe model works as an
+ordinary **primary** model: pick it for a normal session and it answers directly with its own tools (`bash`, `read_file`,
+`write_file`, `edit`, `skill`, `todo`, `run_typescript` and the connectors and MCP servers from its own config). Two
+settings must point at a non-Vibe model before that is pleasant — `agents.title.model` and `agents.compaction.model`,
+because title generation and compaction run on OpenCode's own agent with OpenCode tools (see `docs/SPEC.md` §6). Full
+OMO Slim orchestration from a Vibe *orchestrator* — `task`-style delegation to OpenCode subagents — is not implemented;
+see `docs/STATUS.md` for the finding and the deferred design.
 
 ```json
 {
@@ -255,6 +274,32 @@ Configure both with Vibe's own mechanisms, in your own Vibe home — nothing is 
 Whatever you configure applies to every Vibe-backed OpenCode agent. This provider exposes no client filesystem,
 terminal or MCP capability to Vibe, so Vibe's own tools and servers are the only ones it has.
 
+**Skills can be advertised twice, and loaded twice.** OpenCode appends its `<available_skills>` catalogue (every skill
+whose description it lists, 200+ on a machine with the usual collections) to the system prompt, and this adapter forwards
+that prompt verbatim; Vibe in turn advertises the skills it discovers for itself. Neither side is wrong, but a model that
+sees both can load a skill the host already described and pay its full content on top. Vibe's search order is
+`skill_paths` → project `.vibe/skills` → project `.agents/skills` → `~/.vibe/skills` → `~/.agents/skills` (user global,
+Agent Skills standard). **Point `skill_paths` at the store you already have rather than copying files into a second
+one** — reusing a directory is not duplication, and nothing then needs syncing:
+
+```toml
+# ~/.vibe/config.toml — reuse OpenCode's store; no copies, no sync
+skill_paths = ["C:/Users/User/.config/opencode/skills"]
+```
+
+The loads themselves come from what the agent is *told* to do. If a forwarded prompt or plugin says "load a skill when
+there is even a 1% chance one applies" — the `superpowers` plugin's bootstrap does exactly that — a cheap model will
+pull in plausible-sounding entries that have nothing to do with the task (`rust-skills` on a JavaScript edit, observed).
+The per-role lever belongs to OMO Slim, not to Vibe: in `oh-my-opencode-slim.json`, `skills_add` is the curated list for
+a role and `skills_include_local: true` merges *every* local skill into that role's catalogue, so set it to `false` on
+roles you route to Vibe. OMO Slim reads that file when its plugin loads, so a restart is required before the narrower
+catalogue is observable; `/api/location/reload` does not re-run the plugin's config hook.
+
+The same double-plumbing applies to MCP servers: one declared in `~/.vibe/config.toml` runs natively inside Vibe even
+when OpenCode already runs its own copy of that server for the same session. Hindsight is the current example on this
+machine — Vibe spawns it from its own config with `HINDSIGHT_MCP_HARNESS=vibe`, while OpenCode's Hindsight plugin
+injects a synthetic instruction telling the model to call it. Both reach the same per-repository bank.
+
 ## Limitations
 
 - **Host MCP tools are capped at 60 s (B1).** Vibe 3.1.4 caps every tool call provided by an ACP *client* at 60 s —
@@ -293,9 +338,19 @@ terminal or MCP capability to Vibe, so Vibe's own tools and servers are the only
   `session/load`s.
 - **Title, compaction and generate need a non-Vibe model** (see above).
 - **Local, non-managed deployments only.** The organisation-managed Team plan is refused.
-- **No context window is reported.** ACP publishes none, and the size Vibe sends with its usage updates is its
-  compaction budget, not the model window. Per-turn usage is a delta from the session baseline, tolerant of absent
-  counters and resets.
+- **The context window is read from Vibe's catalogue, not from ACP.** ACP publishes none, and the size Vibe sends with
+  its usage updates is its compaction budget, not the model window. `limit.context` therefore comes from
+  `model_catalog_cache.json`, and a model missing from that file keeps OpenCode's 200 000 default. Per-turn usage is a
+  delta from the session baseline, tolerant of absent counters and resets.
+- **An auto-compaction threshold set in a project's `opencode.json` did not fire** (OpenCode 2.4.2, two workspaces,
+  64-token threshold against a turn that reported 67 674 input tokens). Manual compaction on the same Vibe session
+  works — `session.compaction.started` → 52 `delta` → `ended`, message `completed`, reason `manual` — so the summary
+  agent and its `agents.compaction.model` are fine; the project-level `session.compaction.buffer` override is what did
+  not take effect. Keep the compaction agent on a non-Vibe model and rely on the per-model `auto_compact_threshold`
+  reported through `usage_update` instead.
+- **A cancelled turn finishes as `error`, not as an interrupted turn.** The turn is torn down correctly — the session
+  stays usable, the next prompt answers, and the child returns to the baseline process count — but the assistant message
+  carries `finish: "error"` and the running tool `status: "error"`, so a client cannot tell a cancel from a failure.
 
 ### Diagnostics
 

@@ -125,17 +125,47 @@ describe("the registered model", () => {
 
   test("the approval mode is a per-model setting, defaulting to ask", () => {
     const info = modelInfo(catalog) as unknown as { settings: Record<string, string> }
-    expect(info.settings).toEqual({ mode: DEFAULT_APPROVAL_MODE })
+    expect(info.settings.mode).toBe(DEFAULT_APPROVAL_MODE)
     expect(DEFAULT_APPROVAL_MODE).toBe("ask")
   })
 
-  test("the context limit is the provider default, not usage_update.size", () => {
+  test("Default resolves to the strongest level the model advertises", () => {
+    // OpenCode sends no variant for `Default`, so the model's own settings are
+    // what runs; the last advertised level is the strongest, in Vibe's order.
+    for (const [thinking, expected] of [
+      [["off", "low", "high", "max"], "max"],
+      [["off", "high"], "high"],
+      [["low", "medium", "high"], "high"],
+      [["low", "high", "max"], "max"],
+    ] as const) {
+      const info = modelInfo({ ...catalog, thinking: [...thinking] }) as unknown as { settings: Record<string, string> }
+      expect(info.settings.thinking).toBe(expected)
+    }
+  })
+
+  test("a model that advertises no level publishes no default effort", () => {
+    const info = modelInfo({ ...catalog, thinking: [] }) as unknown as { settings: Record<string, string> }
+    expect(info.settings).toEqual({ mode: DEFAULT_APPROVAL_MODE })
+  })
+
+  test("an explicit variant keeps its own level, so a selection is never widened", () => {
+    const info = modelInfo({ ...catalog, thinking: ["off", "high"] }) as unknown as {
+      variants: Array<{ id: string; settings: Record<string, string> }>
+    }
+    expect(info.variants.map((variant) => variant.settings.thinking)).toEqual(["off", "high"])
+  })
+
+  test("the context limit is the catalogue's, or the provider default when it establishes none", () => {
     const defaults = Model.Info.default(PROVIDER_ID as never, Model.ID.make("deepseek-v4-1-flash-1017"))
-    const info = modelInfo(catalog) as unknown as { limit: { context: number; output: number } }
-    // `usage_update.size` is Vibe's compaction budget, so a real window is never
-    // published here.
-    expect(info.limit.context).toBe(defaults.limit.context)
-    expect(info.limit.output).toBe(0)
+    const known = modelInfo({ ...catalog, context: 1_048_576 }) as unknown as { limit: { context: number; output: number } }
+    expect(known.limit.context).toBe(1_048_576)
+    // Vibe publishes no output cap and generation is its own: a zero here would
+    // read as "no output at all", so OpenCode's default stands.
+    expect(known.limit.output).toBe(defaults.limit.output)
+
+    const unknown = modelInfo(catalog) as unknown as { limit: { context: number } }
+    // `usage_update.size` is Vibe's compaction budget, so it is never a window.
+    expect(unknown.limit.context).toBe(defaults.limit.context)
   })
 
   test("the model takes text and runs its own tools", () => {

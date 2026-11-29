@@ -16,17 +16,26 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { AcpClient, type ConfigOption } from "./acp/client.ts"
+import type { Limits } from "./model/limits.ts"
 import type { SpawnSeam, Teardown } from "./runtime/process.ts"
 
 export interface CatalogModel {
   readonly id: string
   readonly name: string
-  /** The thinking levels Vibe advertises for this model, in its order. */
+  /** The thinking levels Vibe advertises for this model, in its own ascending order. */
   readonly thinking: string[]
+  /**
+   * The model's context window in tokens, when the catalogue establishes it
+   * (`./model/limits.ts`). ACP publishes none, so an absent value means "not
+   * established", never a guess.
+   */
+  readonly context?: number
 }
 
 export interface DiscoverInput {
   readonly binary: string
+  /** The catalogue's windows, by model id; `undefined` publishes none. */
+  readonly limits?: Limits
   readonly args?: readonly string[]
   readonly env: NodeJS.ProcessEnv
   readonly seam?: SpawnSeam
@@ -135,7 +144,8 @@ async function session(input: DiscoverInput, cwd: string): Promise<CatalogModel[
         current = response.configOptions ?? current
       }
       const name = optionValueName(current, "model", id) ?? id
-      catalog.push({ id, name, thinking: selectValues(current, "thinking") })
+      const context = input.limits?.context(id)
+      catalog.push({ id, name, thinking: selectValues(current, "thinking"), ...(context === undefined ? {} : { context }) })
     }
     // The catalogue leaves only through the close below: a `throw` in the `finally`
     // overrides this return, so an unproven teardown can never hand one back.
@@ -180,6 +190,16 @@ async function closed(client: AcpClient): Promise<DiscoveryRefused | undefined> 
 function describe(error: unknown): string {
   const value = error as { message?: unknown } | undefined
   return typeof value?.message === "string" ? value.message : "unknown error"
+}
+
+/**
+ * The strongest level a model advertises, which is what OpenCode's `Default`
+ * variant resolves to. Vibe advertises its levels in ascending intensity — the
+ * runtime's order, not an alphabetical one — so the last is the strongest. A model
+ * that advertises none yields `undefined`, and no default is published.
+ */
+export function strongest(thinking: readonly string[]): string | undefined {
+  return thinking.length === 0 ? undefined : thinking[thinking.length - 1]
 }
 
 function selectValues(options: readonly ConfigOption[], id: string): string[] {

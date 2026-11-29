@@ -29,8 +29,9 @@ import {
   STORAGE_CATALOG,
 } from "./config.ts"
 import { Sessions, type DirectorySource, type SessionStore } from "./acp/sessions.ts"
-import { discover, type CatalogModel } from "./catalog.ts"
+import { discover, strongest, type CatalogModel } from "./catalog.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
+import { readLimits } from "./model/limits.ts"
 import { locate } from "./runtime/locate.ts"
 
 const PROVIDER = Provider.ID.make(PROVIDER_ID)
@@ -38,10 +39,19 @@ const PROVIDER = Provider.ID.make(PROVIDER_ID)
 interface CatalogCache {
   readonly models: readonly CatalogModel[]
   readonly fetched: number
+  /** The shape this plugin wrote; a cache from another shape is re-discovered. */
+  readonly v?: number
 }
 
 /** How long a cached catalogue is trusted before discovery runs again. */
 const CATALOG_TTL_MS = 6 * 60 * 60 * 1000
+
+/**
+ * Bumped whenever what a catalogue entry holds changes. A cache written by an
+ * older plugin carries no limits and no default effort, and serving it would keep
+ * publishing the old values for six hours.
+ */
+const CATALOG_VERSION = 2
 
 export default Plugin.define({
   id: PLUGIN_ID,
@@ -136,13 +146,14 @@ export default Plugin.define({
             binary,
             ...(args ? { args } : {}),
             env,
+            limits: readLimits({ env }),
             signal: discovery.signal,
           }),
         )
         if (discovered.length === 0) return
         if (JSON.stringify(discovered) === JSON.stringify(catalog)) return
         catalog = discovered
-        yield* ctx.storage.set(STORAGE_CATALOG, { models: discovered, fetched: Date.now() } as never)
+        yield* ctx.storage.set(STORAGE_CATALOG, { models: discovered, fetched: Date.now(), v: CATALOG_VERSION } as never)
         yield* ctx.provider.reload()
       }).pipe(Effect.catchCause(() => Effect.void))
       // Only a missing or stale cache is refreshed; a fresh one is served as is.
@@ -203,29 +214,39 @@ export function sessionDirectory(session: unknown, sessionID: string): string {
 
 export function modelInfo(model: CatalogModel): Model.Info {
   const defaults = Model.Info.default(PROVIDER, Model.ID.make(model.id))
+  const effort = strongest(model.thinking)
   return {
     ...defaults,
     name: model.name,
     // Vibe takes text prompts; attachments are not forwarded and never reach the
     // model (SPEC §1). Its native tools are its own, not OpenCode's.
     capabilities: { ...defaults.capabilities, tools: true, input: ["text"], output: ["text"] },
-    // ACP publishes no context window, and `usage_update.size` is Vibe's
-    // compaction budget (P2), not the raw window, so this stays the default.
-    limit: { context: defaults.limit.context, output: 0 },
+    // ACP publishes no window, so this is either the catalogue's
+    // `max_context_length` or OpenCode's own default when it establishes none.
+    // `usage_update.size` is Vibe's compaction budget, never used here (§3.6).
+    // Vibe publishes no output cap either: generation is its own, and the default
+    // stands rather than a zero that would read as "no output at all".
+    limit: { context: model.context ?? defaults.limit.context, output: defaults.limit.output },
     variants: model.thinking.map((level) => ({
       id: Model.VariantID.make(level),
       settings: { thinking: level },
     })),
-    // The approval policy (§4.4) is a per-model setting like a variant's
-    // `thinking`: it reaches the language model as `providerOptions["vibe-agent"]`,
-    // and an OMO agent overrides it through OpenCode's model options.
-    settings: { mode: DEFAULT_APPROVAL_MODE },
+    // The model's own settings are what OpenCode's `Default` variant resolves to
+    // (it selects no variant), so the strongest advertised effort goes here: a
+    // model that advertises `off`/`low`/`high`/`max` defaults to `max`, and one
+    // that stops at `high` defaults to `high`. An explicit variant, an OMO agent's
+    // `variant` and the approval policy (§4.4) all override it, because they are
+    // merged over these settings.
+    settings: {
+      mode: DEFAULT_APPROVAL_MODE,
+      ...(effort === undefined ? {} : { thinking: effort }),
+    },
   } as unknown as Model.Info
 }
 
 async function readCache(ctx: Plugin.Context): Promise<CatalogCache | undefined> {
   const value = (await Effect.runPromise(ctx.storage.get(STORAGE_CATALOG))) as CatalogCache | undefined
-  if (!value || !Array.isArray(value.models)) return undefined
+  if (!value || !Array.isArray(value.models) || value.v !== CATALOG_VERSION) return undefined
   return { models: value.models, fetched: typeof value.fetched === "number" ? value.fetched : 0 }
 }
 

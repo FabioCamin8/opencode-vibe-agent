@@ -824,3 +824,45 @@ owner's own orchestrator. A7 stays a test gate. Six findings were recorded; four
 paths, `opencode run` stalls, host plugin reloads, cancelled-turn usage). None is a defect in the plugin's own paths.
 The opt-in `VIBE_AGENT_DEBUG` diagnostics were added to produce the lifecycle evidence. All three configuration files are
 back to their pre-run hashes, and no test process remains.
+
+## Integration round 2: context metadata, skills, compaction, delegation (2026-11-29)
+
+Sessions were driven through the owner's running Desktop backend against temporary workspaces; every Vibe call used a
+`vibe-agent/*` model. Results are in `docs/gates/LIVE.md` (Round 2), environment changes in `docs/CONFIG-CHANGES.md`.
+
+**Context metadata.** The 200 000 every model showed was OpenCode's own `Model.Info.default()`; ACP carries no window.
+`src/model/limits.ts` now reads Vibe's `model_catalog_cache.json` (`max_context_length`) and discovery publishes it as
+`limit.context`, exact id first, unique alias second, ambiguity and every failure treated as unknown. Live values:
+`mistral-large-4-0` 1 048 576, `mistral-medium-latest` 262 144, `zai-glm-5-3` 1 048 576, `zai-glm-5-3-flash` 1 048 576,
+`deepseek-v4-1-flash-1017` 1 048 576; output stays OpenCode's 32 000 because Vibe publishes no cap. `Default` in the
+variant menu means no variant; every other entry is an explicit level. `CATALOG_VERSION` is 2, so a cache from an older
+build is discarded.
+
+**Primary vs orchestration.** Ordinary primary use of a Vibe model works and is now documented as supported: the session
+answers with Vibe's own tools, skills and MCP servers. What does not work is OMO Slim's *orchestrator role* on a Vibe
+model, because that role's value is calling OpenCode's `task`/`read`/`grep`. Title generation and compaction must point at
+a non-Vibe model (`agents.title.model`, `agents.compaction.model`), which is a requirement, not a limitation of the
+worker path.
+
+**Skills.** Two skills per session (`ponytail-review`, `rust-skills`, ~12.5K input tokens) are caused by the forwarded
+prompt, not by Vibe's config: OpenCode advertises a 204-skill catalogue and the `superpowers` plugin prepends a bootstrap
+telling the model to load a skill if there is even a 1% chance one applies. Removing `skill_paths` from
+`~/.vibe/config.toml` changes nothing, because `~/.agents/skills` is a default Vibe source holding the same skills; that
+edit was reverted. The scoped correction is OMO Slim's `skills_include_local: false` on the Vibe-backed roles, applied in
+`vibe-test` and dormant until the backend restarts.
+
+**Compaction.** Manual compaction on a Vibe session succeeds (`started` → 52 `delta` → `ended`, `completed`, reason
+`manual`), so the summary agent is sound. A project-level `session.compaction.buffer` (threshold ≈ 64 tokens) did not
+fire in two workspaces, one of them fresh, while the turn reported 67 674 input tokens. Automatic compaction therefore
+depends on the per-model `auto_compact_threshold`, not on a project override.
+
+**Delegation.** Native background delegation is a `job` with `kind: "subagent"`, created by the model-facing `task` tool.
+The public surfaces expose `job.list` and `job.cancel` and nothing that starts one; no `subagent`/`delegate`/`spawn`
+route exists among the 152 HTTP paths, and the plugin API cannot invoke another tool. A child session from `session/new`
+with `parentID` is the transport the host uses, not the mechanism: routing, permissions and job bookkeeping stay with
+`task`. Full Vibe-backed OMO orchestration is therefore **deferred**: the only small design would inject a plugin-owned
+MCP server over ACP `session/new` (our client sends `mcpServers: []` today) and rely on Vibe honouring it, which is
+unverified, while exposing the service password to the model is refused.
+
+**Cancel.** Interrupt retires the child (8 → 10 → 8 `vibe-acp`) and the session answers the next prompt, but the
+cancelled turn lands as `finish: "error"`, so a client cannot distinguish a cancel from a failure.

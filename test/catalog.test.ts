@@ -48,6 +48,20 @@ describe("A2 discovery", () => {
     expect(catalog.map((model) => model.id)).not.toContain("test-model")
   })
 
+  test("a model's window comes from the catalogue passed in, and nothing is invented", async () => {
+    const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+    const catalog: CatalogModel[] = await discover({
+      binary: process.execPath,
+      args: f.args,
+      env: process.env,
+      limits: { context: (id) => (id === "zai-glm-5-3-flash" ? 1_048_576 : undefined) },
+    })
+    expect(catalog.find((model) => model.id === "zai-glm-5-3-flash")?.context).toBe(1_048_576)
+    // ACP publishes no window, so a model the catalogue does not establish carries
+    // no `context` at all — the provider default is OpenCode's decision, not this one.
+    expect(catalog.find((model) => model.id === "deepseek-v4-1-flash-1017")).not.toHaveProperty("context")
+  })
+
   test("no prompt is ever sent", async () => {
     const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
     await discover({ binary: process.execPath, args: f.args, env: process.env })

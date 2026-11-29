@@ -1,0 +1,97 @@
+// Context windows from Vibe's own catalogue (SPEC §3.7).
+//
+// ACP publishes no window, so this file is the only place a real one comes from.
+// Every rule here is about refusing to guess: an absent model, an unknown shape, a
+// non-integer size and an alias claimed by two different windows all stay unknown,
+// and OpenCode's default stands.
+
+import { describe, expect, test } from "bun:test"
+import { parseLimits, readLimits } from "../src/model/limits.ts"
+
+function cache(models: unknown[]): string {
+  return JSON.stringify({ abc123: { stored_at_timestamp: 1_795_953_523, payload: { models } } })
+}
+
+const MODELS = [
+  { id: "mistral-large-4-0", aliases: ["mistral-large-4"], max_context_length: 1_048_576 },
+  { id: "mistral-medium-latest", aliases: ["mistral-medium"], max_context_length: 262_144 },
+  { id: "zai-glm-5-3-flash", aliases: [], max_context_length: 1_048_576 },
+  { id: "zai-glm-5-3-flash-vibe-free", aliases: ["zai-glm-5-3"], max_context_length: 262_144 },
+]
+
+describe("the model catalogue", () => {
+  test("a model's own id gives its window", () => {
+    const limits = parseLimits(cache(MODELS))
+    expect(limits.context("mistral-large-4-0")).toBe(1_048_576)
+    expect(limits.context("mistral-medium-latest")).toBe(262_144)
+  })
+
+  test("an id that is also another entry's alias keeps its own window", () => {
+    // `zai-glm-5-3-flash` is the metered model's id and the free variant's alias:
+    // the exact id wins, so the larger window is not silently replaced.
+    const limits = parseLimits(
+      cache([...MODELS, { id: "metered", aliases: ["zai-glm-5-3-flash"], max_context_length: 524_288 }]),
+    )
+    expect(limits.context("zai-glm-5-3-flash")).toBe(1_048_576)
+  })
+
+  test("an alias is used only when one window claims it", () => {
+    const limits = parseLimits(
+      cache([
+        { id: "a", aliases: ["shared"], max_context_length: 1_048_576 },
+        { id: "b", aliases: ["shared"], max_context_length: 262_144 },
+      ]),
+    )
+    expect(limits.context("shared")).toBeUndefined()
+  })
+
+  test("a model the catalogue does not list stays unknown", () => {
+    const limits = parseLimits(cache(MODELS))
+    expect(limits.context("some-new-model")).toBeUndefined()
+  })
+
+  test("an unusable size is not a window", () => {
+    const limits = parseLimits(
+      cache([
+        { id: "float", max_context_length: 1_048_576.5 },
+        { id: "zero", max_context_length: 0 },
+        { id: "negative", max_context_length: -1 },
+        { id: "string", max_context_length: "1048576" },
+        { id: "missing" },
+      ]),
+    )
+    for (const id of ["float", "zero", "negative", "string", "missing"]) expect(limits.context(id)).toBeUndefined()
+  })
+
+  test("a document with no catalogue in it yields no limits", () => {
+    for (const text of ["", "not json", "[]", "null", "{}", JSON.stringify({ k: { payload: {} } })]) {
+      expect(parseLimits(text).context("mistral-large-4-0")).toBeUndefined()
+    }
+  })
+
+  test("a missing or unreadable file yields no limits, never a failure", () => {
+    const missing = readLimits({ home: "/nonexistent-vibe-home" })
+    expect(missing.context("mistral-large-4-0")).toBeUndefined()
+    const unreadable = readLimits({
+      home: "/anywhere",
+      read: () => {
+        throw new Error("EACCES")
+      },
+    })
+    expect(unreadable.context("mistral-large-4-0")).toBeUndefined()
+  })
+
+  test("it reads the catalogue in the Vibe home it is given", () => {
+    const seen: string[] = []
+    const limits = readLimits({
+      env: { VIBE_HOME: "/custom/vibe" } as NodeJS.ProcessEnv,
+      read: (path) => {
+        seen.push(path)
+        return cache(MODELS)
+      },
+    })
+    expect(limits.context("mistral-medium-latest")).toBe(262_144)
+    // `VIBE_HOME` is Vibe's own override, so it is honoured over `~/.vibe`.
+    expect(seen[0]!.replace(/\\/g, "/")).toBe("/custom/vibe/model_catalog_cache.json")
+  })
+})
