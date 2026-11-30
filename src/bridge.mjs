@@ -103,14 +103,15 @@ const answerPark = (rpcId, result) => {
   const id = parked.get(rpcId)
   parked.delete(rpcId)
   if (id === undefined) return
-  // `ok: false` is a refusal even when a non-conforming peer omits `isError`, so
-  // it can never surface as a success-shaped MCP result.
+  // Only an explicit `ok: true` is a success: a frame that omits `ok`, or carries
+  // it as a non-boolean, is a refusal even when the peer also forgets `isError`, so
+  // no non-conforming result can surface as a success-shaped MCP result.
   write({
     jsonrpc: "2.0",
     id,
     result: {
       content: result.content,
-      ...(result.ok === false || result.isError === true ? { isError: true } : {}),
+      ...(result.ok !== true || result.isError === true ? { isError: true } : {}),
     },
   })
 }

@@ -246,6 +246,15 @@ outstanding per turn: a second bridged call while one is still parked is refused
 a second host-call would be emitted after the first finish, a stream shape the host is not promised to consume; once the
 first park resolves, a later call in the same turn is parked and served normally.
 
+The provider stream that carried the injection ends at the park: the request's stream is closed at the injected
+`finish` whose reason is `tool-calls`, and the turn keeps running detached inside `session/prompt` instead of holding
+that stream open. Holding it open deadlocks, because the host ends the step only when the stream closes, the stream
+waits on the ACP turn, the turn waits on the MCP call, and that call waits on a continuation the closed step has not
+been asked for yet. Events the detached turn emits between the hand-off and the continuation are dropped; the
+continuation request's stream becomes the sink, and the turn's real finish and its usage are re-derived onto it, so
+each request's stream is well formed on its own. With no continuation the park is bounded by the abandonment paths
+below, never by another timer.
+
 A Vibe-hosted session has no OpenCode UI attached, so a policy `ask` for a bridged tool is by definition unattended:
 the `permission.asked` event is matched against the pending park and rejected as published (`permission.list` +
 `permission.reply`, since `permission.allows` is not forwarded to plugins), and the park fails with an `isError`

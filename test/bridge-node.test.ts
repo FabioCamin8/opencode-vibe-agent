@@ -153,6 +153,32 @@ describe("bridge.mjs under node", () => {
     }
   })
 
+  run("a result that omits ok, or carries a non-boolean ok, is answered as a refusal", async () => {
+    const bridge = await spawnBridge()
+    try {
+      await handshake(bridge)
+      // A peer that forgets `ok` entirely: only an explicit `ok: true` is a success.
+      await parkSubagent(bridge, 2)
+      bridge.answer({ kind: "result", rpcId: "2", content: [{ type: "text", text: "no ok" }] })
+      await waitFor(() => (bridge.reply(2) !== undefined ? true : undefined))
+      expect(bridge.reply(2)?.result).toMatchObject({
+        content: [{ type: "text", text: "no ok" }],
+        isError: true,
+      })
+
+      // A peer that sends `ok` as a string: still a refusal, never a success.
+      await parkSubagent(bridge, 3)
+      bridge.answer({ kind: "result", rpcId: "3", ok: "false", content: [{ type: "text", text: "string ok" }] })
+      await waitFor(() => (bridge.reply(3) !== undefined ? true : undefined))
+      expect(bridge.reply(3)?.result).toMatchObject({
+        content: [{ type: "text", text: "string ok" }],
+        isError: true,
+      })
+    } finally {
+      await bridge.dispose()
+    }
+  })
+
   run("ok:false with isError stays a refusal and ok:true stays a plain success", async () => {
     const bridge = await spawnBridge()
     try {
