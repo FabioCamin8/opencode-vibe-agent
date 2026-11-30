@@ -152,7 +152,11 @@ failure — no file, unreadable, malformed, unusable size — leaves OpenCode's 
 is inferred. Output metadata is OpenCode's default 32 000 because Vibe publishes no cap; no officially verified Vibe output limit
 exists, so the figure is metadata for the host, never a capability claim. Advertised thinking levels are exactly the
 ones Vibe reports, with `Default` meaning no variant. `CATALOG_VERSION` is bumped whenever the shape changes, so a cache
-written without limits is discarded instead of served.
+written without limits is discarded instead of served. A refresh that fails publishes no provider and therefore no route,
+and the refresh itself is silent, so it reports `discovery.failed` with the failure and its cleanup cause — the only trace
+such an activation leaves. A scratch directory that cannot be removed is reported as `discovery.cleanup` and costs no
+catalogue: on Windows a background child that inherited the directory as its cwd makes the removal throw `EBUSY`, and the
+directory is left in place either way, so withholding the catalogue would only turn a hygiene failure into no provider.
 
 ### 3.8 Plugin reload and generation routing
 OpenCode caches one language model per location and serves it again after this plugin's hooks are replaced, so a model

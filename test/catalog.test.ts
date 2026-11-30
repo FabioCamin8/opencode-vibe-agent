@@ -152,6 +152,44 @@ describe("A2 discovery", () => {
     },
   )
 
+  test("a scratch directory that cannot be removed costs no catalogue", async () => {
+    // A Windows background child that inherited the scratch directory as its cwd
+    // makes the removal throw EBUSY. The catalogue was already established, so it is
+    // served, and the failure travels out as a warning instead of refusing discovery.
+    const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+    const found = await discover({
+      binary: process.execPath,
+      args: f.args,
+      env: process.env,
+      discard: () => {
+        throw new Error("EBUSY: resource busy or locked")
+      },
+    })
+    expect(found.models.length).toBe(MODELS.length)
+    expect(found.warning).toContain("EBUSY")
+    await stopAll()
+  })
+
+  test("a failed discovery keeps its own error when the removal also fails", async () => {
+    const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+    const error = await discover({
+      binary: process.execPath,
+      args: f.args,
+      env: process.env,
+      signal: AbortSignal.abort(),
+      discard: () => {
+        throw new Error("EBUSY: resource busy or locked")
+      },
+    }).then(
+      () => undefined,
+      (cause: unknown) => cause,
+    )
+    expect(error).toBeInstanceOf(DiscoveryRefused)
+    expect(String((error as Error).message)).toContain("stopped")
+    expect(String((error as { cause?: unknown }).cause)).toContain("EBUSY")
+    await stopAll()
+  })
+
   // Last in the file: an unprovable teardown deliberately keeps its registration,
   // so it must not colour another test's process accounting.
   test.skipIf(process.platform !== "win32")("a child whose tree cannot be proven gone is an error", async () => {

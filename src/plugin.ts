@@ -43,6 +43,7 @@ import type { BridgeOptions } from "./acp/bridge.ts"
 import { discover, strongest, type CatalogModel } from "./catalog.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { readLimits } from "./model/limits.ts"
+import { sanitize } from "./redact.ts"
 import { canonicalPath, locate, locateNode } from "./runtime/locate.ts"
 import { register, retire } from "./runtime/router.ts"
 
@@ -285,7 +286,20 @@ export default Plugin.define({
             env,
             limits: readLimits({ env }),
             signal: discovery.signal,
-          }),
+          })
+            // A refresh that fails publishes no provider and therefore no route, and
+            // the catch below is silent by design, so these two lines are the only
+            // trace such an activation leaves (ARCHITECTURE §3.7).
+            .then((found) => {
+              if (found.warning) console.error(`[vibe-agent] discovery.cleanup ${sanitize(found.warning)}`)
+              return found
+            })
+            .catch((error: unknown) => {
+              const reason = error instanceof Error ? error.message : String(error)
+              const cause = (error as { cause?: { message?: string } }).cause?.message
+              console.error(`[vibe-agent] discovery.failed ${sanitize(cause ? `${reason} <- ${cause}` : reason)}`)
+              throw error
+            }),
         )
         if (discovered.models.length === 0) return
         if (JSON.stringify([discovered.models, discovered.image]) === JSON.stringify([catalog, image])) return

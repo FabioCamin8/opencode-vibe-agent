@@ -44,6 +44,8 @@ export interface Discovery {
   readonly models: ReadonlyArray<CatalogModel>
   /** `promptCapabilities.image` from this runtime's own `initialize` (ARCHITECTURE §3.2). */
   readonly image: boolean
+  /** A teardown failure that cost no catalogue; the caller logs it. */
+  readonly warning?: string
 }
 
 export interface DiscoverInput {
@@ -88,6 +90,20 @@ export async function discover(input: DiscoverInput): Promise<Discovery> {
     removal = error
   }
   if (removal !== undefined) {
+    // A scratch directory that cannot be removed is a hygiene failure, not a reason
+    // to withhold a catalogue this discovery already produced: on Windows a
+    // background child that inherited the directory as its cwd makes the removal
+    // throw `EBUSY`, and withholding would turn that into no provider and no route.
+    // The directory is left in place either way, so the catalogue is served and the
+    // failure travels out as a warning instead.
+    if (failure === undefined && discovered !== undefined) {
+      return {
+        ...discovered,
+        warning:
+          `vibe-agent: the discovery scratch directory could not be removed (${describe(removal)}), ` +
+          "so it is left in place.",
+      }
+    }
     throw withCleanup(
       failure,
       new DiscoveryRefused(
