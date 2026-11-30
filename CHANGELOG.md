@@ -22,10 +22,15 @@ All notable changes to this project are documented here. The format follows
 - A completed bridged round no longer swallows later messages. The host replays the injected host call and its native
   result in every later request, and continuation matching scanned the whole prompt, so after one completed round the
   next user message matched the retired park and was answered `abandoned` without ever reaching Vibe, forever.
-  Continuation matching is now positional — only a request whose last message is the tool result of a parked call — and
-  a park leaves the registry when its continuation resolves it or when it is abandoned, so the registry holds only
-  injected parks. A second bridged call in the same live turn is now refused with an `isError` result instead of being
-  injected after the first finish, a stream shape the host is not promised to consume.
+  Continuation matching now reads only the request's last `role: "tool"` message, wherever it sits — a steer promoted into
+  the running turn is recorded as a user message after the just-written tool result, so the result need not be the
+  request's last message — and takes the native result from that same message; a park still leaves the registry when its
+  continuation resolves it or when it is abandoned, so a replayed historical result never matches a live park. A
+  steer-carrying continuation resolves the park and sends the steer to Vibe within the same request instead of queueing
+  behind the blocked turn, where the parked call's own 60 s MCP cap would abandon it after the tool had run. A second
+  bridged call while one is still outstanding in the same turn is refused with an `isError` result instead of being
+  injected after the first finish, a stream shape the host is not promised to consume; once the first park resolves, a
+  later call in the same turn is parked and served normally.
 
 ## [0.1.1] — 2026-11-30
 

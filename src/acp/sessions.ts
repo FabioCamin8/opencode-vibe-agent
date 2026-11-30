@@ -569,9 +569,11 @@ export class Sessions {
     // A request that carries the native result of a parked bridged call is a
     // continuation of the running turn: it resolves inside that turn and never
     // re-enters the serialised queue, which the running turn still holds (§4.6).
-    // Only the request's *last* message can make it one — the host replays the
-    // injected call and its result in every later request, so matching anywhere
-    // else would route a plain follow-up to a retired park and swallow it.
+    // The result is read from the request's last tool message, wherever it sits —
+    // the host replays the injected call and its result in every later request, so
+    // a tool result in any earlier message is history, not a continuation, and a
+    // steer promoted into the running turn is recorded as a user message after the
+    // just-written tool result.
     if (this.bridge !== undefined) {
       const parks = this.parksToResolve(input.sessionID, input.prompt)
       if (parks.length > 0) return this.continueTurn(input, parks)
@@ -1752,9 +1754,11 @@ export class Sessions {
       this.note("park.refused", { sessionID, tool: call.tool, reason: "no live turn" })
       return
     }
-    // One injected host call per live turn: a second park would be emitted after
-    // the first finish, a stream shape the host is not promised to consume, so
-    // the second call may never execute and its park would linger. Fail closed.
+    // One outstanding park per turn: a second park would be emitted after the
+    // first finish, a stream shape the host is not promised to consume while the
+    // first call is still outstanding, so the second call may never execute and
+    // its park would linger. Fail closed. Once the first park resolves, a later
+    // call in the same turn is parked and served normally.
     const parkedNow = [...this.parks.values()].find(
       (park) => park.sessionID === sessionID && park.state === "injected",
     )
@@ -1765,11 +1769,11 @@ export class Sessions {
         content: [
           {
             type: "text",
-            text: `vibe-agent: a bridged call is already parked in this turn (${parkedNow.toolCallId}), and only one injected host call is served per turn, so this call was refused and nothing ran.`,
+            text: `vibe-agent: a bridged call is already parked in this turn (${parkedNow.toolCallId}), and only one park may be outstanding per turn, so this call was refused and nothing ran.`,
           },
         ],
       })
-      this.note("park.refused", { sessionID, tool: call.tool, reason: "one park per live turn" })
+      this.note("park.refused", { sessionID, tool: call.tool, reason: "one outstanding park per turn" })
       return
     }
     const agent = host.resourceField === undefined ? undefined : valueOf(call.input, host.resourceField)
@@ -1888,16 +1892,18 @@ export class Sessions {
 
   /**
    * The parks of one session that this request answers: a continuation is a
-   * request whose **last** message is the `role: "tool"` message carrying a
-   * parked call's injected id. Only the last message counts — the host keeps
-   * the injected call and its result in session history and replays them in
-   * every later request, so a tool result anywhere else is history, not a
-   * continuation. Matched by toolCallId only — never by child session, state
-   * or text.
+   * request whose **last `role: "tool"` message**, wherever it sits in the prompt,
+   * carries a parked call's injected id. The host does not promise that the result
+   * is the request's last message — a steer promoted into the running turn is
+   * recorded as a user message after the just-written tool result — but it does
+   * replay the injected call and its result in every later request, so a tool
+   * result in any earlier tool message is history, never a continuation: only the
+   * last tool message is read. Matched by toolCallId only — never by child
+   * session, state or text.
    */
   private parksToResolve(sessionID: string, prompt: LanguageModelV3Prompt): Park[] {
-    const last = prompt[prompt.length - 1]
-    if (last === undefined || last.role !== "tool") return []
+    const last = lastToolMessage(prompt)
+    if (last === undefined) return []
     const ids = new Set<string>()
     for (const part of last.content) {
       if (part.type === "tool-result") ids.add(part.toolCallId)
@@ -1923,11 +1929,14 @@ export class Sessions {
    * A continuation of the running turn: it resolves the parks from its own
    * prompt, rebinds the turn's sink to this request's stream and resolves when
    * the turn ends — inside the turn, never through the serialised queue, which
-   * the running turn still holds (§4.6, §3.1). No prompt is sent: Vibe's turn
-   * is still inside the original `session/prompt`, waiting on the bridged call
-   * this result answers. A resolved or late park leaves the registry here, so
-   * the map holds only injected parks; a late result for a park that was
-   * already failed or resolved is discarded, never replayed.
+   * the running turn still holds (§4.6, §3.1). No prompt is sent for the result
+   * itself: Vibe's turn is still inside the original `session/prompt`, waiting on
+   * the bridged call this result answers. A continuation that also carries a user
+   * message the session has not delivered yet — a steer the host promoted into the
+   * running turn — delivers it here, in the same request, once the turn has
+   * settled. A resolved or late park leaves the registry here, so the map holds
+   * only injected parks; a late result for a park that was already failed or
+   * resolved is discarded, never replayed.
    */
   private async continueTurn(input: RunInput, parks: Park[]): Promise<void> {
     const entry = this.entries.get(input.sessionID)
@@ -1973,6 +1982,19 @@ export class Sessions {
       }
       live.emit = input.emit
       await live.done
+      // A steer the host promoted into the running turn arrives as a user message
+      // after the just-written tool result. The park resolved and the turn has
+      // settled, so the undelivered message is sent now, in this same request —
+      // queueing it behind the finished turn would leave the parked call to its
+      // own MCP cap and abandon it with a "nothing ran" answer after it ran.
+      const rendered = transcript(input.prompt)
+      if (
+        entry?.seen !== undefined &&
+        rendered.users.length > entry.seen.count &&
+        extendsDelivered(entry.seen, rendered.keys)
+      ) {
+        await this.serialised(input.sessionID, () => this.turn(input))
+      }
     } finally {
       input.signal.removeEventListener("abort", onAbort)
     }
@@ -2261,9 +2283,13 @@ function isStringArray(value: unknown): value is string[] {
 
 /**
  * The injected host-call ids a request's last message answers, parked or not.
- * Only the last message counts (see `parksToResolve`), and the `host-` prefix
- * is the id the injected host-call part carries, so a tool result for one is a
- * bridged round's own message even after its park has left the registry.
+ * Only the last message counts here: a request that ends with a tool message
+ * answering a host call that is no longer parked is a late result, while a result
+ * followed by a later message (a replayed history entry, a steer) leaves the
+ * request an ordinary follow-up — see `parksToResolve`, which reads the last tool
+ * message wherever it sits. The `host-` prefix is the id the injected host-call
+ * part carries, so a tool result for one is a bridged round's own message even
+ * after its park has left the registry.
  */
 function hostResultIds(prompt: LanguageModelV3Prompt): string[] {
   const last = prompt[prompt.length - 1]
@@ -2275,18 +2301,34 @@ function hostResultIds(prompt: LanguageModelV3Prompt): string[] {
   return ids
 }
 
+/** The last `role: "tool"` message of a prompt, wherever it sits. */
+function lastToolMessage(
+  prompt: LanguageModelV3Prompt,
+): Extract<LanguageModelV3Prompt[number], { role: "tool" }> | undefined {
+  for (let index = prompt.length - 1; index >= 0; index--) {
+    const message = prompt[index]
+    if (message === undefined) continue
+    if (message.role === "tool") return message
+  }
+  return undefined
+}
+
 /**
  * The native result one continuation request carries for a parked call: the
  * tool-result part's output as text, with `isError` for a deny (`execution-denied`,
- * `error-text`, `error-json`). That flag is what becomes the MCP result's
- * `isError`, so a refusal stays distinguishable from a transport failure.
+ * `error-text`, `error-json`). Read from the last message that carries the id —
+ * the same message `parksToResolve` matched — so a replayed earlier copy of the
+ * result never wins over the one the host just wrote. That flag is what becomes
+ * the MCP result's `isError`, so a refusal stays distinguishable from a transport
+ * failure.
  */
 function toolResultOf(
   prompt: LanguageModelV3Prompt,
   toolCallId: string,
 ): { readonly text: string; readonly isError: boolean } | undefined {
-  for (const message of prompt) {
-    if (message.role !== "tool") continue
+  for (let index = prompt.length - 1; index >= 0; index--) {
+    const message = prompt[index]
+    if (message === undefined || message.role !== "tool") continue
     for (const part of message.content) {
       if (part.type !== "tool-result" || part.toolCallId !== toolCallId) continue
       const output = part.output

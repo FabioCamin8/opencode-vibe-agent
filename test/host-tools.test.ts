@@ -430,6 +430,195 @@ describe("a parked bridged call", () => {
     await h.dispose()
   })
 
+  test("a steer-carrying continuation resolves the park and delivers the steer to Vibe in the same request", async () => {
+    const h = harness({ turns: [DELEGATE_TURN, [{ text: "steered answer" }]] }, { hostTools: ["subagent"] })
+    await h.ready()
+    const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
+    const toolCallId = await parked(turn1)
+    // OpenCode promotes a steer typed while the native tool runs into the running
+    // turn, recording it as a user message after the just-written tool result — so
+    // the continuation's last tool message carries the result, but its last
+    // message is the steer.
+    const steered = h.settle({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "delegate this" }] },
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId, toolName: "subagent", input: SUBAGENT_INPUT }],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId,
+              toolName: "subagent",
+              output: { type: "text", value: "child ses_123 is working in the background" },
+            },
+          ],
+        },
+        { role: "user", content: [{ type: "text", text: "while it runs: focus on the tests" }] },
+      ],
+    })
+    // Red before the widened match: the request queues behind the blocked turn and
+    // the park is never resolved, so the MCP call never answers.
+    await waitFor(
+      () => (h.events.some((entry) => entry.event === "turn.continuation" || entry.event === "turn.queued") ? true : undefined),
+      3_000,
+    )
+    expect(h.events.some((entry) => entry.event === "park.resolved")).toBe(true)
+    const settled = await steered
+    const first = await turn1.done
+    expect(first.error).toBeUndefined()
+    // The park resolved with the native result carried by that same tool message.
+    const result = mcpResult(h)
+    expect(result.isError).toBeUndefined()
+    expect(result.content[0]!.text).toContain("ses_123")
+    expect(h.sessions.parkCount).toBe(0)
+    // The steer reached Vibe in the same request: one follow-up prompt carrying it,
+    // run to completion inside this very request — not a fresh turn queued behind
+    // the blocked one.
+    expect(h.prompts()).toHaveLength(2)
+    expect(h.prompts()[1]).toContain("while it runs: focus on the tests")
+    expect(h.events.filter((entry) => entry.event === "turn.ended")).toHaveLength(2)
+    expect(text(settled.parts)).toContain("delegated")
+    expect(finish(settled.parts)?.finishReason.unified).toBe("stop")
+    expect(settled.error).toBeUndefined()
+    await h.dispose()
+  })
+
+  test("a historical tool result does not resolve a live park; the correct result wins", async () => {
+    const h = harness(
+      { turns: [DELEGATE_TURN, DELEGATE_TURN, [{ text: "after" }]] },
+      { hostTools: ["subagent"] },
+    )
+    await h.ready()
+    // Round one parks and resolves, so its result becomes replayed history.
+    const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
+    const firstId = await parked(turn1)
+    await h.settle({
+      prompt: continuation("delegate this", firstId, { type: "text", value: "first round result" }),
+    })
+    await turn1.done
+    expect(mcpResult(h, 0).content[0]!.text).toContain("first round result")
+    const resolvedBefore = h.events.filter((entry) => entry.event === "park.resolved").length
+    expect(resolvedBefore).toBe(1)
+
+    // Round two parks a new call whose id is live in the registry.
+    const turn2 = h.driveLive({ prompt: conversation("delegate this", "delegate again") })
+    const secondId = await parked(turn2)
+    expect(h.sessions.parkCount).toBe(1)
+
+    // A request whose last tool message replays the retired round's result — with a
+    // stale duplicate of the live call's result in an earlier tool message — is not
+    // a continuation of the live park.
+    const stale = h.driveLive({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "delegate this" }] },
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: firstId, toolName: "subagent", input: SUBAGENT_INPUT }],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: firstId,
+              toolName: "subagent",
+              output: { type: "text", value: "first round result" },
+            },
+          ],
+        },
+        { role: "user", content: [{ type: "text", text: "delegate again" }] },
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: secondId, toolName: "subagent", input: SUBAGENT_INPUT }],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: secondId,
+              toolName: "subagent",
+              output: { type: "text", value: "STALE duplicate" },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: firstId,
+              toolName: "subagent",
+              output: { type: "text", value: "first round result" },
+            },
+          ],
+        },
+        { role: "user", content: [{ type: "text", text: "while it runs" }] },
+      ],
+    })
+    await waitFor(
+      () => (h.events.some((entry) => entry.event === "turn.continuation" || entry.event === "turn.queued") ? true : undefined),
+      3_000,
+    )
+    // The live park survives: nothing resolved it with the historical or stale result.
+    expect(h.sessions.parkCount).toBe(1)
+    expect(h.events.filter((entry) => entry.event === "park.resolved").length).toBe(resolvedBefore)
+    expect(h.entries("mcp-result")).toHaveLength(1)
+
+    // The real continuation — its last tool message carries the live park's result —
+    // resolves it, with the correct result rather than any earlier one.
+    await h.settle({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "delegate this" }] },
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: firstId, toolName: "subagent", input: SUBAGENT_INPUT }],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: firstId,
+              toolName: "subagent",
+              output: { type: "text", value: "first round result" },
+            },
+          ],
+        },
+        { role: "user", content: [{ type: "text", text: "delegate again" }] },
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: secondId, toolName: "subagent", input: SUBAGENT_INPUT }],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: secondId,
+              toolName: "subagent",
+              output: { type: "text", value: "correct second round result" },
+            },
+          ],
+        },
+      ],
+    })
+    await turn2.done
+    const second = mcpResult(h, 1)
+    expect(second.content[0]!.text).toContain("correct second round result")
+    expect(second.content[0]!.text).not.toContain("STALE")
+    expect(h.sessions.parkCount).toBe(0)
+    // The stale-shaped request was not swallowed either: it queued and reached Vibe.
+    const staleSettled = await stale.done
+    expect(staleSettled.error).toBeUndefined()
+    expect(h.prompts().some((prompt) => prompt.includes("while it runs"))).toBe(true)
+    await h.dispose()
+  })
+
   test("an abandoned park leaves the registry, so retained parks stay bounded", async () => {
     const h = harness({ turns: [DELEGATE_TURN] }, { hostTools: ["subagent"], cancelSettleMs: 300 })
     await h.ready()

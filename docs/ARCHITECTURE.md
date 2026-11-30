@@ -227,18 +227,24 @@ env, because Vibe's descriptor cache keys on argv but not on env values. Vibe an
 `mcp_opencode-host.<tool>`; the relay admits that group by answering the ask `allow_once` with zero policy reads —
 admission is not authorization, the native tool's own assert on the decoded input is the single authority — and refuses
 anything else. The parked call is injected into the running turn as a tool-call part without `providerExecuted` and
-resolved by an in-turn continuation that never re-enters the serialised queue and sends no new prompt; denials and
+resolved by an in-turn continuation that never re-enters the serialised queue and sends no new prompt for the result
+itself (a steer the same request also carries is sent once the running turn has settled); denials and
 refusals cross the MCP boundary as `isError:true` results, never JSON-RPC errors, because a JSON-RPC error becomes
 `mcp_transport_failed` and the text is dropped.
 
-A request is that continuation only when its **last** message is the `role: "tool"` message carrying the park's injected
-id: the host keeps the injected call and its native result in session history and replays them in every later request,
-so a tool result anywhere else in the prompt is history, not a continuation, and a follow-up message is a new prompt
-that reaches Vibe normally. A request whose last message answers a host call that is no longer parked is a late result:
+A request is that continuation when its **last `role: "tool"` message**, wherever it sits in the prompt, carries the park's
+injected id — the host does not promise that the result is the request's last message, because a steer promoted into the
+running turn is recorded as a user message after the just-written tool result — and the native result is read from that same
+message. The host keeps the injected call and its native result in session history and replays them in every later request,
+so a tool result in any earlier tool message is history, never a continuation, and a follow-up message is a new prompt
+that reaches Vibe normally. A continuation that also carries a user message the session has not delivered yet (the steer)
+resolves the park and then sends that message to Vibe within the same request, once the running turn has settled. A request
+whose last message answers a host call that is no longer parked is a late result:
 it is discarded with an `abandoned` finish and never replayed. A park leaves the registry the moment its continuation
-resolves it or it is abandoned, so the registry holds only injected parks and never grows without bound. One injected
-host call is served per live turn: a second bridged call in the same turn is refused with an `isError` result, because
-a second host-call would be emitted after the first finish, a stream shape the host is not promised to consume.
+resolves it or it is abandoned, so the registry holds only injected parks and never grows without bound. One park may be
+outstanding per turn: a second bridged call while one is still parked is refused with an `isError` result, because
+a second host-call would be emitted after the first finish, a stream shape the host is not promised to consume; once the
+first park resolves, a later call in the same turn is parked and served normally.
 
 A Vibe-hosted session has no OpenCode UI attached, so a policy `ask` for a bridged tool is by definition unattended:
 the `permission.asked` event is matched against the pending park and rejected as published (`permission.list` +
@@ -281,10 +287,15 @@ payload keeps the session refused rather than risk a second execution (§3.1). A
 generation is registered, as when the plugin fails to load, is refused with a message stating that nothing was sent;
 reloading the location or restarting OpenCode recovers it (§3.8).
 
-Unverified against the host: three bridge integration points are exercised in the suite only against the fake ACP
+Unverified against the host: four bridge integration points are exercised in the suite only against the fake ACP
 agent, never against a live OpenCode — the `context` hook publishing `event.options["wakes"]` that core wraps into
 `providerOptions["vibe-agent"]` (§3.9), the `session.inbox.enqueued` payload whose `inboxID` must equal the message id
-of the request that carries it (§3.9), and the `permission.asked` payload's `sessionID`/`action`/`resources` (§4.6).
-A live OpenCode run with `hostTools` on confirms each: a subagent wake arriving inside the model's provider options,
-an enqueued notification id matching a later request's message id, and a policy ask for a bridged tool publishing the
-event with those fields.
+of the request that carries it (§3.9), the `permission.asked` payload's `sessionID`/`action`/`resources` (§4.6), and the
+continuation request's shape: that the parked call's native result sits in the request's last `role: "tool"` message,
+however the host orders the messages around it — a steer typed while the native tool runs is promoted into the running
+turn and recorded as a user message after the just-written tool result, so the result need not be the request's last
+message (§4.6). The mitigation in code reads only the last tool message and takes the result from it, and park retirement
+keeps a replayed historical result from matching a live park. A live OpenCode run with `hostTools` on confirms each: a
+subagent wake arriving inside the model's provider options, an enqueued notification id matching a later request's
+message id, a policy ask for a bridged tool publishing the event with those fields, and a steer typed during a bridged call
+showing the next request carrying the native result in its last tool message.
