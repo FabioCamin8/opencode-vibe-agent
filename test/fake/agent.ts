@@ -251,6 +251,24 @@ function delay(ms: number): Promise<void> {
   })
 }
 
+/**
+ * Waits until `path` holds a value, polling it instead of assuming how long the
+ * writer's cold start takes. Answers `false` at `capMs`, so a writer that never
+ * arrives fails loudly rather than waits forever.
+ */
+async function waitForFile(path: string, capMs: number): Promise<boolean> {
+  const until = Date.now() + capMs
+  for (;;) {
+    try {
+      if (readFileSync(path, "utf8").trim() !== "") return true
+    } catch {
+      // Not written yet.
+    }
+    if (Date.now() >= until) return false
+    await delay(5)
+  }
+}
+
 /** The `configOptions` Vibe advertises: model, thinking and the session mode. */
 function configOptions(): unknown[] {
   const model = models.find((candidate) => candidate.id === currentModel) ?? models[0]!
@@ -309,9 +327,16 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
         stderr: "ignore",
         stdin: "ignore",
       })
-      // Let the fixture write its pid before this process dies.
-      await delay(150)
-      continue
+      // Wait for the pid the grandchild writes instead of for a guess at how long
+      // its cold start takes. This process must not exit, and let the containment
+      // under test retire the grandchild, before that pid exists to be read.
+      if (!(await waitForFile(step.spawnDescendant, 5_000))) {
+        log({ ev: "descendant-timeout", path: step.spawnDescendant })
+        process.exit(3)
+      }
+      // The rest of the step still runs, so a script's own `afterMs` is the window
+      // in which the grandchild is observably alive: a fixed sleep here would be
+      // one more guess at a timing the filesystem already answered.
     }
     if (step.exit !== undefined) {
       log({ ev: "exit", code: step.exit })
