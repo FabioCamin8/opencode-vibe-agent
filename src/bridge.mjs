@@ -17,6 +17,7 @@
 //                     { kind: "call", rpcId, tool, input }
 //                     { kind: "cancel", rpcId }        (Vibe's notifications/cancelled)
 //   plugin -> bridge: { kind: "result", rpcId, ok, isError?, content: [{ type: "text", text }] }
+//                     (an `ok: false` is answered with `isError: true` even if the peer omits it)
 //
 // Usage: node bridge.mjs --socket=<pipe> --token=<generation> --session=<opencodeSessionID>
 
@@ -102,10 +103,15 @@ const answerPark = (rpcId, result) => {
   const id = parked.get(rpcId)
   parked.delete(rpcId)
   if (id === undefined) return
+  // `ok: false` is a refusal even when a non-conforming peer omits `isError`, so
+  // it can never surface as a success-shaped MCP result.
   write({
     jsonrpc: "2.0",
     id,
-    result: { content: result.content, ...(result.isError === true ? { isError: true } : {}) },
+    result: {
+      content: result.content,
+      ...(result.ok === false || result.isError === true ? { isError: true } : {}),
+    },
   })
 }
 

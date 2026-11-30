@@ -35,12 +35,17 @@ export interface BridgeCall {
   readonly input: unknown
 }
 
-/** What the plugin answers a parked call with: an MCP result, never a JSON-RPC error. */
-export interface BridgeResult {
-  readonly ok: boolean
-  readonly isError?: boolean
-  readonly content: ReadonlyArray<{ readonly type: "text"; readonly text: string }>
-}
+/** One text block of an MCP result. */
+type BridgeContent = ReadonlyArray<{ readonly type: "text"; readonly text: string }>
+
+/**
+ * What the plugin answers a parked call with: an MCP result, never a JSON-RPC
+ * error. `ok: false` must carry `isError: true` — the union makes a refusal that
+ * omits it a compile error, so no reply site can write one as a success.
+ */
+export type BridgeResult =
+  | { readonly ok: true; readonly content: BridgeContent }
+  | { readonly ok: false; readonly isError: true; readonly content: BridgeContent }
 
 /** The connection one bridge process holds to this plugin. */
 export interface BridgeTransport {
@@ -138,7 +143,9 @@ export class Bridge {
               kind: "result",
               rpcId,
               ok: result.ok,
-              ...(result.isError === true ? { isError: true } : {}),
+              // The union guarantees ok:false carries isError:true, so the wire
+              // never holds a refusal a peer could read as a success.
+              ...(result.ok ? {} : { isError: true }),
               content: result.content,
             }) + "\n",
           )

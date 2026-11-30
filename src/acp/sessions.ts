@@ -1968,11 +1968,13 @@ export class Sessions {
         this.parks.delete(park.key)
         // The native result crosses the MCP boundary as a result — `isError`
         // for a deny or decline, so Vibe keeps the text — never a JSON-RPC error.
-        park.transport.reply(park.rpcId, {
-          ok: !result.isError,
-          ...(result.isError ? { isError: true } : {}),
-          content: [{ type: "text", text: result.text }],
-        })
+        // BridgeResult's union forces the isError:true arm whenever ok is false.
+        park.transport.reply(
+          park.rpcId,
+          result.isError
+            ? { ok: false, isError: true, content: [{ type: "text", text: result.text }] }
+            : { ok: true, content: [{ type: "text", text: result.text }] },
+        )
         this.note("park.resolved", {
           sessionID: park.sessionID,
           toolCallId: park.toolCallId,
