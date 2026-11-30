@@ -19,6 +19,7 @@ import { client as acpClient, ndJsonStream, PROTOCOL_VERSION } from "@agentclien
 import { CLIENT_INFO } from "../config.ts"
 import { Tail, sanitize } from "../redact.ts"
 import { spawn, stop, type SpawnSeam, type Teardown } from "../runtime/process.ts"
+import type { McpServerEntry } from "./bridge.ts"
 
 /** What `initialize` said this runtime can take in a prompt (ARCHITECTURE §3.2). */
 export interface RuntimeCapabilities {
@@ -218,17 +219,18 @@ export class AcpClient {
     return this.runtime
   }
 
-  async newSession(cwd: string): Promise<SessionResponse> {
-    return this.request("session/new", { cwd, mcpServers: [] })
+  async newSession(cwd: string, mcpServers: readonly McpServerEntry[] = []): Promise<SessionResponse> {
+    return this.request("session/new", { cwd, mcpServers })
   }
 
   /**
    * `session/load` (ARCHITECTURE §3.1): the same Vibe session reopened after a restart.
    * Vibe replays its history during this request, which is why the caller has to
-   * suppress updates while it is in flight.
+   * suppress updates while it is in flight. The same `mcpServers` are declared
+   * again, so a reloaded session gets the host tools back too.
    */
-  async loadSession(sessionId: string, cwd: string): Promise<SessionResponse> {
-    return this.request("session/load", { sessionId, cwd, mcpServers: [] })
+  async loadSession(sessionId: string, cwd: string, mcpServers: readonly McpServerEntry[] = []): Promise<SessionResponse> {
+    return this.request("session/load", { sessionId, cwd, mcpServers })
   }
 
   async setConfigOption(sessionId: string, configId: string, value: string): Promise<SetConfigResponse> {

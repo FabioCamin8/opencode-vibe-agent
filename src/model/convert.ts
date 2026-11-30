@@ -4,7 +4,9 @@
 // Text and reasoning stream as they arrive. A Vibe tool call becomes one
 // provider-executed `tool-call` part the first time its id and input are known,
 // and one `tool-result` or error when it reaches a terminal state; the call
-// tracker in `acp/sessions.ts` owns that bookkeeping.
+// tracker in `acp/sessions.ts` owns that bookkeeping. A bridged host tool is
+// different: its `host-call` part leaves `providerExecuted` unset and the turn
+// finishes with `tool-calls`, so OpenCode executes the native tool itself.
 //
 // `PromptResponse.usage` and the `usage_update` `_meta` counters are **cumulative
 // for the session** (P2: `used: 28237` for a 3-token reply), so a turn's output is
@@ -44,12 +46,18 @@
 
 import type { LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider"
 
-export type FinishReason = "stop" | "length" | "other"
+export type FinishReason = "stop" | "length" | "tool-calls" | "other"
 
 export type TurnEvent =
   | { readonly type: "text"; readonly text: string }
   | { readonly type: "reasoning"; readonly text: string }
   | { readonly type: "tool-call"; readonly id: string; readonly tool: string; readonly input: unknown }
+  | {
+      readonly type: "host-call"
+      readonly id: string
+      readonly tool: string
+      readonly input: unknown
+    }
   | {
       readonly type: "tool-result"
       readonly id: string
@@ -118,6 +126,21 @@ export function make(): (event: TurnEvent) => LanguageModelV3StreamPart[] {
             toolName: event.tool,
             input: JSON.stringify(event.input ?? {}),
             providerExecuted: true,
+          },
+        ]
+      }
+      case "host-call": {
+        // A bridged host tool: `providerExecuted` stays unset, so OpenCode's
+        // own dispatch runs the native tool (the runner's filter is
+        // origin-agnostic), and the turn ends with `tool-calls` so the host
+        // executes it before the next request (ARCHITECTURE §4.6).
+        return [
+          ...close(),
+          {
+            type: "tool-call",
+            toolCallId: event.id,
+            toolName: event.tool,
+            input: JSON.stringify(event.input ?? {}),
           },
         ]
       }

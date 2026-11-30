@@ -127,3 +127,28 @@ export function locate(options: LocateOptions = {}): string | undefined {
   if (configured) return canonical(configured)
   return fromPath(env, platform) ?? fromT3Tools(home, platform) ?? fromUv(home, env, platform)
 }
+
+/**
+ * Find a JavaScript runtime that can run the private host-tool bridge script
+ * (`bridge.mjs`): `node` on PATH, canonicalised exactly like `vibe-acp`. The
+ * bridge is spawned by Vibe, not by this process, so it needs a real runtime
+ * binary — never this process's own executable, which in a packaged host is
+ * the host itself and cannot run a script. Tests pass `bridgeBinary` instead.
+ */
+export function locateNode(options: LocateOptions = {}): string | undefined {
+  const env = options.env ?? process.env
+  const platform = options.platform ?? process.platform
+  const names = platform === "win32" ? ["node.exe", "node"] : ["node"]
+  const pathValue = env.PATH ?? env.Path ?? env.path ?? ""
+  const separator = platform === "win32" ? ";" : ":"
+  for (const directory of pathValue.split(separator)) {
+    // A relative PATH entry is resolved against this process's cwd, not the
+    // child's: it is never trusted for an automatic choice.
+    if (!directory || !isAbsolute(directory)) continue
+    for (const name of names) {
+      const candidate = canonical(join(directory, name))
+      if (candidate) return candidate
+    }
+  }
+  return undefined
+}

@@ -14,6 +14,11 @@
 //   4. anything else is the generic `vibe` action, and a known action whose
 //      resource is missing is refused rather than downgraded.
 //
+// A bridged host tool (`mcp_<bridge>.<tool>` of the allowlist) is different: it
+// is *admitted* — answered `allow_once` with no policy read at all — because
+// the native tool's own `assert` runs when OpenCode executes the injected call
+// and is the single authority (ARCHITECTURE §4.6).
+//
 // The assertion runs through the public Effect entry as a session-owned fiber, so
 // a fence or an abort interrupts the pending approval and the host's finalizer
 // removes it from the UI. Nothing here supplies `save`, selects a permanent or
@@ -56,10 +61,17 @@ export interface MapInput {
   readonly calls: ReadonlyMap<string, AnnouncedCall>
   /** The session directory: the resource base for a relative path. */
   readonly location: string
+  /**
+   * The host-tool bridge, when this activation has one. An announced tool under
+   * its prefix is admitted, not asserted: the native tool's own `assert` at
+   * execution is the single authority (ARCHITECTURE §4.6).
+   */
+  readonly bridge?: { readonly prefix: string; readonly tools: ReadonlySet<string> }
 }
 
 export type Mapping =
   | { readonly kind: "assert"; readonly tool: string; readonly checks: ReadonlyArray<Check> }
+  | { readonly kind: "admit"; readonly tool: string; readonly local: string }
   | { readonly kind: "refuse"; readonly reason: string }
 
 /**
@@ -153,6 +165,15 @@ export function map(input: MapInput): Mapping {
   }
 
   const known = ACTIONS[tool]
+  // A bridged host tool is admitted, not asserted here: the answer is `allow_once`
+  // and the only policy read is the native tool's own `assert` when OpenCode
+  // executes the injected call (ARCHITECTURE §4.6). One that is not in the
+  // allowlist is refused — never silently downgraded to the generic action.
+  if (input.bridge !== undefined && tool.startsWith(input.bridge.prefix)) {
+    const local = tool.slice(input.bridge.prefix.length)
+    if (input.bridge.tools.has(local)) return { kind: "admit", tool, local }
+    return refuse(`the bridged tool ${tool} is not in this session's hostTools allowlist`)
+  }
   // The announced scope is Vibe's own list of what this call reaches outside the
   // workdir, so it becomes the external-directory check before the action — for
   // every tool, native or relayed (§4.2).

@@ -16,11 +16,13 @@
 // evaluates rules itself.
 
 import { randomUUID } from "node:crypto"
+import { fileURLToPath } from "node:url"
 import { Model, Plugin, Provider } from "@opencode/plugin/effect"
 import { Effect, Stream } from "effect"
 import {
   AGENT_HEADER,
   DEFAULT_APPROVAL_MODE,
+  HOST_TOOLS,
   KIND_HEADER,
   PACKAGE_NAME,
   PLUGIN_ID,
@@ -30,11 +32,17 @@ import {
   ROUTE_HEADER,
   STORAGE_CATALOG,
 } from "./config.ts"
-import { Sessions, type DirectorySource, type SessionStore } from "./acp/sessions.ts"
+import {
+  Sessions,
+  type DirectorySource,
+  type PendingPermission,
+  type SessionStore,
+} from "./acp/sessions.ts"
+import type { BridgeOptions } from "./acp/bridge.ts"
 import { discover, strongest, type CatalogModel } from "./catalog.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { readLimits } from "./model/limits.ts"
-import { locate } from "./runtime/locate.ts"
+import { locate, locateNode } from "./runtime/locate.ts"
 import { register, retire } from "./runtime/router.ts"
 
 const PROVIDER = Provider.ID.make(PROVIDER_ID)
@@ -83,6 +91,29 @@ export default Plugin.define({
       // This activation's identity. It is what the `model.request` hook writes, so
       // a cached language model resolves this runtime and never a disposed one.
       const generation = randomUUID()
+      // The opt-in host-tool bridge (ARCHITECTURE §4.6). Absent or empty is off;
+      // an unknown tool name fails this activation loudly rather than being
+      // silently dropped, because a typo would narrow the exposure unnoticed.
+      const hostTools = hostToolsOption(options.hostTools)
+      let bridge: BridgeOptions | undefined
+      if (hostTools !== undefined) {
+        const bridgeBinary =
+          stringOption(options.bridgeBinary) ?? locateNode({ env }) ?? (process.versions.bun ? process.execPath : undefined)
+        if (bridgeBinary === undefined) {
+          throw new Error(
+            "vibe-agent: `hostTools` needs a JavaScript runtime to run the private bridge; " +
+              "set the plugin option `bridgeBinary` to node, or put `node` on PATH",
+          )
+        }
+        bridge = {
+          binary: bridgeBinary,
+          script: fileURLToPath(new URL("./bridge.mjs", import.meta.url)),
+          // The generation token travels in the bridge's argv, never in env:
+          // Vibe's descriptor cache keys on argv but not on env values, so an
+          // env-carried token could attach a stale spawn to a new generation.
+          token: generation,
+        }
+      }
       const sessions = new Sessions({
         launcher: { binary, ...(args ? { args } : {}), env },
         store,
@@ -95,7 +126,34 @@ export default Plugin.define({
         // The public Effect assertion: the session owns the fiber that runs it.
         assert: (input) =>
           ctx.permission.assert(input as unknown as Parameters<typeof ctx.permission.assert>[0]),
+        ...(hostTools === undefined ? {} : { hostTools }),
+        ...(bridge === undefined ? {} : { bridge }),
+        // The pending-permission surface, used only to reject an unattended ask
+        // for a bridged tool as soon as it is published.
+        ...(hostTools === undefined
+          ? {}
+          : {
+              permissionWatch: {
+                list: async (sessionID: string) =>
+                  (await Effect.runPromise(
+                    ctx.permission.list({ sessionID } as unknown as Parameters<typeof ctx.permission.list>[0]),
+                  )) as ReadonlyArray<PendingPermission>,
+                reply: async (sessionID: string, requestID: string, decision: "reject", message?: string) => {
+                  await Effect.runPromise(
+                    ctx.permission.reply({
+                      sessionID,
+                      requestID,
+                      decision,
+                      ...(message === undefined ? {} : { message }),
+                    } as unknown as Parameters<typeof ctx.permission.reply>[0]),
+                  )
+                },
+              },
+            }),
       })
+      // The bridge listener binds before anything is registered, so an
+      // activation that cannot serve its host tools fails loudly here.
+      if (bridge !== undefined) yield* Effect.promise(() => sessions.ready())
       register(generation, sessions)
       // Registered here, before anything else can fail: an activation that dies
       // during the rest of setup must not leave its runtime in the router.
@@ -159,6 +217,30 @@ export default Plugin.define({
             Effect.catchCause(() => Effect.void),
           ),
       )
+
+      // With host tools on, a `permission.asked` for one of our bridged calls is
+      // unattended by definition (a Vibe-hosted session has no OpenCode UI), so
+      // it is rejected as soon as it is published and the park fails with the
+      // diagnostic (ARCHITECTURE §4.6). With the option off nothing subscribes
+      // and no ask is ever touched.
+      if (hostTools !== undefined) {
+        yield* Effect.forkScoped(
+          ctx.event
+            .subscribe({ types: ["permission.asked"] })
+            .pipe(
+              Stream.runForEach((event) =>
+                Effect.promise(async () => {
+                  const data = (event as {
+                    data?: { sessionID?: string; action?: string; resources?: ReadonlyArray<string> }
+                  }).data
+                  if (!data?.sessionID || typeof data.action !== "string") return
+                  await sessions.permissionAsked({ sessionID: data.sessionID, action: data.action, resources: data.resources })
+                }),
+              ),
+              Effect.catchCause(() => Effect.void),
+            ),
+        )
+      }
 
       // A refresh that starts after teardown must not spawn a child, so the
       // controller is aborted by the finalizer above (which also joins it).
@@ -290,4 +372,34 @@ function argsOption(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined
   const args = value.filter((entry): entry is string => typeof entry === "string")
   return args.length > 0 ? args : undefined
+}
+
+/**
+ * The `hostTools` option (ARCHITECTURE §4.6): absent, null or `[]` is off;
+ * otherwise an array of non-empty names, every one of which must be in the
+ * closed `HOST_TOOLS` set. Anything else throws, so activation fails loudly
+ * instead of silently narrowing the exposure (a typo in `args` is harmless; a
+ * typo here is not).
+ */
+export function hostToolsOption(value: unknown): string[] | undefined {
+  if (value === undefined || value === null) return undefined
+  if (!Array.isArray(value)) {
+    throw new Error("vibe-agent: the `hostTools` plugin option must be an array of host tool names")
+  }
+  const tools: string[] = []
+  for (const entry of value) {
+    if (typeof entry !== "string" || entry.length === 0) {
+      throw new Error(`vibe-agent: every entry of \`hostTools\` must be a non-empty string, got ${JSON.stringify(entry)}`)
+    }
+    if (!tools.includes(entry)) tools.push(entry)
+  }
+  if (tools.length === 0) return undefined
+  const unknown = tools.filter((tool) => !(HOST_TOOLS as readonly string[]).includes(tool))
+  if (unknown.length > 0) {
+    throw new Error(
+      `vibe-agent: unknown \`hostTools\` ${unknown.map((tool) => JSON.stringify(tool)).join(", ")}; ` +
+        `this build bridges only ${HOST_TOOLS.map((tool) => JSON.stringify(tool)).join(", ")}`,
+    )
+  }
+  return tools
 }

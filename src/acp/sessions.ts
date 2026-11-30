@@ -28,6 +28,13 @@ import {
   type PromptResponse,
   type SessionResponse,
 } from "./client.ts"
+import {
+  Bridge,
+  type BridgeCall,
+  type BridgeOptions,
+  type BridgeResult,
+  type BridgeTransport,
+} from "./bridge.ts"
 import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts"
 import {
   MAX_IMAGES_PER_PROMPT,
@@ -93,6 +100,35 @@ export interface SessionOptions {
   readonly note?: (event: string, data?: Record<string, unknown>) => void
   /** Bounded wait for `session/cancel` to settle its prompt (§3.5). */
   readonly cancelSettleMs?: number
+  /**
+   * The opt-in host tools to bridge into Vibe (ARCHITECTURE §4.6). Absent or
+   * empty means off: no bridge is attached, no park exists and `input.wakes`
+   * is ignored, byte-identical to a build without the option.
+   */
+  readonly hostTools?: readonly string[]
+  /** How the private bridge is run; required when `hostTools` is non-empty. */
+  readonly bridge?: BridgeOptions
+  /**
+   * The host's pending-permission surface (`ctx.permission.list` / `reply`),
+   * used to reject an unattended ask for a bridged tool as soon as it is
+   * published (ARCHITECTURE §4.6). `permission.allows` is not forwarded to
+   * plugins, so this is the only way to see a pending request.
+   */
+  readonly permissionWatch?: PermissionWatch
+}
+
+/** One pending permission request, as `permission.list` reports it. */
+export interface PendingPermission {
+  readonly id: string
+  readonly sessionID: string
+  readonly action: string
+  readonly resources?: ReadonlyArray<string>
+}
+
+/** The forwarded slice of the host's permission domain. */
+export interface PermissionWatch {
+  list(sessionID: string): Promise<ReadonlyArray<PendingPermission>>
+  reply(sessionID: string, requestID: string, decision: "reject", message?: string): Promise<void>
 }
 
 /** How long `session/cancel` gets before the tree is retired. */
@@ -237,6 +273,37 @@ interface Entry {
    */
   pinned?: { readonly model: string; readonly thinking?: string }
   live?: Live
+}
+
+/**
+ * One bridged `tools/call`, parked until OpenCode's own execution of the
+ * native tool answers it (ARCHITECTURE §4.6). Bound to the served session and
+ * the transport that carried it; keyed `(sessionID, rpcId)` in the registry.
+ */
+interface Park {
+  readonly key: string
+  readonly sessionID: string
+  readonly rpcId: string
+  /** The id of the injected host tool-call in the provider stream. */
+  readonly toolCallId: string
+  /** The native tool name, e.g. `subagent`. */
+  readonly tool: string
+  /** The OpenCode action the native tool asserts at execution. */
+  readonly action: string
+  readonly resources: ReadonlyArray<string>
+  readonly input: unknown
+  readonly transport: BridgeTransport
+  state: "injected" | "resolved" | "failed"
+  failure?: string
+}
+
+/**
+ * How a bridged tool's native execution is judged: the OpenCode action its own
+ * `assert` runs, and the input field that becomes the resource. `subagent`
+ * asserts `action: "subagent"` on the agent it resolved.
+ */
+const HOST_ACTIONS: Readonly<Record<string, { readonly action: string; readonly resourceField?: string; readonly fallback?: string }>> = {
+  subagent: { action: "subagent", resourceField: "agent", fallback: "general" },
 }
 
 /** What one turn sends: the seed of a new session, or the inputs not yet delivered. */
@@ -409,12 +476,36 @@ export class Sessions {
    * of this owner only, so a second instance — or model discovery — keeps its own.
    */
   private readonly owner = Symbol("vibe-agent.sessions")
+  /**
+   * The private host-tool bridge, only when `hostTools` is non-empty. It lives
+   * here, on the generation's own registry, never module-global, so a reload
+   * never inherits another generation's parks or pipe (ARCHITECTURE §4.6, §3.8).
+   */
+  private readonly bridge?: Bridge
+  /** Parked bridged calls, keyed `sessionID|rpcId`. */
+  private readonly parks = new Map<string, Park>()
+  private parkSeq = 0
   private disposed = false
 
-  constructor(private readonly options: SessionOptions) {}
+  constructor(private readonly options: SessionOptions) {
+    const hostTools = options.hostTools ?? []
+    if (hostTools.length > 0) {
+      if (!options.bridge) throw new Error("vibe-agent: `hostTools` is set but no bridge runtime was provided")
+      this.bridge = new Bridge(options.bridge, {
+        onCall: (sessionID, call, transport) => this.onBridgeCall(sessionID, call, transport),
+        onCancel: (sessionID, rpcId) => this.onBridgeCancel(sessionID, rpcId),
+        onClose: (transport) => this.onBridgeClose(transport),
+      })
+    }
+  }
 
   private note(event: string, data?: Record<string, unknown>): void {
     this.options.note?.(event, data)
+  }
+
+  /** Binds the bridge listener; activation fails loudly when it cannot bind. */
+  ready(): Promise<void> {
+    return this.bridge ? this.bridge.start() : Promise.resolve()
   }
 
   /** Runs one request; a non-primary kind is refused with its setting (§3.3). */
@@ -434,6 +525,7 @@ export class Sessions {
   /** `session.deleted` and every other external stop. Idempotent. */
   async stop(sessionID: string, reason: string): Promise<void> {
     this.closed.add(sessionID)
+    this.abandonParks(sessionID, `session stopped: ${reason}`)
     const entry = this.entries.get(sessionID)
     if (!entry) return
     if (entry.live) await this.fence(entry.live, reason)
@@ -444,6 +536,7 @@ export class Sessions {
   /** Fences every live turn and terminates every child this object started. */
   async dispose(): Promise<void> {
     this.disposed = true
+    this.abandonParks(undefined, "dispose")
     const entries = [...this.entries.values()]
     await Promise.all(entries.map((entry) => (entry.live ? this.fence(entry.live, "dispose") : undefined)))
     await Promise.all(entries.map((entry) => this.retire(entry, "graceful")))
@@ -453,6 +546,7 @@ export class Sessions {
     for (const result of results?.values() ?? []) {
       if (!result.confirmed) this.note("teardown.unconfirmed", { note: result.note })
     }
+    await this.bridge?.stop()
   }
 
   /** Whether this plugin instance may still start a child for a session. */
@@ -542,6 +636,9 @@ export class Sessions {
       await this.start(entry, live, input, plan)
     } finally {
       if (entry.live === live) entry.live = undefined
+      // A turn that ends with a park still injected never answers it: the park
+      // is failed closed rather than left for a caller that is gone.
+      this.abandonParks(sessionID, "turn ended")
     }
   }
 
@@ -1019,7 +1116,10 @@ export class Sessions {
       return { sessionId: entry.vibeSessionId, configOptions: entry.options ?? [] }
     }
     if (entry.vibeSessionId === undefined) {
-      const created = await client.newSession(entry.cwd)
+      // The host-tool bridge is declared here when the option is on; otherwise
+      // the wire is exactly what it always was: `mcpServers: []`.
+      const servers = this.bridge?.servers(entry.sessionID) ?? []
+      const created = await client.newSession(entry.cwd, servers)
       entry.vibeSessionId = created.sessionId
       // A new session has consumed nothing and accepted nothing: those are known
       // zeros, not unknowns, so the first call still has a bracket to measure
@@ -1041,7 +1141,7 @@ export class Sessions {
     // into this snapshot: nothing here is a write this child has made (§3.2).
     entry.pinned = undefined
     try {
-      const loaded = await client.loadSession(sessionId, entry.cwd)
+      const loaded = await client.loadSession(sessionId, entry.cwd, this.bridge?.servers(entry.sessionID) ?? [])
       entry.options = loaded.configOptions ?? []
       // The whole history is replayed, one user message per accepted prompt, so it is
       // also the count — the only place a row written before the count was kept can
@@ -1433,6 +1533,9 @@ export class Sessions {
       acpSessionId: entry.vibeSessionId ?? "",
       calls: live.calls,
       location: entry.cwd,
+      ...(this.bridge === undefined
+        ? {}
+        : { bridge: { prefix: this.bridge.prefix, tools: new Set(this.options.hostTools ?? []) } }),
     })
     const id = request.toolCall.toolCallId
     const call = id === undefined ? undefined : live.calls.get(id)
@@ -1442,6 +1545,15 @@ export class Sessions {
     if (mapping.kind === "refuse") {
       this.note("permission.refused", { sessionID: entry.sessionID, reason: mapping.reason })
       return "cancelled"
+    }
+    if (mapping.kind === "admit") {
+      // Admission is not authorization (ARCHITECTURE §4.6): the ask is answered
+      // with the unique `allow_once` and no policy is read here — no assert, no
+      // pending watcher, no reply. The native tool's own `assert` at execution
+      // is the single authority, and its denial crosses back as an `isError`
+      // MCP result, never a JSON-RPC error.
+      this.note("permission.admitted", { sessionID: entry.sessionID, tool: mapping.tool, local: mapping.local })
+      return answer(request.options, "allowed")
     }
     // No `source` is sent: the host uses it to attribute a rejection to the
     // OpenCode tool call that asked, and no such id reaches a provider.
@@ -1461,6 +1573,158 @@ export class Sessions {
     }
     this.note("permission.answered", { sessionID: entry.sessionID, tool: mapping.tool, outcome })
     return answer(request.options, outcome)
+  }
+
+  // ----------------------------------------------------------- host-tool bridge
+
+  /**
+   * One parked bridged `tools/call`. It is injected into the live turn as a
+   * `host-call` — `providerExecuted` unset, so OpenCode's own dispatch runs the
+   * native tool — and the turn finishes with `tool-calls`, which is what makes
+   * the host execute it before the next request (ARCHITECTURE §4.6). The park
+   * is resolved in-turn when that next request carries the native result.
+   */
+  private onBridgeCall(sessionID: string, call: BridgeCall, transport: BridgeTransport): void {
+    const entry = this.entries.get(sessionID)
+    const live = entry?.live
+    const host = HOST_ACTIONS[call.tool]
+    if (this.bridge === undefined || !this.options.hostTools?.includes(call.tool) || !host) {
+      transport.reply(call.rpcId, {
+        ok: false,
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: `vibe-agent: the bridged call ${JSON.stringify(call.tool)} is not an allowlisted host tool, so it was refused and nothing ran.`,
+          },
+        ],
+      })
+      this.note("park.refused", { sessionID, tool: call.tool, reason: "not allowlisted" })
+      return
+    }
+    if (!live || live.fenced.value || live.finished.value) {
+      transport.reply(call.rpcId, {
+        ok: false,
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: `vibe-agent: the bridged call ${call.tool} has no live Vibe turn in session ${sessionID} to carry it, so it was refused and nothing ran.`,
+          },
+        ],
+      })
+      this.note("park.refused", { sessionID, tool: call.tool, reason: "no live turn" })
+      return
+    }
+    const agent = host.resourceField === undefined ? undefined : valueOf(call.input, host.resourceField)
+    const park: Park = {
+      key: `${sessionID}|${call.rpcId}`,
+      sessionID,
+      rpcId: call.rpcId,
+      toolCallId: `host-${++this.parkSeq}`,
+      tool: call.tool,
+      action: host.action,
+      resources: [agent ?? host.fallback ?? call.tool],
+      input: call.input,
+      transport,
+      state: "injected",
+    }
+    this.parks.set(park.key, park)
+    live.emit({ type: "host-call", id: park.toolCallId, tool: call.tool, input: call.input })
+    live.emit({ type: "finish", reason: "tool-calls", raw: "tool-calls" })
+    this.note("park.injected", { sessionID, toolCallId: park.toolCallId, tool: call.tool, rpcId: call.rpcId })
+  }
+
+  /** Vibe abandoned the call (`notifications/cancelled`). */
+  private onBridgeCancel(sessionID: string, rpcId: string): void {
+    const park = this.parks.get(`${sessionID}|${rpcId}`)
+    if (park) this.onAbandon(park, "cancelled")
+  }
+
+  /** The bridge's transport closed: its parks die with it, nobody else's. */
+  private onBridgeClose(transport: BridgeTransport): void {
+    for (const park of [...this.parks.values()]) {
+      if (park.transport.id === transport.id) this.onAbandon(park, "client_disconnect")
+    }
+  }
+
+  /**
+   * The one signal-agnostic abandonment: the park is failed closed with an
+   * `isError` MCP result, the OpenCode step is aborted (so an interrupted
+   * native assert withdraws its pending ask instead of leaving a ghost), and
+   * any late native result is discarded — the park stays failed, never replayed.
+   * No timer bounds this; Vibe's own 60 s MCP call bound is the only clock.
+   */
+  private onAbandon(park: Park, reason: string, text?: string): void {
+    if (park.state !== "injected") return
+    park.state = "failed"
+    park.failure = reason
+    const message =
+      text ??
+      `vibe-agent: the bridged call \`${park.tool}\` (${park.toolCallId}) was abandoned (${reason}); its native execution is aborted with the step and any late result is discarded. Nothing may have run.`
+    park.transport.reply(park.rpcId, {
+      ok: false,
+      isError: true,
+      content: [{ type: "text", text: message }],
+    })
+    this.note("park.abandoned", { sessionID: park.sessionID, toolCallId: park.toolCallId, reason })
+    const entry = this.entries.get(park.sessionID)
+    if (entry?.live && !entry.live.fenced.value) void this.fence(entry.live, `bridged call abandoned (${reason})`)
+  }
+
+  /** Fails every still-injected park of one session (or all, when undefined). */
+  private abandonParks(sessionID: string | undefined, reason: string): void {
+    for (const park of [...this.parks.values()]) {
+      if (sessionID === undefined || park.sessionID === sessionID) this.onAbandon(park, reason)
+    }
+  }
+
+  /**
+   * A `permission.asked` event for a bridged tool (ARCHITECTURE §4.6). A
+   * Vibe-hosted session never has an OpenCode UI attached, so a pending ask for
+   * one of our parks is by definition unattended: the request is rejected as
+   * soon as it is published and the park is failed with a diagnostic that names
+   * the tool and the policy fix. Asks for tools that are not bridged, or for
+   * sessions this registry is not serving, are never touched.
+   */
+  async permissionAsked(data: { sessionID: string; action: string; resources?: ReadonlyArray<string> }): Promise<void> {
+    if (this.bridge === undefined) return
+    const entry = this.entries.get(data.sessionID)
+    const live = entry?.live
+    if (!entry || !live || live.fenced.value) return
+    const park = [...this.parks.values()].find(
+      (candidate) =>
+        candidate.sessionID === data.sessionID && candidate.state === "injected" && candidate.action === data.action,
+    )
+    if (!park) return
+    const resources = data.resources ?? park.resources
+    const watch = this.options.permissionWatch
+    if (watch !== undefined) {
+      try {
+        const pending = await watch.list(data.sessionID)
+        const request =
+          pending.find(
+            (item) => item.action === data.action && sameResources(item.resources, resources),
+          ) ?? pending.find((item) => item.action === data.action)
+        if (request !== undefined) {
+          await watch.reply(
+            data.sessionID,
+            request.id,
+            "reject",
+            `vibe-agent: unattended ask for the bridged tool ${park.tool} in a Vibe-hosted session`,
+          )
+        }
+      } catch {
+        // Fail closed below regardless of what the host answered.
+      }
+    }
+    const diagnostic =
+      `vibe-agent: OpenCode's policy asks for approval of the bridged tool \`${park.tool}\` ` +
+      `(action \`${park.action}\`, resources ${JSON.stringify(resources)}), but a Vibe-hosted session has no ` +
+      "OpenCode UI attached to answer it, so the pending request was rejected and nothing ran. Allow it in " +
+      `OpenCode's policy — for example {permissions:[{action:${JSON.stringify(park.action)},resource:${JSON.stringify(resources[0])},effect:"allow"}]} ` +
+      `in opencode.json — or run the ${park.tool} call from OpenCode directly.`
+    this.onAbandon(park, "unattended permission ask", diagnostic)
   }
 
   // ------------------------------------------------------------------ fencing
@@ -1496,6 +1760,9 @@ export class Sessions {
   private async stopping(live: Live, reason: string): Promise<void> {
     live.fenced.value = true
     this.note("turn.fenced", { sessionID: live.sessionID, reason })
+    // A fenced step abandons its parks: the parked call is failed closed and
+    // any late native result is discarded.
+    this.abandonParks(live.sessionID, `fenced: ${reason}`)
     await this.joinFibers(live)
     const entry = this.entryOf(live)
     const client = entry?.child
@@ -1688,4 +1955,17 @@ function isDirectory(path: string): boolean {
   } catch {
     return false
   }
+}
+
+/** The string field of an invocation's raw input, when it is one. */
+function valueOf(rawInput: unknown, field: string): string | undefined {
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return undefined
+  const value = (rawInput as Record<string, unknown>)[field]
+  return typeof value === "string" && value.length > 0 ? value : undefined
+}
+
+/** Whether two resource lists name the same thing, order-insensitively. */
+function sameResources(left: ReadonlyArray<string> | undefined, right: ReadonlyArray<string>): boolean {
+  if (left === undefined) return true
+  return left.length === right.length && left.every((resource) => right.includes(resource))
 }

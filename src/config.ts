@@ -80,3 +80,30 @@ export function parseMode(value: unknown): ApprovalMode {
 export const STORAGE_CATALOG = "models"
 /** `opencodeSessionId → { vibeSessionId, seen }` (ARCHITECTURE §3.1). */
 export const STORAGE_SESSION = "session/"
+
+/**
+ * The OpenCode native tools this build can bridge into a Vibe-hosted session
+ * (ARCHITECTURE §4.6). The list is closed: a `hostTools` entry that is not in it
+ * fails activation loudly instead of being silently dropped, because a typo
+ * would otherwise narrow the exposure without anybody noticing. `subagent` is
+ * the only entry whose native execution is guaranteed to return inside Vibe's
+ * fixed 60 s MCP call bound: it delegates and returns immediately, so the
+ * background child's result arrives later as a wake, not inside the call.
+ */
+export const HOST_TOOLS = ["subagent"] as const
+export type HostTool = (typeof HOST_TOOLS)[number]
+
+/**
+ * The name of the private stdio MCP server that exposes the allowlisted host
+ * tools to Vibe. Vibe announces its tools as `mcp_<name>.<tool>` with the name
+ * sanitised, so this name fixes the wire prefix the permission relay matches.
+ */
+export const BRIDGE_SERVER = "opencode-host"
+
+/**
+ * The provider-option key the `context` hook uses to carry the background
+ * notification ids of one request to `doStream` (ARCHITECTURE §3.9). Core wraps
+ * every non-generation option key under the provider id, so the model reads it
+ * back as `providerOptions["vibe-agent"][WAKE_CHANNEL]`.
+ */
+export const WAKE_CHANNEL = "wakes"
