@@ -54,7 +54,10 @@ describe("A2 discovery", () => {
       binary: process.execPath,
       args: f.args,
       env: process.env,
-      limits: { context: (id) => (id === "zai-glm-5-3-flash" ? 1_048_576 : undefined) },
+      limits: {
+        context: (id) => (id === "zai-glm-5-3-flash" ? 1_048_576 : undefined),
+        vision: () => undefined,
+      },
     })
     expect(catalog.find((model) => model.id === "zai-glm-5-3-flash")?.context).toBe(1_048_576)
     // ACP publishes no window, so a model the catalogue does not establish carries

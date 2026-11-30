@@ -1750,6 +1750,92 @@ describe("attached images", () => {
     await h.dispose()
   })
 
+  // A real 1x1 blue PNG, byte-different from `PNG` (a 1x1 red one) and the same media
+  // type, so the two messages render to identical text and only the payload differs.
+  const OTHER_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mNgYPgPAAEDAQA2dBFAAAAAAElFTkSuQmCC"
+
+  test("the same text carrying a different image is not the message already delivered", async () => {
+    // The text render can only say `[attachment: image/png]`, so the lineage check
+    // needs the payload's fingerprint: without it the second message hashes exactly
+    // like the first, reads as already delivered, and its image is never sent.
+    const h = harness({ imageCapability: true, turns: [[{ text: "a" }], [{ text: "b" }]] })
+    const first = await h.settle({ prompt: withImage("what is this") })
+    expect(first.error).toBeUndefined()
+
+    const swapped = await h.settle({ prompt: withImage("what is this", "image/png", OTHER_PNG) })
+    expect(swapped.error).toBeUndefined()
+
+    // A changed payload is a different conversation, so this restarts and seeds the
+    // visible history rather than being dropped as a duplicate.
+    expect(h.events.some((entry) => entry.event === "session.restarted")).toBe(true)
+    const blocks = sent(h, 1)
+    expect(blocks.map((block) => block.type)).toEqual(["text", "image"])
+    expect(blocks[1]).toMatchObject({ type: "image", mimeType: "image/png", data: OTHER_PNG })
+    await h.dispose()
+  })
+
+  test("a text-only conversation keeps extending, so older records still match", async () => {
+    // A message with no image keys to its own rendered text, which is exactly what a
+    // record written before fingerprints existed hashed. If that changed, every
+    // existing session would restart on its next turn.
+    const h = harness({ imageCapability: true, turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]] })
+    const text = (value: string): LanguageModelV3Prompt => [
+      { role: "user", content: [{ type: "text", text: value }] },
+    ]
+    await h.settle({ prompt: text("one") })
+    await h.settle({ prompt: [...text("one"), ...text("two")] })
+    await h.settle({ prompt: [...text("one"), ...text("two"), ...text("three")] })
+
+    expect(h.events.some((entry) => entry.event === "session.restarted")).toBe(false)
+    // Only the newly admitted message of each turn, which is the reuse being proven.
+    expect(sent(h, 1).map((block) => block.type)).toEqual(["text"])
+    expect(String(sent(h, 1)[0]!.text)).toContain("two")
+    expect(String(sent(h, 1)[0]!.text)).not.toContain("one")
+    expect(String(sent(h, 2)[0]!.text)).toContain("three")
+    await h.dispose()
+  })
+
+  test("a prompt never carries more image blocks than the runtime accepts", async () => {
+    // Vibe refuses a ninth image block while preparing the prompt, with the code it
+    // also uses for an in-turn failure, so a cap that regressed would not be visible
+    // as an error — it would leave the session uncertain. Nine in, eight sent.
+    const h = harness({ imageCapability: true, turns: [[{ text: "seen" }]] })
+    const many: LanguageModelV3Prompt = [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "many" },
+          ...Array.from({ length: 9 }, () => ({ type: "file" as const, mediaType: "image/png", data: PNG })),
+        ],
+      },
+    ]
+    const result = await h.settle({ prompt: many })
+
+    expect(result.error).toBeUndefined()
+    const blocks = sent(h)
+    expect(blocks.filter((block) => block.type === "image")).toHaveLength(8)
+    // Every attachment is still named in the text, so the ninth is degraded to its
+    // label rather than lost: nine labels means ten split parts.
+    expect(String(blocks[0]!.text).split("[attachment: image/png]")).toHaveLength(10)
+    await h.dispose()
+  })
+
+  test("a restart re-carries the images still visible in the history it re-seeds", async () => {
+    // The host rewrote the text of the message but kept the attachment, so the new
+    // session is seeded with a history that still shows an image: that image travels
+    // again, because this session has never seen it.
+    const h = harness({ imageCapability: true, turns: [[{ text: "a" }], [{ text: "b" }]] })
+    await h.settle({ prompt: withImage("original") })
+    await h.settle({ prompt: withImage("rewritten") })
+
+    expect(h.events.some((entry) => entry.event === "session.restarted")).toBe(true)
+    const blocks = sent(h, 1)
+    expect(blocks.map((block) => block.type)).toEqual(["text", "image"])
+    expect(blocks[1]).toMatchObject({ type: "image", mimeType: "image/png", data: PNG })
+    expect(String(blocks[0]!.text)).toContain("<opencode-transcript>")
+    await h.dispose()
+  })
+
   test("a lineage restart carries the new message and replays no delivered image", async () => {
     const h = harness({ imageCapability: true, turns: [[{ text: "a" }], [{ text: "b" }]] })
     await h.settle({ prompt: withImage("original") })

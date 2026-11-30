@@ -11,6 +11,7 @@
 // other. The render is deterministic per message, which is what the lineage
 // check hashes.
 
+import { createHash } from "node:crypto"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 
 const SYSTEM_OPEN = "<opencode-system>"
@@ -25,6 +26,14 @@ interface Rendered {
   readonly users: ReadonlyArray<string>
   /** The images each user message carries, parallel to `users` (empty when none). */
   readonly userImages: ReadonlyArray<ReadonlyArray<ImageBlock>>
+  /**
+   * The lineage key of each user message, parallel to `users`. For a message with no
+   * images the key *is* the rendered text, so every count and hash stored before
+   * images were forwarded still matches; a message carrying an image adds that
+   * image's fingerprint, so swapping it for another of the same media type changes
+   * the key even though the text is byte-identical (ARCHITECTURE §3.4).
+   */
+  readonly keys: ReadonlyArray<string>
 }
 
 /**
@@ -85,12 +94,44 @@ function block(role: string, lines: ReadonlyArray<string>): string {
 }
 
 /**
+ * What `vibe-acp` accepts as an image attachment, and how much of it — its own
+ * `image_blocks.py` and `utils/images.py`. Sending anything outside these raises
+ * `-31007` while Vibe is preparing the prompt, before any turn runs, and that
+ * error is indistinguishable from the in-turn one with the same code — so the
+ * session would stay uncertain over an attachment that provably never arrived.
+ * Not sending it is the only fix that cannot guess wrong.
+ */
+const ACP_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024
+/** Vibe counts image blocks per prompt, and this provider sends one prompt per turn. */
+export const MAX_IMAGES_PER_PROMPT = 8
+
+/**
+ * Whether a payload is base64 that Vibe's strict decoder accepts: the standard
+ * alphabet, whole quanta, and padding only at the end. Vibe validates and answers a
+ * non-canonical payload with the same pre-turn code as an out-of-bounds one, so a
+ * decoder failure there has the same cost as a wrong media type here.
+ */
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/
+function canonicalBase64(data: string): boolean {
+  return data.length % 4 === 0 && BASE64.test(data)
+}
+
+/** The bytes a base64 payload decodes to, without decoding it. */
+function decodedBytes(data: string): number {
+  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0
+  return Math.floor((data.length * 3) / 4) - padding
+}
+
+/**
  * The image blocks one message's file parts carry, in order.
  *
  * The text render keeps a placeholder for every attachment (§3.2), so a message
  * whose only part is an image still counts as a delivered user message. This is
  * the payload that travels beside that text when the runtime accepts images. A
- * URL is not fetched here: it stays a placeholder rather than a silent download.
+ * URL is not fetched here: it stays a placeholder rather than a silent download,
+ * and so does anything Vibe would reject outright — the placeholder already says
+ * what the attachment is, so nothing is silently lost from the conversation.
  */
 function imagesOf(content: unknown): ImageBlock[] {
   if (!Array.isArray(content)) return []
@@ -98,17 +139,35 @@ function imagesOf(content: unknown): ImageBlock[] {
   for (const part of content as ReadonlyArray<Record<string, unknown>>) {
     if (part.type !== "file") continue
     const mediaType = typeof part.mediaType === "string" ? part.mediaType : undefined
-    if (mediaType === undefined || !mediaType.startsWith("image/")) continue
+    if (mediaType === undefined || !ACP_IMAGE_TYPES.has(mediaType)) continue
     const data = part.data
     if (typeof data === "string") {
+      if (!canonicalBase64(data) || decodedBytes(data) > MAX_IMAGE_BYTES) continue
       images.push({ type: "image", data, mimeType: mediaType })
       continue
     }
-    if (data instanceof Uint8Array) {
+    if (data instanceof Uint8Array && data.byteLength <= MAX_IMAGE_BYTES) {
       images.push({ type: "image", data: Buffer.from(data).toString("base64"), mimeType: mediaType })
     }
   }
   return images
+}
+
+/**
+ * One user message's lineage key: its rendered text, and a fingerprint per image it
+ * carries.
+ *
+ * The text render can only say `[attachment: image/png]`, so two different PNGs
+ * render exactly alike. Without the fingerprint the lineage check reads the second
+ * message as the first one already delivered and never sends it. With no images the
+ * key is the text itself, which is what keeps a record written before this existed
+ * valid — and a record that does carry one now fails the check instead, so a session
+ * restarts rather than silently dropping the new payload.
+ */
+function keyOf(text: string, images: ReadonlyArray<ImageBlock>): string {
+  if (images.length === 0) return text
+  const prints = images.map((image) => createHash("sha256").update(image.data).digest("hex"))
+  return [text, ...prints].join("\u0000")
 }
 
 /**
@@ -119,6 +178,7 @@ export function transcript(prompt: LanguageModelV3Prompt): Rendered {
   const blocks: string[] = []
   const users: string[] = []
   const userImages: Array<ReadonlyArray<ImageBlock>> = []
+  const keys: string[] = []
   for (const message of prompt) {
     if (message.role === "system") {
       const text = typeof message.content === "string" ? message.content : textOf(message.content).join("\n")
@@ -129,11 +189,14 @@ export function transcript(prompt: LanguageModelV3Prompt): Rendered {
     if (lines.length === 0) continue
     blocks.push(block(message.role, lines))
     if (message.role === "user") {
-      users.push(block("user", lines))
-      userImages.push(imagesOf(message.content))
+      const text = block("user", lines)
+      const images = imagesOf(message.content)
+      users.push(text)
+      userImages.push(images)
+      keys.push(keyOf(text, images))
     }
   }
-  return { seed: [TRANSCRIPT_OPEN, ...blocks, TRANSCRIPT_CLOSE].join("\n"), users, userImages }
+  return { seed: [TRANSCRIPT_OPEN, ...blocks, TRANSCRIPT_CLOSE].join("\n"), users, userImages, keys }
 }
 
 /** A later turn: every newly admitted user input, in order, as one text block. */

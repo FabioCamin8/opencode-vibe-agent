@@ -203,6 +203,30 @@ describe("the registered model", () => {
     const without = modelInfo(catalog, false) as unknown as { capabilities: { input: string[] } }
     expect(without.capabilities.input).toEqual(["text"])
   })
+
+  test("a model the catalogue says is text-only is not advertised as taking images", () => {
+    // The runtime's answer covers every model it serves at once; the catalogue is the
+    // only per-model source. `zai-glm-5-3` reports `capabilities.vision: false` while
+    // its runtime advertises image input, so trusting the runtime alone would promise
+    // a picture to a model that cannot read one.
+    const textOnly = modelInfo({ ...catalog, vision: false }, true) as unknown as {
+      capabilities: { input: string[] }
+    }
+    expect(textOnly.capabilities.input).toEqual(["text"])
+  })
+
+  test("a catalogue silent about the model leaves the runtime's answer standing", () => {
+    // No invented restriction: an absent per-model fact is not a "no".
+    const silent = modelInfo({ ...catalog, vision: undefined }, true) as unknown as {
+      capabilities: { input: string[] }
+    }
+    expect(silent.capabilities.input).toEqual(["text", "image"])
+    // And the runtime's own refusal still wins over anything the catalogue says.
+    const refused = modelInfo({ ...catalog, vision: true }, false) as unknown as {
+      capabilities: { input: string[] }
+    }
+    expect(refused.capabilities.input).toEqual(["text"])
+  })
 })
 
 describe("the model options", () => {

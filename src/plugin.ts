@@ -56,7 +56,7 @@ const CATALOG_TTL_MS = 6 * 60 * 60 * 1000
  * older plugin carries no limits and no default effort, and serving it would keep
  * publishing the old values for six hours.
  */
-const CATALOG_VERSION = 3
+const CATALOG_VERSION = 4
 
 export default Plugin.define({
   id: PLUGIN_ID,
@@ -241,14 +241,16 @@ export function modelInfo(model: CatalogModel, image = false): Model.Info {
   return {
     ...defaults,
     name: model.name,
-    // What a prompt may carry is the runtime's own answer, never assumed: a
-    // runtime that advertises `promptCapabilities.image` takes image blocks, and
-    // one that does not keeps the text-only advertisement and its placeholder
-    // (ARCHITECTURE §3.2). Its native tools are its own, not OpenCode's.
+    // What a prompt may carry is never assumed, and never decided by one answer:
+    // the runtime must advertise that it takes image blocks *and* the catalogue must
+    // not say this model cannot, which `zai-glm-5-3` does while its runtime does
+    // accept them (ARCHITECTURE §3.2). A catalogue silent about the model leaves the
+    // runtime's answer standing, because inventing a restriction is as wrong as
+    // inventing support. Its native tools are its own, not OpenCode's.
     capabilities: {
       ...defaults.capabilities,
       tools: true,
-      input: image ? ["text", "image"] : ["text"],
+      input: image && model.vision !== false ? ["text", "image"] : ["text"],
       output: ["text"],
     },
     // ACP publishes no window, so this is either the catalogue's

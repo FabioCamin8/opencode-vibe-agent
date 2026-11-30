@@ -1,4 +1,10 @@
-// The models' context windows, from Vibe's own catalogue (ARCHITECTURE §3.7).
+// The models' context windows and their own image capability, from Vibe's own
+// catalogue (ARCHITECTURE §3.7, §3.2).
+//
+// The capability matters because ACP does not answer it per model: `initialize`
+// advertises one `promptCapabilities` for the whole runtime, so a runtime that takes
+// images says nothing about whether *this* model does. The catalogue does, under
+// `capabilities.vision`, and it is believed over the runtime.
 //
 // ACP publishes no window: neither `initialize` nor `session/new` carries one, and
 // Vibe's only other size — the one it sends with `usage_update` — is its compaction
@@ -16,10 +22,22 @@ import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
-/** What a model's catalogue entry says about its window, when it says anything. */
+/**
+ * What a model's catalogue entry establishes, when it establishes anything.
+ *
+ * The name is historical — the file began as the window reader — but both answers
+ * come from the same catalogue under the same matching rules, so they are read in
+ * one pass, and either one missing means "not established" rather than a guess.
+ */
 export interface Limits {
   /** The model's own window in tokens, or `undefined` when it is not established. */
   context(modelID: string): number | undefined
+  /**
+   * Whether the *model* takes image input, or `undefined` when the catalogue does
+   * not say. ACP answers that once for the whole runtime, so the catalogue is the
+   * only per-model source there is (ARCHITECTURE §3.2).
+   */
+  vision(modelID: string): boolean | undefined
 }
 
 export interface LimitsInput {
@@ -30,7 +48,7 @@ export interface LimitsInput {
   readonly read?: (path: string) => string
 }
 
-const NOTHING: Limits = { context: () => undefined }
+const NOTHING: Limits = { context: () => undefined, vision: () => undefined }
 
 /**
  * Reads the catalogue once. Every failure — no file, unreadable file, no
@@ -66,17 +84,22 @@ export function parseLimits(text: string): Limits {
   // that would answer with a window another entry guessed.
   const byID = new Map<string, number | null>()
   const byAlias = new Map<string, number | null>()
+  const visionByID = new Map<string, boolean | null>()
+  const visionByAlias = new Map<string, boolean | null>()
   for (const entry of entries) {
     const id = identifier(entry["id"])
+    if (id === undefined) continue
+    // The two facts are independent: an entry can publish one and not the other, and
+    // a missing one must not discard the one that is present.
     const window = tokens(entry["max_context_length"])
-    if (id === undefined || window === undefined) continue
-    const previous = byID.get(id)
-    if (previous === undefined) byID.set(id, window)
-    else if (previous !== window) byID.set(id, null)
-    for (const alias of aliases(entry["aliases"])) {
-      const claimed = byAlias.get(alias)
-      if (claimed === undefined) byAlias.set(alias, window)
-      else if (claimed !== window) byAlias.set(alias, null)
+    if (window !== undefined) {
+      claim(byID, id, window)
+      for (const alias of aliases(entry["aliases"])) claim(byAlias, alias, window)
+    }
+    const vision = flag(entry["capabilities"])
+    if (vision !== undefined) {
+      claim(visionByID, id, vision)
+      for (const alias of aliases(entry["aliases"])) claim(visionByAlias, alias, vision)
     }
   }
   return {
@@ -85,7 +108,22 @@ export function parseLimits(text: string): Limits {
       if (exact !== undefined) return exact ?? undefined
       return byAlias.get(modelID) ?? undefined
     },
+    vision: (modelID) => {
+      const exact = visionByID.get(modelID)
+      if (exact !== undefined) return exact ?? undefined
+      return visionByAlias.get(modelID) ?? undefined
+    },
   }
+}
+
+/**
+ * Records one claim for a key. The first answer stands; a second, different answer
+ * makes the key unknown, so a model listed twice is never decided by entry order.
+ */
+function claim<V>(map: Map<string, V | null>, key: string, value: V): void {
+  const previous = map.get(key)
+  if (previous === undefined) map.set(key, value)
+  else if (previous !== value) map.set(key, null)
 }
 
 /** Every `payload.models` array in the cache document, whatever its key. */
@@ -113,4 +151,11 @@ function identifier(value: unknown): string | undefined {
 
 function tokens(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined
+}
+
+/** `capabilities.vision` from one catalogue entry, when it is a boolean. */
+function flag(capabilities: unknown): boolean | undefined {
+  if (!capabilities || typeof capabilities !== "object" || Array.isArray(capabilities)) return undefined
+  const vision = (capabilities as Record<string, unknown>)["vision"]
+  return typeof vision === "boolean" ? vision : undefined
 }

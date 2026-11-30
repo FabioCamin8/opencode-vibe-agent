@@ -19,6 +19,66 @@ const MODELS = [
   { id: "zai-glm-5-3-flash-vibe-free", aliases: ["zai-glm-5-3"], max_context_length: 262_144 },
 ]
 
+describe("the model's own image capability", () => {
+  const CAPS = [
+    { id: "sees-images", capabilities: { vision: true } },
+    { id: "text-only", capabilities: { vision: false } },
+    { id: "silent" },
+    { id: "odd", capabilities: { vision: "yes" } },
+    { id: "aliased", aliases: ["friendly-name"], capabilities: { vision: false } },
+    { id: "window-only", max_context_length: 1_024 },
+    { id: "vision-only", capabilities: { vision: true } },
+  ]
+
+  test("a model's own entry answers for it, both ways round", () => {
+    const limits = parseLimits(cache(CAPS))
+    expect(limits.vision("sees-images")).toBe(true)
+    // The runtime advertises one answer for all its models, so a model that says no
+    // is the case this exists for: `zai-glm-5-3` is exactly that.
+    expect(limits.vision("text-only")).toBe(false)
+  })
+
+  test("silence is unknown, not a restriction", () => {
+    const limits = parseLimits(cache(CAPS))
+    expect(limits.vision("silent")).toBeUndefined()
+    expect(limits.vision("not-in-the-catalogue")).toBeUndefined()
+    // A value that is not a boolean is not a claim either.
+    expect(limits.vision("odd")).toBeUndefined()
+  })
+
+  test("an alias answers only when exactly one entry claims it", () => {
+    const limits = parseLimits(cache(CAPS))
+    expect(limits.vision("friendly-name")).toBe(false)
+    const contested = parseLimits(
+      cache([
+        { id: "a", aliases: ["shared"], capabilities: { vision: true } },
+        { id: "b", aliases: ["shared"], capabilities: { vision: false } },
+      ]),
+    )
+    expect(contested.vision("shared")).toBeUndefined()
+  })
+
+  test("two entries disagreeing about one id make it unknown", () => {
+    const limits = parseLimits(
+      cache([
+        { id: "twice", capabilities: { vision: true } },
+        { id: "twice", capabilities: { vision: false } },
+      ]),
+    )
+    expect(limits.vision("twice")).toBeUndefined()
+  })
+
+  test("the window and the capability are independent facts", () => {
+    const limits = parseLimits(cache(CAPS))
+    // A window without a capability still gives the window.
+    expect(limits.context("window-only")).toBe(1_024)
+    expect(limits.vision("window-only")).toBeUndefined()
+    // A capability without a window still gives the capability.
+    expect(limits.vision("vision-only")).toBe(true)
+    expect(limits.context("vision-only")).toBeUndefined()
+  })
+})
+
 describe("the model catalogue", () => {
   test("a model's own id gives its window", () => {
     const limits = parseLimits(cache(MODELS))

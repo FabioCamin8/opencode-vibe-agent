@@ -30,6 +30,13 @@ export interface CatalogModel {
    * established", never a guess.
    */
   readonly context?: number
+  /**
+   * Whether this model itself takes image input, when the catalogue says. The
+   * runtime's own `promptCapabilities.image` answers for all its models at once, so
+   * an absent value means "the catalogue is silent", never "assume it does" and
+   * never "assume it does not" (ARCHITECTURE §3.2).
+   */
+  readonly vision?: boolean
 }
 
 /** What one discovery child established: the models, and what a prompt may carry. */
@@ -156,7 +163,14 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
       }
       const name = optionValueName(current, "model", id) ?? id
       const context = input.limits?.context(id)
-      catalog.push({ id, name, thinking: selectValues(current, "thinking"), ...(context === undefined ? {} : { context }) })
+      const vision = input.limits?.vision(id)
+      catalog.push({
+        id,
+        name,
+        thinking: selectValues(current, "thinking"),
+        ...(context === undefined ? {} : { context }),
+        ...(vision === undefined ? {} : { vision }),
+      })
     }
     // The catalogue leaves only through the close below: a `throw` in the `finally`
     // overrides this return, so an unproven teardown can never hand one back.

@@ -29,7 +29,15 @@ import {
   type SessionResponse,
 } from "./client.ts"
 import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts"
-import { NOTICE, content, followUp, seedEndsWith, transcript, type ImageBlock } from "../model/prompt.ts"
+import {
+  MAX_IMAGES_PER_PROMPT,
+  NOTICE,
+  content,
+  followUp,
+  seedEndsWith,
+  transcript,
+  type ImageBlock,
+} from "../model/prompt.ts"
 import {
   EMPTY_USAGE,
   carryCounters,
@@ -240,6 +248,12 @@ interface Plan {
   readonly all: ReadonlyArray<string>
   /** The images those messages carry, parallel to `all`. */
   readonly images: ReadonlyArray<ReadonlyArray<ImageBlock>>
+  /**
+   * The lineage key of each of those messages, parallel to `all`. What `seen` counts
+   * and hashes: the text render is what the model reads, but two images of one media
+   * type render alike, so the key carries their fingerprints too (§3.4).
+   */
+  readonly keys: ReadonlyArray<string>
 }
 
 /**
@@ -254,12 +268,12 @@ const CANNOT_RESUME =
   "was sent again: start a new OpenCode session and send the message there rather than replaying a " +
   "prompt that may already have taken effect."
 
-function hash(users: ReadonlyArray<string>): string {
-  return createHash("sha256").update(JSON.stringify(users)).digest("hex")
+function hash(keys: ReadonlyArray<string>): string {
+  return createHash("sha256").update(JSON.stringify(keys)).digest("hex")
 }
 
-function seenOf(users: ReadonlyArray<string>): Seen {
-  return { count: users.length, hash: hash(users) }
+function seenOf(keys: ReadonlyArray<string>): Seen {
+  return { count: keys.length, hash: hash(keys) }
 }
 
 function isSeen(value: unknown): value is Seen {
@@ -276,15 +290,15 @@ function isCount(value: unknown): value is number {
 }
 
 /**
- * The lineage rule of §3.4 as data: the request extends what was delivered when
- * the first `seen.count` user messages hash to `seen.hash` and at least that many
- * are present. Anything else — an edit, a revert, a fork, a provider switch or a
- * host compaction — is a restart.
+ * The lineage rule of §3.4 as data: the request extends what was delivered when the
+ * first `seen.count` user-message keys hash to `seen.hash` and at least that many are
+ * present. Anything else — an edit, a revert, a fork, a provider switch, a host
+ * compaction, or the same text carrying a different image — is a restart.
  */
-function extendsDelivered(seen: Seen | undefined, users: ReadonlyArray<string>): boolean {
+function extendsDelivered(seen: Seen | undefined, keys: ReadonlyArray<string>): boolean {
   if (seen === undefined) return false
-  if (users.length < seen.count) return false
-  return hash(users.slice(0, seen.count)) === seen.hash
+  if (keys.length < seen.count) return false
+  return hash(keys.slice(0, seen.count)) === seen.hash
 }
 
 /** Why a request was refused before it could act; every one is a fail-closed path. */
@@ -479,7 +493,7 @@ export class Sessions {
     // reconstruct the marker's payload cannot be checked at all. That row keeps the
     // safe refusal, and the turn stops here: no child is spawned, and the input is
     // not silently dropped either. See `confirm` for the reconcilable case.
-    if (entry.unverified !== undefined && !extendsDelivered(entry.unverified.inflight, rendered.users)) {
+    if (entry.unverified !== undefined && !extendsDelivered(entry.unverified.inflight, rendered.keys)) {
       entry.stale = CANNOT_RESUME
     }
     if (entry.stale !== undefined) throw new Refused(entry.stale)
@@ -495,7 +509,7 @@ export class Sessions {
     // session may already hold, so that row keeps its own session and `confirm`
     // decides, after the replay, what was delivered.
     const unverified = entry.unverified !== undefined
-    const restart = !unverified && entry.vibeSessionId !== undefined && !extendsDelivered(entry.seen, rendered.users)
+    const restart = !unverified && entry.vibeSessionId !== undefined && !extendsDelivered(entry.seen, rendered.keys)
     const seedSession = !unverified && (entry.vibeSessionId === undefined || restart)
     const plan: Plan = {
       seedSession,
@@ -503,6 +517,7 @@ export class Sessions {
       seed: rendered.seed,
       all: rendered.users,
       images: rendered.userImages,
+      keys: rendered.keys,
     }
 
     let abandon = () => {}
@@ -808,7 +823,9 @@ export class Sessions {
       // seeded it, a later turn carries only its own, and a lineage restart starts from
       // a cleared count, so its seed carries the images still visible in the history
       // it re-sends — never one the host has already dropped from that history.
-      const images = !client.capabilities.image ? [] : plan.images.slice(delivered).flat()
+      const images = !client.capabilities.image
+        ? []
+        : plan.images.slice(delivered).flat().slice(0, MAX_IMAGES_PER_PROMPT)
       if (text.length === 0) {
         throw new Refused(
           "vibe-agent: this request adds no user message to the conversation, so nothing was sent to Vibe. If the " +
@@ -820,7 +837,7 @@ export class Sessions {
       // leaves a row that says so. A marker that cannot be written fails closed:
       // an admitted prompt whose arrival could not be recorded is exactly the
       // replay this guards against.
-      const delivering = seenOf(plan.all)
+      const delivering = seenOf(plan.keys)
       live.seen = delivering
       live.messages = entry.messages === undefined ? undefined : entry.messages + 1
       // Exactly what `mark` writes, so the in-memory reading and the durable one agree.
@@ -887,7 +904,7 @@ export class Sessions {
         entry.unverified = live.marker
       }
       const stored =
-        live.accepted === true ? await this.persist(entry, seenOf(plan.all), live.messages) : undefined
+        live.accepted === true ? await this.persist(entry, seenOf(plan.keys), live.messages) : undefined
       // A turn that settled for any reason still consumed what Vibe counted: the
       // next turn's delta starts where this one ended (§3.6).
       const cumulative = countsFromResponse(response?.usage) ?? live.usage
