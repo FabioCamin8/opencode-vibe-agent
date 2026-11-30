@@ -848,4 +848,129 @@ describe("the provider stream hand-off", () => {
       await h.dispose()
     }
   })
+
+  test("a detached turn the continuation never reaches fails its park closed at turn end, and the closed stream takes nothing more", async () => {
+    const h = harness(
+      {
+        turns: [
+          [
+            { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
+            { permission: { id: "c1" } },
+            { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
+            // The window in which the park is injected, then the turn ends on its
+            // own with the park still outstanding: no continuation is ever sent.
+            { afterMs: 400 },
+            { text: "a tail no open stream can carry" },
+          ],
+        ],
+      },
+      { hostTools: ["subagent"] },
+    )
+    await h.ready()
+    try {
+      register(h.dir, h.sessions)
+      const model = new VibeLanguageModel("test-model")
+      const head = headersFor(h)
+      const first = (await model.doStream({ prompt: userPrompt("delegate this"), headers: head })).stream
+      const delivered = await collect(first)
+      const call = toolCalls(delivered).find((part) => part.toolCallId.startsWith("host-"))
+      expect(call).toBeDefined()
+      expect(h.sessions.parkCount).toBe(1)
+      expect(finish(delivered)?.finishReason.unified).toBe("tool-calls")
+
+      // The detached turn ends with its park still injected. The park is failed
+      // closed there — the bridge answers the waiting tools/call instead of
+      // leaving it to Vibe's MCP bound — and leaves the registry.
+      await waitFor(() => (h.entries("mcp-result").length > 0 ? true : undefined))
+      const abandoned = mcpResult(h)
+      expect(abandoned.isError).toBe(true)
+      expect(abandoned.content[0]!.text).toContain("abandoned")
+      expect(abandoned.content[0]!.text).toContain("turn ended")
+      expect(
+        h.events.some((entry) => entry.event === "park.abandoned" && String(entry.data?.reason) === "turn ended"),
+      ).toBe(true)
+      expect(h.sessions.parkCount).toBe(0)
+      expect(h.events.some((entry) => entry.event === "turn.ended")).toBe(true)
+
+      // That completion reached the stream closed at the hand-off as nothing: no
+      // second close, no error part, no part after the finish, and no tail.
+      expect(parts(delivered, "finish")).toHaveLength(1)
+      expect(parts(delivered, "error")).toHaveLength(0)
+      expect(delivered[delivered.length - 1]?.type).toBe("finish")
+      expect(text(delivered)).not.toContain("a tail no open stream can carry")
+      expect(h.prompts()).toHaveLength(1)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a cancel landing in the hand-off window, after the close and before the rebind, fails the park closed", async () => {
+    const h = harness(
+      {
+        turns: [
+          [
+            { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
+            { permission: { id: "c1" } },
+            // Awaited, as Vibe's own bridged call blocks its turn, so the park is
+            // certainly injected by the time the stream closes at the hand-off.
+            { mcpCall: { tool: "subagent", input: SUBAGENT_INPUT } },
+            { text: "a tail behind the cancel" },
+          ],
+        ],
+      },
+      { hostTools: ["subagent"], cancelSettleMs: 300 },
+    )
+    await h.ready()
+    try {
+      register(h.dir, h.sessions)
+      const model = new VibeLanguageModel("test-model")
+      const head = headersFor(h)
+      const abort = new AbortController()
+      const first = (
+        await model.doStream({ prompt: userPrompt("delegate this"), headers: head, abortSignal: abort.signal })
+      ).stream
+      // Returns only once the hand-off closed the stream, so the abort below is
+      // strictly inside the window: closed stream, park injected, no rebind yet.
+      const delivered = await collect(first)
+      const call = toolCalls(delivered).find((part) => part.toolCallId.startsWith("host-"))
+      expect(call).toBeDefined()
+      expect(h.sessions.parkCount).toBe(1)
+      expect(finish(delivered)?.finishReason.unified).toBe("tool-calls")
+
+      // The cancel of the step that just ended. The stream it would have cancelled
+      // is closed, so only the request's own signal can carry it — and it must
+      // still reach the detached turn, or the park outlives every way to answer it.
+      abort.abort()
+      await waitFor(() => (h.entries("mcp-result").length > 0 ? true : undefined))
+      const abandoned = mcpResult(h)
+      expect(abandoned.isError).toBe(true)
+      expect(abandoned.content[0]!.text).toContain("abandoned")
+      expect(
+        h.events.some((entry) => entry.event === "park.abandoned" && String(entry.data?.reason).includes("aborted")),
+      ).toBe(true)
+      expect(h.sessions.parkCount).toBe(0)
+      expect(h.entries("cancel")).toHaveLength(1)
+
+      // The close the cancel provoked, and the turn's own end, never touched the
+      // already-closed stream.
+      expect(parts(delivered, "finish")).toHaveLength(1)
+      expect(parts(delivered, "error")).toHaveLength(0)
+      expect(text(delivered)).not.toContain("a tail behind the cancel")
+
+      // A continuation that arrives after the abandonment is discarded, never
+      // replayed, and no prompt is sent for it.
+      const late = (
+        await model.doStream({
+          prompt: continuation("delegate this", call!.toolCallId, { type: "text", value: "late native result" }),
+          headers: head,
+        })
+      ).stream
+      const lateParts = await collect(late)
+      expect(finish(lateParts)?.finishReason.raw).toBe("abandoned")
+      expect(h.prompts()).toHaveLength(1)
+      expect(h.entries("mcp-result")).toHaveLength(1)
+    } finally {
+      await h.dispose()
+    }
+  })
 })
