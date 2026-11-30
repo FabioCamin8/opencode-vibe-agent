@@ -192,6 +192,47 @@ describe("delivery accounting", () => {
     expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
     await h.dispose()
   })
+
+  test("a turn Vibe still calls running is cancelled and the same prompt sent once more", async () => {
+    // A child killed mid-turn leaves Vibe's own turn running, and the session it is
+    // reopened in keeps reporting it as active. Nothing of the refused prompt was
+    // admitted — the runtime raises before its turn starts — so the same text can be
+    // sent again without duplicating a user message.
+    const h = harness(
+      {
+        turns: [
+          [{ text: "a" }],
+          [{ failPrompt: "A turn is already running", failCode: -32603 }],
+          [{ text: "b" }],
+        ],
+        silent: true,
+      },
+      { storage: new MemoryStorage() },
+    )
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    const second = await h.settle({ prompt: conversation("one", "two") })
+    // The refused prompt is retried instead of being handed to the user as a failure.
+    expect(text(second.parts)).toBe("b")
+    expect(second.error).toBeUndefined()
+
+    // The abandoned turn is cancelled before the retry, and the retry is the same
+    // request: no new prompt text, no second attempt.
+    expect(h.entries("cancel")).toHaveLength(1)
+    expect(h.prompts()).toHaveLength(3)
+    expect(h.prompts()[2]).toBe(h.prompts()[1])
+    expect(h.prompts()[2]).toContain("two")
+    expect(h.events.filter((event) => event.event === "turn.orphaned")).toHaveLength(1)
+
+    // The retried prompt was taken, so the turn counts as delivered: the session is
+    // continued rather than reopened and refused against a replay.
+    const third = await driveTurn(h.sessions, { prompt: conversation("one", "two", "three") })
+    expect(third.length).toBeGreaterThan(0)
+    expect(h.prompts()).toHaveLength(4)
+    expect(h.prompts()[3]).toContain("three")
+    expect(h.prompts()[3]).not.toContain("two")
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(0)
+    await h.dispose()
+  })
 })
 
 describe("A6 persistence", () => {

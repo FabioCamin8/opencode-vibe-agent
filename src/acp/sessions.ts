@@ -859,7 +859,7 @@ export class Sessions {
         throw error
       }
       live.prompting = true
-      const pending = client.prompt(opened.sessionId, content(text, images))
+      const pending = this.dispatch(client, entry, opened.sessionId, content(text, images), live)
       // Dispatched from here on: the prompt is out, but only Vibe's evidence — or its
       // answer — establishes that it was taken, which is what the record follows.
       live.delivered = true
@@ -927,6 +927,37 @@ export class Sessions {
     this.note("turn.ended", { sessionID: entry.sessionID, fenced: live.fenced.value })
     if (live.fenced.value) return
     if (failure !== undefined) throw failure
+  }
+
+  /**
+   * Sends this turn's prompt, and recovers the one refusal that would otherwise wedge
+   * the session for good (§3.1). A child killed mid-turn leaves Vibe's own turn
+   * running, and the session it is reopened in still reports that turn as active, so
+   * every later prompt is refused with the same stale-turn message. Nothing of such a
+   * prompt was admitted — Vibe raises before its turn starts — so cancelling the turn
+   * nobody is waiting for and sending the identical prompt once is safe, and cannot
+   * duplicate a user message. Exactly one retry: a second refusal is the user's to see.
+   */
+  private async dispatch(
+    client: AcpClient,
+    entry: Entry,
+    sessionId: string,
+    prompt: ReadonlyArray<Record<string, unknown>>,
+    live: Live,
+  ): Promise<PromptResponse> {
+    try {
+      return await client.prompt(sessionId, prompt)
+    } catch (error) {
+      // A fenced turn is already being torn down, so its prompt is not resent; any
+      // other refusal is what the user has to read.
+      if (live.fenced.value || !turnStillRunning(error)) throw error
+      this.note("turn.orphaned", { sessionID: entry.sessionID })
+      await client.cancel(sessionId)
+      // A stop that landed while the stale turn was being retired fences this turn,
+      // so it is not answered with a prompt the user already asked to abandon.
+      if (live.fenced.value) throw error
+      return await client.prompt(sessionId, prompt)
+    }
   }
 
   // -------------------------------------------------------------- connection
@@ -1636,6 +1667,18 @@ const PRE_ADMISSION = new Set([-32600, -32601, -32602])
 function refusedBeforeAdmission(error: unknown): boolean {
   const code = (error as { readonly code?: unknown } | undefined)?.code
   return typeof code === "number" && PRE_ADMISSION.has(code)
+}
+
+/**
+ * Whether Vibe refused the prompt because it still believes a turn is running — the
+ * turn a crashed child cut off (§3.1). This refusal has no code of its own: it is the
+ * runtime's own `RuntimeError` reaching the client as an internal error
+ * (`vibe/app_server/session.py:358`, `vibe/acp/agent.py:884-894`), so it is recognised
+ * by its message and by nothing else.
+ */
+function turnStillRunning(error: unknown): boolean {
+  const message = (error as { readonly message?: unknown } | undefined)?.message
+  return typeof message === "string" && /a turn is already running/i.test(message)
 }
 
 /** Whether a path is an existing directory; the session cwd must be one. */

@@ -471,6 +471,11 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   are not guaranteed, and a prompt with an unknown outcome is never resubmitted.
 - **A crashed child is retired, not inherited.** If `vibe-acp` exits on its own mid-turn, the plugin terminates what is
   left in its containment — descendants included — and the turn fails; it is not retried.
+- **A session reopened on a turn Vibe still calls running is recovered, once.** A crash can leave Vibe's own turn
+  active, and `session/load` reopens the session with it still reported as running, so the next prompt is refused with
+  "A turn is already running" and every later one would be too. Nothing of that prompt was admitted, so the plugin
+  cancels the abandoned turn and sends the identical prompt once more. The session then continues where it was instead
+  of being wedged. A second refusal is reported to you unchanged.
 - **On Windows a model may pass Git Bash paths to file tools.** Vibe's shell there is Git Bash, and a model sometimes
   writes `/c/Users/...` into `write_file` or `edit`. Vibe resolves that outside the workspace and asks for an
   outside-directory scope, which reaches OpenCode as `external_directory` on `C:/c/Users/...`. Deny it: approving would
@@ -484,7 +489,8 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 ### Diagnostics
 
 Set `VIBE_AGENT_DEBUG=1` in the OpenCode process environment to print one line per lifecycle event to stderr
-(`child.started`, `session.created|loaded|reused`, `permission.answered`, `turn.fenced`, `session.retired`, ...). The
+(`child.started`, `session.created|loaded|reused`, `permission.answered`, `turn.fenced`, `turn.orphaned`,
+`session.retired`, ...). The
 lines carry session ids, tool names, outcomes and reasons, never prompt, file or credential content. Start the server
 with `--print-logs` to see them.
 
