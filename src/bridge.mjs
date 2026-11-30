@@ -17,7 +17,8 @@
 //                     { kind: "call", rpcId, tool, input }
 //                     { kind: "cancel", rpcId }        (Vibe's notifications/cancelled)
 //   plugin -> bridge: { kind: "result", rpcId, ok, isError?, content: [{ type: "text", text }] }
-//                     (an `ok: false` is answered with `isError: true` even if the peer omits it)
+//                     (only an explicit `ok: true` is a success: a frame that omits
+//                      `ok`, or carries it as a non-boolean, is answered as a refusal)
 //
 // Usage: node bridge.mjs --socket=<pipe> --token=<generation> --session=<opencodeSessionID>
 

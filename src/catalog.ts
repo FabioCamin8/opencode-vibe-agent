@@ -108,7 +108,7 @@ export async function discover(input: DiscoverInput): Promise<Discovery> {
       failure,
       new DiscoveryRefused(
         `vibe-agent: the discovery scratch directory could not be removed (${describe(removal)}), so it is left ` +
-          "in place. The catalogue it produced is withheld.",
+          "in place.",
       ),
     )
   }
