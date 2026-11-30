@@ -3,9 +3,29 @@ name: CI
 # Verification only. Publishing lives in publish-npm.yml and runs by manual dispatch.
 
 on:
+  # A change that cannot reach the gate does not run the gate. Prose and packaging
+  # metadata only — anything that can affect typecheck or tests (source, tests,
+  # fixtures, tsconfig, package.json, the lockfile, workflows) still runs it.
+  #
+  # If "Verify" is ever made a required status check, a docs-only pull request stays
+  # "Expected" and cannot merge: drop the filters for pull_request when that happens.
   push:
     branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "**/*.txt"
+      - "LICENSE"
+      - "NOTICE"
+      - ".gitignore"
+      - ".editorconfig"
   pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - "**/*.txt"
+      - "LICENSE"
+      - "NOTICE"
+      - ".gitignore"
+      - ".editorconfig"
   workflow_dispatch:
 
 permissions:
