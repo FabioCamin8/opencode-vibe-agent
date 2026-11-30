@@ -158,7 +158,12 @@ describe.skipIf(WINDOWS)("the POSIX process group", () => {
     expect(alive(grandchild)).toBe(true)
     const teardown = await stop(spawned.child, 50)
     expect(teardown.confirmed).toBe(true)
-    expect(alive(grandchild)).toBe(false)
+    // `confirmed` means the group was signalled, not that the kernel has finished with
+    // it: a killed member stays visible until it is reaped, and the parent it was
+    // reparented to decides when that happens. Sampling the instant after the kill reads
+    // that timing, not the contention, so the check waits for the pid to disappear
+    // within a bound instead — and still fails if the group was never signalled.
+    expect(await waitFor(() => (alive(grandchild) ? undefined : true))).toBe(true)
   })
 })
 
