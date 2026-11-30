@@ -18,8 +18,12 @@ import { join } from "node:path"
 
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart, LanguageModelV3ToolResultOutput } from "@ai-sdk/provider"
 
-import { BRIDGE_SERVER, STORAGE_SESSION } from "../src/config.ts"
+import { AGENT_HEADER, BRIDGE_SERVER, KIND_HEADER, ROUTE_HEADER, SESSION_HEADER, STORAGE_SESSION } from "../src/config.ts"
 import { bridgeBinaryOption, hostToolsOption } from "../src/plugin.ts"
+
+import { VibeLanguageModel } from "../src/model/language-model.ts"
+
+import { register } from "../src/runtime/router.ts"
 
 import {
   conversation,
@@ -770,3 +774,78 @@ function continuation2(
     { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "subagent", output }] },
   ]
 }
+
+describe("the provider stream hand-off", () => {
+  /** Reads one provider stream to its end, the way the host consumes it. */
+  async function collect(stream: ReadableStream<LanguageModelV3StreamPart>): Promise<LanguageModelV3StreamPart[]> {
+    const list: LanguageModelV3StreamPart[] = []
+    const reader = stream.getReader()
+    for (;;) {
+      const next = await reader.read()
+      if (next.done) return list
+      list.push(next.value)
+    }
+  }
+
+  /** The headers the `model.request` hook wrote, routed to this harness's runtime. */
+  function headersFor(h: Harness): Record<string, string> {
+    return {
+      [SESSION_HEADER]: "session-1",
+      [KIND_HEADER]: "primary",
+      [AGENT_HEADER]: "build",
+      [ROUTE_HEADER]: h.dir,
+    }
+  }
+
+  test("the injecting request's stream closes while the park is still injected; the continuation request finishes the turn", async () => {
+    const h = harness({ turns: [DELEGATE_TURN] }, { hostTools: ["subagent"] })
+    await h.ready()
+    try {
+      register(h.dir, h.sessions)
+      const model = new VibeLanguageModel("test-model")
+      const head = headersFor(h)
+      const first = (await model.doStream({ prompt: userPrompt("delegate this"), headers: head })).stream
+      // Red before the hand-off: the stream was welded to the whole ACP turn, so
+      // it cannot complete while the park is still injected — the turn waits on
+      // the park, the park on the continuation, the continuation on this very
+      // stream closing.
+      const closed = await Promise.race([
+        collect(first).then((list) => ({ list, closed: true as const })),
+        new Promise<{ list: undefined; closed: false }>((resolve) =>
+          setTimeout(() => resolve({ list: undefined, closed: false }), 5_000),
+        ),
+      ])
+      expect(closed.closed).toBe(true)
+      const firstParts = closed.list ?? []
+      // The stream ended with the injected host call and a `tool-calls` finish
+      // while the park is still injected: the turn keeps running, detached.
+      expect(h.sessions.parkCount).toBe(1)
+      const call = toolCalls(firstParts).find((part) => part.toolCallId.startsWith("host-"))
+      expect(call?.providerExecuted).toBeUndefined()
+      expect(finish(firstParts)?.finishReason.unified).toBe("tool-calls")
+      // The rest of the turn is not in the closed stream.
+      expect(text(firstParts)).not.toContain("delegated")
+
+      // The continuation request carries the native result; its own stream is
+      // what the rest of the turn — and its real finish — lands in.
+      const second = (
+        await model.doStream({
+          prompt: continuation("delegate this", call!.toolCallId, {
+            type: "text",
+            value: "child ses_123 is working in the background",
+          }),
+          headers: head,
+        })
+      ).stream
+      const rest = await collect(second)
+      expect(h.sessions.parkCount).toBe(0)
+      expect(mcpResult(h).content[0]!.text).toContain("ses_123")
+      expect(h.events.some((entry) => entry.event === "park.resolved")).toBe(true)
+      expect(text(rest)).toContain("delegated")
+      expect(finish(rest)?.finishReason.unified).toBe("stop")
+      expect(h.prompts()).toHaveLength(1)
+    } finally {
+      await h.dispose()
+    }
+  })
+})

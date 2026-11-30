@@ -78,6 +78,18 @@ export class VibeLanguageModel implements LanguageModelV3 {
       start: (start) => {
         start.enqueue({ type: "stream-start", warnings: [] })
         const convert = converter()
+        // The one stream hand-off: a parked bridged call ends this request's
+        // stream at once, at its `tool-calls` finish — the only finish reason
+        // the park injects, `finishReason` never maps to it — so the host ends
+        // the step and issues the continuation. The turn itself keeps running:
+        // its later emissions are dropped here until `continueTurn` rebinds the
+        // turn's sink to the continuation request's stream, and its completion
+        // closes the stream only while this one is still open.
+        const close = () => {
+          if (controller.closed) return
+          controller.closed = true
+          start.close()
+        }
         const input: RunInput = {
           sessionID: headers[SESSION_HEADER]!,
           agent: headers[AGENT_HEADER]!,
@@ -89,18 +101,19 @@ export class VibeLanguageModel implements LanguageModelV3 {
           signal,
           ...(settings.wakes === undefined ? {} : { wakes: settings.wakes }),
           emit: (event) => {
-            if (controller.cancelled) return
+            if (controller.cancelled || controller.closed) return
             for (const part of convert(event)) start.enqueue(part)
+            if (event.type === "finish" && event.reason === "tool-calls") close()
           },
         }
         controller.task = sessions.run(input).then(
           () => {
-            if (!controller.cancelled) start.close()
+            if (!controller.cancelled) close()
           },
           (error) => {
-            if (controller.cancelled) return
+            if (controller.cancelled || controller.closed) return
             start.enqueue({ type: "error", error })
-            start.close()
+            close()
           },
         )
       },
@@ -171,6 +184,8 @@ export function providerOptions(value: unknown): { thinking?: string; mode?: str
 
 class StreamController {
   cancelled = false
+  /** Set once the stream has been closed, so a late close never throws. */
+  closed = false
   task: Promise<void> = Promise.resolve()
 }
 
