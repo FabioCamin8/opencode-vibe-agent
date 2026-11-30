@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] — 2026-11-30
+
+### Fixed
+
+- A session whose turn a crash cut no longer stays wedged. Vibe reopens the session with the crashed turn still
+  reported as running, and refused every later prompt with "A turn is already running"; the plugin now cancels that
+  abandoned turn and sends the identical prompt once more, so the session continues where it was. Nothing of the
+  refused prompt had been admitted, so no user message is duplicated. A turn the user fenced is never resent, and a
+  second refusal is reported unchanged.
+- README: the `turn.orphaned` diagnostic event, and what the recovery does and does not carry.
+
 ## [0.1.0] — 2026-11-29
 
 First public release.
@@ -58,4 +69,5 @@ First public release.
 - The provider serves primary requests only, and OpenCode's provider interface carries one `tokens` object, so
   accumulated input cannot be reported beside context occupancy.
 
+[0.1.1]: https://github.com/PVLPM/opencode-vibe-agent/releases/tag/v0.1.1
 [0.1.0]: https://github.com/PVLPM/opencode-vibe-agent/releases/tag/v0.1.0
