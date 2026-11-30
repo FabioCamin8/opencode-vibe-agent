@@ -43,7 +43,7 @@ import type { BridgeOptions } from "./acp/bridge.ts"
 import { discover, strongest, type CatalogModel } from "./catalog.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { readLimits } from "./model/limits.ts"
-import { locate, locateNode } from "./runtime/locate.ts"
+import { canonicalPath, locate, locateNode } from "./runtime/locate.ts"
 import { register, retire } from "./runtime/router.ts"
 
 const PROVIDER = Provider.ID.make(PROVIDER_ID)
@@ -98,8 +98,7 @@ export default Plugin.define({
       const hostTools = hostToolsOption(options.hostTools)
       let bridge: BridgeOptions | undefined
       if (hostTools !== undefined) {
-        const bridgeBinary =
-          stringOption(options.bridgeBinary) ?? locateNode({ env }) ?? (process.versions.bun ? process.execPath : undefined)
+        const bridgeBinary = bridgeBinaryOption(options.bridgeBinary, env)
         if (bridgeBinary === undefined) {
           throw new Error(
             "vibe-agent: `hostTools` needs a JavaScript runtime to run the private bridge; " +
@@ -435,4 +434,25 @@ export function hostToolsOption(value: unknown): string[] | undefined {
     )
   }
   return tools
+}
+
+/**
+ * The `bridgeBinary` plugin option (ARCHITECTURE §4.6): absent means `node` on
+ * `PATH`. An explicit value goes through the same `canonicalPath` check as
+ * `binary` — a relative or nonexistent path fails this activation loudly, not a
+ * spawn deep in a session. The running process's own executable is never a
+ * candidate: in a packaged host it is the host binary and cannot run a script.
+ */
+export function bridgeBinaryOption(value: unknown, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const explicit = stringOption(value)
+  if (explicit === undefined) return locateNode({ env })
+  const resolved = canonicalPath(explicit)
+  if (resolved === undefined) {
+    throw new Error(
+      `vibe-agent: the \`bridgeBinary\` plugin option ${JSON.stringify(explicit)} is not an absolute path to an ` +
+        "existing file, so activation is refused; point it at a JavaScript runtime (for example node), or leave " +
+        "it unset to use `node` on PATH",
+    )
+  }
+  return resolved
 }

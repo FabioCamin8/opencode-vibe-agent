@@ -10,10 +10,16 @@
 
 import { describe, expect, test } from "bun:test"
 
-import type { LanguageModelV3Prompt, LanguageModelV3ToolResultOutput } from "@ai-sdk/provider"
+import { realpathSync } from "node:fs"
+
+import { tmpdir } from "node:os"
+
+import { join } from "node:path"
+
+import type { LanguageModelV3Prompt, LanguageModelV3StreamPart, LanguageModelV3ToolResultOutput } from "@ai-sdk/provider"
 
 import { BRIDGE_SERVER, STORAGE_SESSION } from "../src/config.ts"
-import { hostToolsOption } from "../src/plugin.ts"
+import { bridgeBinaryOption, hostToolsOption } from "../src/plugin.ts"
 
 import {
   conversation,
@@ -21,6 +27,7 @@ import {
   harness,
   MemoryPermissionWatch,
   MemoryStorage,
+  parts,
   text,
   toolCalls,
   userPrompt,
@@ -71,6 +78,16 @@ function injected(turn: { parts: readonly { type: string; toolCallId?: string }[
   return turn.parts.find((part) => part.type === "tool-call" && part.toolCallId?.startsWith("host-"))
 }
 
+/** How many host tool-calls a turn has injected so far. */
+function hostCallCount(turn: { parts: readonly LanguageModelV3StreamPart[] }): number {
+  return turn.parts.filter((part) => part.type === "tool-call" && part.toolCallId.startsWith("host-")).length
+}
+
+/** How many parks the plugin has injected, as its own notes recorded them. */
+function parkInjected(h: Harness): number {
+  return h.events.filter((entry) => entry.event === "park.injected").length
+}
+
 /** Waits for the park to be injected into a live turn. */
 async function parked(turn: { parts: Array<{ type: string; toolCallId?: string }> }): Promise<string> {
   await waitFor(() => (injected(turn) ? (injected(turn)!.toolCallId as string) : undefined))
@@ -98,6 +115,20 @@ describe("the hostTools option", () => {
     expect(() => hostToolsOption(["shell"])).toThrow(/unknown `hostTools`.*"shell"/)
     expect(() => hostToolsOption("subagent")).toThrow(/must be an array/)
     expect(() => hostToolsOption([42])).toThrow(/non-empty string/)
+  })
+})
+
+describe("the bridgeBinary option", () => {
+  test("an explicit value must be an absolute path to an existing file, and the running process is never a fallback", () => {
+    const env = { PATH: "" }
+    // Absent: `node` on PATH, and nothing else — never this process's own executable.
+    expect(bridgeBinaryOption(undefined, env)).toBeUndefined()
+    expect(bridgeBinaryOption(null, env)).toBeUndefined()
+    // Relative or nonexistent: refused at activation, not at spawn time deep in a session.
+    expect(() => bridgeBinaryOption("node", env)).toThrow(/bridgeBinary.*not an absolute path/)
+    expect(() => bridgeBinaryOption(join(tmpdir(), "vibe-agent-no-such-runtime"), env)).toThrow(/not an absolute path/)
+    // A real absolute file is accepted, canonicalised exactly like `binary`.
+    expect(bridgeBinaryOption(process.execPath, env)).toBe(realpathSync(process.execPath))
   })
 })
 
@@ -357,18 +388,113 @@ describe("a parked bridged call", () => {
     expect(mcpResult(h, 1).content[0]!.text).toContain("B result")
     await h.dispose()
   })
+
+  test("a resolved park is forgotten: a follow-up that replays the history still reaches Vibe", async () => {
+    const h = harness({ turns: [DELEGATE_TURN, [{ text: "next answer" }]] }, { hostTools: ["subagent"] })
+    await h.ready()
+    const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
+    const toolCallId = await parked(turn1)
+    await h.settle({
+      prompt: continuation("delegate this", toolCallId, { type: "text", value: "child ses_123 is working" }),
+    })
+    await turn1.done
+
+    // The host keeps the injected call and its native result in session history, so
+    // every later request replays them; the last message being the new user message
+    // is what makes this a new prompt, not a continuation of the retired park.
+    const followUp = await h.settle({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "delegate this" }] },
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId, toolName: "subagent", input: SUBAGENT_INPUT }],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId,
+              toolName: "subagent",
+              output: { type: "text", value: "child ses_123 is working" },
+            },
+          ],
+        },
+        { role: "user", content: [{ type: "text", text: "what next" }] },
+      ],
+    })
+    expect(followUp.error).toBeUndefined()
+    expect(h.prompts()).toHaveLength(2)
+    expect(h.prompts()[1]).toContain("what next")
+    expect(h.sessions.parkCount).toBe(0)
+    await h.dispose()
+  })
+
+  test("an abandoned park leaves the registry, so retained parks stay bounded", async () => {
+    const h = harness({ turns: [DELEGATE_TURN] }, { hostTools: ["subagent"], cancelSettleMs: 300 })
+    await h.ready()
+    const abort = new AbortController()
+    const turn1 = h.driveLive({ prompt: userPrompt("go"), signal: abort.signal })
+    await parked(turn1)
+    expect(h.sessions.parkCount).toBe(1)
+    abort.abort()
+    await turn1.done
+    await waitFor(() => (h.entries("mcp-result").length > 0 ? true : undefined))
+    expect(h.sessions.parkCount).toBe(0)
+    await h.dispose()
+  })
+
+  test("a second bridged call in the same live turn is refused with an isError result, not injected", async () => {
+    const h = harness(
+      {
+        turns: [
+          [
+            { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
+            { permission: { id: "c1" } },
+            { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
+            { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
+            { afterMs: 1_000 },
+            { text: "done" },
+          ],
+        ],
+      },
+      { hostTools: ["subagent"] },
+    )
+    await h.ready()
+    const turn1 = h.driveLive({ prompt: userPrompt("go") })
+    const toolCallId = await parked(turn1)
+    // Green: the second call is refused as an MCP result. Red: it is parked as well.
+    await waitFor(() => (h.entries("mcp-result").length > 0 || parkInjected(h) > 1 ? true : undefined))
+    expect(parkInjected(h)).toBe(1)
+    expect(hostCallCount(turn1)).toBe(1)
+    expect(parts(turn1.parts, "finish")).toHaveLength(1)
+    const refused = mcpResult(h)
+    expect(refused.isError).toBe(true)
+    expect(refused.content[0]!.text).toContain("already parked")
+    expect(h.sessions.parkCount).toBe(1)
+    // The first park still resolves normally on its continuation.
+    await h.settle({
+      prompt: continuation("go", toolCallId, { type: "text", value: "child ses_9 is working" }),
+    })
+    await turn1.done
+    expect(mcpResult(h, 1).content[0]!.text).toContain("ses_9")
+    expect(h.sessions.parkCount).toBe(0)
+    await h.dispose()
+  })
 })
 
 describe("the wake ledger", () => {
   test("two rounds of the same child, distinct notification ids, are both delivered", async () => {
     const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] }, { hostTools: ["subagent"] })
     await h.ready()
-    await h.drive({ prompt: userPrompt(wakeBlock("round one")), wakes: ["msg_round1"] })
-    // Same child session and state, a new id: the second round still delivers.
-    await h.drive({ prompt: conversation(wakeBlock("round one"), wakeBlock("round two")), wakes: ["msg_round2"] })
+    const round = wakeBlock("the same round")
+    await h.drive({ prompt: userPrompt(round), wakes: ["msg_round1"] })
+    // Identical content, a new id: content is never the identity, so the second
+    // round still delivers even though its text is byte-identical to the first.
+    await h.drive({ prompt: conversation(round, round), wakes: ["msg_round2"] })
     expect(h.prompts()).toHaveLength(2)
-    expect(h.prompts()[0]).toContain("round one")
-    expect(h.prompts()[1]).toContain("round two")
+    expect(h.prompts()[0]).toContain("the same round")
+    expect(h.prompts()[1]).toContain("the same round")
     const row = h.storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[] }
     expect(row.wakes).toEqual(["msg_round1", "msg_round2"])
     await h.dispose()

@@ -27,7 +27,7 @@ const EXE = process.platform === "win32" ? "vibe-acp.exe" : "vibe-acp"
  * automatic choice must not depend on the working directory or on a link an
  * unprivileged writer can replace (Paladin H3).
  */
-function canonical(path: string): string | undefined {
+export function canonicalPath(path: string): string | undefined {
   if (!isAbsolute(path)) return undefined
   try {
     if (!statSync(path).isFile()) return undefined
@@ -46,7 +46,7 @@ function fromPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | u
     // child's: it is never trusted for an automatic choice.
     if (!directory || !isAbsolute(directory)) continue
     for (const name of platform === "win32" ? [EXE, "vibe-acp"] : ["vibe-acp"]) {
-      const candidate = canonical(join(directory, name))
+      const candidate = canonicalPath(join(directory, name))
       if (candidate) return candidate
     }
   }
@@ -77,7 +77,7 @@ function fromT3Tools(home: string, platform: NodeJS.Platform): string | undefine
     // Newest install first; the platform directory name is not ours to predict.
     for (const candidatePlatform of platforms) {
       for (const name of platform === "win32" ? [EXE, "vibe-acp"] : ["vibe-acp"]) {
-        const candidate = canonical(join(versionDir, candidatePlatform, name))
+        const candidate = canonicalPath(join(versionDir, candidatePlatform, name))
         if (candidate) return candidate
       }
     }
@@ -95,7 +95,7 @@ function fromUv(home: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform)
   for (const directory of directories) {
     if (!isAbsolute(directory)) continue
     for (const name of names) {
-      const candidate = canonical(join(directory, name))
+      const candidate = canonicalPath(join(directory, name))
       if (candidate) return candidate
     }
   }
@@ -122,9 +122,9 @@ export function locate(options: LocateOptions = {}): string | undefined {
 
   // An explicit absolute path is the operator's own choice; a relative one is
   // refused because it would resolve against an unrelated working directory.
-  if (options.binary) return canonical(options.binary)
+  if (options.binary) return canonicalPath(options.binary)
   const configured = env.VIBE_ACP_PATH
-  if (configured) return canonical(configured)
+  if (configured) return canonicalPath(configured)
   return fromPath(env, platform) ?? fromT3Tools(home, platform) ?? fromUv(home, env, platform)
 }
 
@@ -146,7 +146,7 @@ export function locateNode(options: LocateOptions = {}): string | undefined {
     // child's: it is never trusted for an automatic choice.
     if (!directory || !isAbsolute(directory)) continue
     for (const name of names) {
-      const candidate = canonical(join(directory, name))
+      const candidate = canonicalPath(join(directory, name))
       if (candidate) return candidate
     }
   }

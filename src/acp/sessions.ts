@@ -547,6 +547,15 @@ export class Sessions {
     return this.bridge ? this.bridge.start() : Promise.resolve()
   }
 
+  /**
+   * How many parks are retained. A park leaves the registry when its
+   * continuation resolves it or when it is abandoned, so this is the number of
+   * injected parks — never a growing pile of retired ones.
+   */
+  get parkCount(): number {
+    return this.parks.size
+  }
+
   /** Runs one request; a non-primary kind is refused with its setting (§3.3). */
   async run(input: RunInput): Promise<void> {
     if (input.kind !== "primary") {
@@ -560,9 +569,14 @@ export class Sessions {
     // A request that carries the native result of a parked bridged call is a
     // continuation of the running turn: it resolves inside that turn and never
     // re-enters the serialised queue, which the running turn still holds (§4.6).
+    // Only the request's *last* message can make it one — the host replays the
+    // injected call and its result in every later request, so matching anywhere
+    // else would route a plain follow-up to a retired park and swallow it.
     if (this.bridge !== undefined) {
       const parks = this.parksToResolve(input.sessionID, input.prompt)
       if (parks.length > 0) return this.continueTurn(input, parks)
+      const late = hostResultIds(input.prompt)
+      if (late.length > 0) return this.discardLate(input, late)
     }
     this.note("turn.queued", { sessionID: input.sessionID })
     return this.serialised(input.sessionID, () => this.turn(input))
@@ -1738,6 +1752,26 @@ export class Sessions {
       this.note("park.refused", { sessionID, tool: call.tool, reason: "no live turn" })
       return
     }
+    // One injected host call per live turn: a second park would be emitted after
+    // the first finish, a stream shape the host is not promised to consume, so
+    // the second call may never execute and its park would linger. Fail closed.
+    const parkedNow = [...this.parks.values()].find(
+      (park) => park.sessionID === sessionID && park.state === "injected",
+    )
+    if (parkedNow !== undefined) {
+      transport.reply(call.rpcId, {
+        ok: false,
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: `vibe-agent: a bridged call is already parked in this turn (${parkedNow.toolCallId}), and only one injected host call is served per turn, so this call was refused and nothing ran.`,
+          },
+        ],
+      })
+      this.note("park.refused", { sessionID, tool: call.tool, reason: "one park per live turn" })
+      return
+    }
     const agent = host.resourceField === undefined ? undefined : valueOf(call.input, host.resourceField)
     const park: Park = {
       key: `${sessionID}|${call.rpcId}`,
@@ -1781,6 +1815,9 @@ export class Sessions {
     if (park.state !== "injected") return
     park.state = "failed"
     park.failure = reason
+    // The park leaves the registry when it leaves the injected state, resolved
+    // or failed, so the map never grows without bound.
+    this.parks.delete(park.key)
     const message =
       text ??
       `vibe-agent: the bridged call \`${park.tool}\` (${park.toolCallId}) was abandoned (${reason}); its native execution is aborted with the step and any late result is discarded. Nothing may have run.`
@@ -1850,21 +1887,36 @@ export class Sessions {
   }
 
   /**
-   * The parks of one session that this request's tool results answer: a
-   * continuation is a request whose `role: "tool"` parts name a parked call's
-   * injected id. Matched by toolCallId only — never by child session, state or
-   * text.
+   * The parks of one session that this request answers: a continuation is a
+   * request whose **last** message is the `role: "tool"` message carrying a
+   * parked call's injected id. Only the last message counts — the host keeps
+   * the injected call and its result in session history and replays them in
+   * every later request, so a tool result anywhere else is history, not a
+   * continuation. Matched by toolCallId only — never by child session, state
+   * or text.
    */
   private parksToResolve(sessionID: string, prompt: LanguageModelV3Prompt): Park[] {
+    const last = prompt[prompt.length - 1]
+    if (last === undefined || last.role !== "tool") return []
     const ids = new Set<string>()
-    for (const message of prompt) {
-      if (message.role !== "tool") continue
-      for (const part of message.content) {
-        if (part.type === "tool-result") ids.add(part.toolCallId)
-      }
+    for (const part of last.content) {
+      if (part.type === "tool-result") ids.add(part.toolCallId)
     }
     if (ids.size === 0) return []
     return [...this.parks.values()].filter((park) => park.sessionID === sessionID && ids.has(park.toolCallId))
+  }
+
+  /**
+   * A request whose last message answers an injected host call that is no
+   * longer parked — its park was resolved or abandoned before this request
+   * arrived. The result is late: it is discarded, never replayed, and no
+   * prompt is sent for it.
+   */
+  private discardLate(input: RunInput, ids: ReadonlyArray<string>): void {
+    for (const toolCallId of ids) {
+      this.note("park.late_result", { sessionID: input.sessionID, toolCallId, state: "retired" })
+    }
+    input.emit({ type: "finish", reason: "stop", raw: "abandoned" })
   }
 
   /**
@@ -1873,8 +1925,9 @@ export class Sessions {
    * the turn ends — inside the turn, never through the serialised queue, which
    * the running turn still holds (§4.6, §3.1). No prompt is sent: Vibe's turn
    * is still inside the original `session/prompt`, waiting on the bridged call
-   * this result answers. A late result for a park that was already failed or
-   * resolved is discarded, never replayed.
+   * this result answers. A resolved or late park leaves the registry here, so
+   * the map holds only injected parks; a late result for a park that was
+   * already failed or resolved is discarded, never replayed.
    */
   private async continueTurn(input: RunInput, parks: Park[]): Promise<void> {
     const entry = this.entries.get(input.sessionID)
@@ -1890,6 +1943,7 @@ export class Sessions {
         // results are late and are discarded.
         for (const park of parks) {
           this.note("park.late_result", { sessionID: park.sessionID, toolCallId: park.toolCallId, state: park.state })
+          this.parks.delete(park.key)
         }
         input.emit({ type: "finish", reason: "stop", raw: "abandoned" })
         return
@@ -1898,9 +1952,11 @@ export class Sessions {
         const result = toolResultOf(input.prompt, park.toolCallId)
         if (park.state !== "injected" || result === undefined) {
           this.note("park.late_result", { sessionID: park.sessionID, toolCallId: park.toolCallId, state: park.state })
+          this.parks.delete(park.key)
           continue
         }
         park.state = "resolved"
+        this.parks.delete(park.key)
         // The native result crosses the MCP boundary as a result — `isError`
         // for a deny or decline, so Vibe keeps the text — never a JSON-RPC error.
         park.transport.reply(park.rpcId, {
@@ -2201,6 +2257,22 @@ function sameResources(left: ReadonlyArray<string> | undefined, right: ReadonlyA
 /** Whether a stored value is an array of strings. */
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((entry) => typeof entry === "string")
+}
+
+/**
+ * The injected host-call ids a request's last message answers, parked or not.
+ * Only the last message counts (see `parksToResolve`), and the `host-` prefix
+ * is the id the injected host-call part carries, so a tool result for one is a
+ * bridged round's own message even after its park has left the registry.
+ */
+function hostResultIds(prompt: LanguageModelV3Prompt): string[] {
+  const last = prompt[prompt.length - 1]
+  if (last === undefined || last.role !== "tool") return []
+  const ids: string[] = []
+  for (const part of last.content) {
+    if (part.type === "tool-result" && /^host-\d+$/.test(part.toolCallId)) ids.push(part.toolCallId)
+  }
+  return ids
 }
 
 /**

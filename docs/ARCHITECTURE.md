@@ -177,7 +177,10 @@ the §3.1 arithmetic by exactly one. Identity is the `notificationID` alone: nev
 so repeat rounds of the same child and several notifications arriving together each deliver as their own message.
 Committed ids are persisted in the session row (and inside the in-flight marker, so a proven §3.1 recovery commits
 them); a request carrying an already-committed id is refused rather than replayed, and delivery is idempotent across
-reloads. Nothing is deduplicated by content.
+reloads. Nothing is deduplicated by content. The pending set itself is in-memory only: a notification enqueued but not
+yet carried by any request is lost when the plugin reloads — only the committed ids in the session row survive, so a
+reload can drop a wake no request has carried yet (the child's next background result still arrives under a new id),
+and it can never replay one already committed.
 
 ## 4. Permissions
 
@@ -228,6 +231,15 @@ resolved by an in-turn continuation that never re-enters the serialised queue an
 refusals cross the MCP boundary as `isError:true` results, never JSON-RPC errors, because a JSON-RPC error becomes
 `mcp_transport_failed` and the text is dropped.
 
+A request is that continuation only when its **last** message is the `role: "tool"` message carrying the park's injected
+id: the host keeps the injected call and its native result in session history and replays them in every later request,
+so a tool result anywhere else in the prompt is history, not a continuation, and a follow-up message is a new prompt
+that reaches Vibe normally. A request whose last message answers a host call that is no longer parked is a late result:
+it is discarded with an `abandoned` finish and never replayed. A park leaves the registry the moment its continuation
+resolves it or it is abandoned, so the registry holds only injected parks and never grows without bound. One injected
+host call is served per live turn: a second bridged call in the same turn is refused with an `isError` result, because
+a second host-call would be emitted after the first finish, a stream shape the host is not promised to consume.
+
 A Vibe-hosted session has no OpenCode UI attached, so a policy `ask` for a bridged tool is by definition unattended:
 the `permission.asked` event is matched against the pending park and rejected as published (`permission.list` +
 `permission.reply`, since `permission.allows` is not forwarded to plugins), and the park fails with an `isError`
@@ -268,3 +280,11 @@ the interrupted answer is not continued. Reconciliation is positive-only — a r
 payload keeps the session refused rather than risk a second execution (§3.1). A request served while no plugin
 generation is registered, as when the plugin fails to load, is refused with a message stating that nothing was sent;
 reloading the location or restarting OpenCode recovers it (§3.8).
+
+Unverified against the host: three bridge integration points are exercised in the suite only against the fake ACP
+agent, never against a live OpenCode — the `context` hook publishing `event.options["wakes"]` that core wraps into
+`providerOptions["vibe-agent"]` (§3.9), the `session.inbox.enqueued` payload whose `inboxID` must equal the message id
+of the request that carries it (§3.9), and the `permission.asked` payload's `sessionID`/`action`/`resources` (§4.6).
+A live OpenCode run with `hostTools` on confirms each: a subagent wake arriving inside the model's provider options,
+an enqueued notification id matching a later request's message id, and a policy ask for a bridged tool publishing the
+event with those fields.

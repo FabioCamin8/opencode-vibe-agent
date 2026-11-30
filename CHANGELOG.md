@@ -14,7 +14,18 @@ All notable changes to this project are documented here. The format follows
   refusals return as `isError` tool results, an unattended policy ask for a bridged tool is rejected as published with
   a diagnostic naming the OpenCode permission rule to allow, and the child's later result is delivered as a wake
   (one prompt per drained batch, committed notification ids persisted and never replayed). The `bridgeBinary` option
-  selects the JavaScript runtime for the bridge (default: `node` on `PATH`, then bun).
+  selects the JavaScript runtime for the bridge (default: `node` on `PATH`); an explicit value must be an absolute
+  path to an existing file and anything else fails activation.
+
+### Fixed
+
+- A completed bridged round no longer swallows later messages. The host replays the injected host call and its native
+  result in every later request, and continuation matching scanned the whole prompt, so after one completed round the
+  next user message matched the retired park and was answered `abandoned` without ever reaching Vibe, forever.
+  Continuation matching is now positional — only a request whose last message is the tool result of a parked call — and
+  a park leaves the registry when its continuation resolves it or when it is abandoned, so the registry holds only
+  injected parks. A second bridged call in the same live turn is now refused with an `isError` result instead of being
+  injected after the first finish, a stream shape the host is not promised to consume.
 
 ## [0.1.1] — 2026-11-30
 

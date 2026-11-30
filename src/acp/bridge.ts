@@ -173,6 +173,8 @@ export class Bridge {
           sessionID = typeof frame.session === "string" && frame.session.length > 0 ? frame.session : undefined
           continue
         }
+        // A frame before `hello` has no session to bind a call to, so it is
+        // dropped — fail-closed, never guessed onto another session.
         if (sessionID === undefined) continue
         if (frame.kind === "call" && frame.rpcId !== undefined) {
           this.handlers.onCall(

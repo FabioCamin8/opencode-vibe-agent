@@ -68,7 +68,7 @@ restart. The provider appears as **Vibe Agent** (`vibe-agent`).
 | `binary` | absolute path | The `vibe-acp` executable. A relative path is refused. |
 | `args` | string array | Extra arguments for `vibe-acp`. |
 | `hostTools` | string array | Off by default. When set, these OpenCode native tools are also exposed inside Vibe-hosted sessions (this build bridges only `subagent`); an unknown name fails activation. See below. |
-| `bridgeBinary` | absolute path | The JavaScript runtime that runs the private host-tool bridge when `hostTools` is on. Defaults to `node` on `PATH`, then the running bun. |
+| `bridgeBinary` | absolute path | The JavaScript runtime that runs the private host-tool bridge when `hostTools` is on. Must be an absolute path to an existing file — anything else fails activation. Defaults to `node` on `PATH`. |
 
 When `binary` is unset the plugin looks, in order, at `VIBE_ACP_PATH`, the absolute entries of `PATH`,
 `~/.t3/tools/mistral-vibe/<version>/<platform>/`, and the `uv` tool directory. A candidate is accepted only when it is
@@ -462,9 +462,11 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 
 ## Known limitations
 
-- **Host MCP tools are capped at 60 s.** Vibe 3.1.4 caps every tool call provided by an ACP *client* at 60 s. This
-  design never exposes OpenCode tools to Vibe, so the cap does not apply here; it applies to MCP servers added by the
-  *host*. Servers you configure in Vibe's own `config.toml` run natively inside Vibe and are not affected. Upstream:
+- **Host MCP tools are capped at 60 s.** Vibe 3.1.4 caps every tool call provided by an ACP *client* at 60 s. Without
+  `hostTools` this design never exposes OpenCode tools to Vibe, so the cap does not apply here; with `hostTools` set the
+  bridged native tools *are* exposed to Vibe, and the cap is then the only clock on a parked bridged call — one the host
+  does not answer within 60 s fails. Either way the cap applies to MCP servers added by the *host*. Servers you
+  configure in Vibe's own `config.toml` run natively inside Vibe and are not affected. Upstream:
   [mistral-vibe#1692](https://github.com/mistralai/mistral-vibe/issues/1692).
 - **Approval feedback is grouped by session.** No OpenCode tool-call id reaches a provider, so OpenCode's UI attributes
   a relayed approval to the session, not to a specific message.
