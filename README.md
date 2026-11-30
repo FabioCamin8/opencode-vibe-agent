@@ -10,8 +10,8 @@ it, covered [below](#using-vibe-models-with-omo-slim-optional).
 
 Vibe keeps its own agent loop and its native capabilities: shell, file operations, search, `AGENTS.md` and project
 context, skills, MCP servers, sessions, compaction and caching. The plugin supplies only the integration OpenCode cannot
-do itself: one `vibe-acp` child per OpenCode session, one persistent Vibe session inside it, every approval request
-relayed to OpenCode, and usage reported back. It writes no Vibe configuration file itself, generates no Vibe home and has no tool
+do itself: one `vibe-acp` child per OpenCode session, one persistent Vibe session inside it, every ACP permission
+request Vibe emits relayed to OpenCode, and usage reported back. It writes no Vibe configuration file itself, generates no Vibe home and has no tool
 policy of its own.
 
 | Who | Does what |
@@ -197,9 +197,30 @@ A fifth path exists — writing Vibe models into an OMO Slim preset — and it i
 ## Images
 
 Attach an image in OpenCode's composer and it reaches Vibe as an ACP image block, so the model sees the pixels. The
-provider advertises image input only when the installed runtime advertises it (`agentCapabilities.promptCapabilities.image`,
-which `vibe-acp` 3.1.4 does). Images travel with exactly the messages a prompt delivers: a follow-up sends only its own,
-and a restart's seed carries the images still visible in the history it re-sends.
+provider advertises image input only when two answers agree: the runtime advertises that it takes image blocks
+(`agentCapabilities.promptCapabilities.image`, which `vibe-acp` 3.1.4 does), and Vibe's catalogue does not say this
+model is text-only (`capabilities.vision`). Both are needed — `zai-glm-5-3` reports `vision: false` while its runtime
+accepts images, so the runtime alone would promise a picture to a model that cannot read one. Images travel with
+exactly the messages a prompt delivers: a follow-up sends only its own, and a restart's seed carries the images still
+visible in the history it re-sends.
+
+**Four media types, 10 MiB, eight per prompt.** Vibe accepts `image/png`, `image/jpeg`, `image/gif` and `image/webp`,
+at most 10 MiB decoded each and at most eight image blocks in one prompt. It answers anything outside that with an
+error raised while it prepares the prompt — using the same code as an in-turn image failure — so afterwards nobody can
+tell a prompt that never ran from one that did. This provider therefore sends only what is inside those bounds, and an
+attachment outside them travels as its `[attachment: <media type>]` label instead: the same honest degradation as a
+runtime without image support, never a session left uncertain over a picture that never arrived.
+
+A message's lineage key carries a fingerprint of each image it holds, so replacing an attachment with a different image
+of the same media type is recognised as a different message instead of being dropped as one already delivered. A
+message with no image keys to its own text, so session records written before this existed keep matching.
+
+**The per-model answer comes only from Vibe's local catalogue** (`<vibe home>/model_catalog_cache.json`). ACP cannot
+give it: `initialize` publishes one `promptCapabilities` for every model the runtime serves. If that file is missing,
+unreadable, or does not list a model, the model is advertised as taking images whenever the runtime does, and what
+happens next is Vibe's decision, not this provider's: Vibe describes the image with its own vision fallback when the
+active model's provider has one — every model on one Vibe deployment shares a provider, so usually it does — and only
+refuses with `Model … does not support images` when none exists.
 
 On a runtime that advertises no image input the provider advertises text only, and OpenCode then replaces the attachment
 with its own notice — `ERROR: Cannot read "<name>" (this model does not support image input). Inform the user.` — before
@@ -244,8 +265,8 @@ above. `auto-approve` moves every decision into Vibe — OpenCode sees nothing a
 
 ## What OpenCode does and does not decide
 
-Every `session/request_permission` Vibe sends is correlated with its tool call and relayed to OpenCode's own permission
-assertion, with the effective OpenCode agent and session, mapped to OpenCode's native actions:
+Every `session/request_permission` Vibe emits over ACP is correlated with its tool call and relayed to OpenCode's own
+permission assertion, with the effective OpenCode agent and session, mapped to OpenCode's native actions:
 
 | Vibe tool | OpenCode action |
 | --- | --- |
@@ -257,6 +278,10 @@ assertion, with the effective OpenCode agent and session, mapped to OpenCode's n
 | `web_search` | `websearch` |
 | an `outside_directory` scope | `external_directory`, asserted first |
 | anything else | `vibe`, with the tool name as the resource |
+
+**The relay is per request, not per operation.** What Vibe does without asking is outside it entirely, so the table
+above is what a request maps to — never a description of everything Vibe may do, and never a list you can widen by
+configuration.
 
 The resources are the invocation values from the call — the path, command, URL or query — relative to the session
 directory where they are inside it. A known action whose resource is missing is refused, never downgraded. OpenCode
@@ -467,7 +492,7 @@ with `--print-logs` to see them.
 
 | Location | What | Written by |
 | --- | --- | --- |
-| OpenCode plugin storage | `opencodeSessionId → {vibeSessionId, seen, messages, inflight}`, where `seen` is a count and a hash of the user messages already delivered and `inflight` marks a request that was admitted but whose outcome was never recorded. No message text. | this plugin |
+| OpenCode plugin storage | `opencodeSessionId → {vibeSessionId, seen, messages, inflight}`, where `seen` is a count and a hash over the delivered messages' lineage keys — their rendered text plus a fingerprint per attached image, never the text or the payload itself and `inflight` marks a request that was admitted but whose outcome was never recorded. No message text. | this plugin |
 | Your Vibe home (`~/.vibe`, or your `VIBE_HOME`) | Vibe's own `config.toml` defaults (model and thinking, when a session selects them), migration notes, session logs, caches | Vibe |
 | OS keyring | the Vibe credential | Vibe's setup flow |
 

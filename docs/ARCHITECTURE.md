@@ -80,7 +80,13 @@ managed/organisation deployments; client fs/terminal capabilities.
   `agentCapabilities.promptCapabilities.image`; the model advertises `input: ["text", "image"]` only when it is true, and
   a prompt carries the image blocks of exactly the messages it delivers, beside their rendered text. The text render
   keeps an `[attachment: <media type>]` label either way, so the lineage hash never depends on what the installed runtime
-  supports, and a runtime that advertises nothing keeps the text-only behaviour. Images travel with exactly the messages
+  supports, and a runtime that advertises nothing keeps the text-only behaviour. The runtime's answer is one for all of
+  its models, so it is never the only one: the catalogue's per-model `capabilities.vision: false` also forbids the
+  advertisement, while a catalogue silent about a model leaves the runtime's answer standing, because an absent fact is
+  not a refusal. Only what Vibe accepts is forwarded — its four media types, 10 MiB decoded, eight blocks per prompt —
+  because its out-of-bounds refusal is raised while it prepares the prompt but shares its code with an in-turn image
+  failure, so a session could not tell afterwards whether a prompt ran; the placeholder stands in for the rest, exactly
+  as it does for a runtime without image support. Images travel with exactly the messages
   the prompt delivers, because the slice is the one `followUp` uses: a follow-up carries only its own, and a lineage
   restart starts from a cleared count, so its seed carries the images still visible in the history it re-sends — never
   one the host has already dropped from that history.
@@ -94,9 +100,15 @@ model. Vibe compacts its own session history natively.
 
 ### 3.4 History lineage (the only fallback)
 If an OpenCode request does not extend the delivered user messages (edit, revert, fork, provider switch, host
-compaction), the plugin starts a new Vibe session seeded with the OpenCode messages rendered as plain text (the
-existing `model/prompt.ts` render), and the stream begins with a short visible notice that the Vibe session was
-restarted. The first request after that is not cache-warm. No other recovery exists.
+compaction, or the same text carrying a different image), the plugin starts a new Vibe session seeded with the OpenCode
+messages rendered as plain text (the existing `model/prompt.ts` render), and the stream begins with a short visible
+notice that the Vibe session was restarted. The first request after that is not cache-warm. No other recovery exists.
+
+What `seen` counts and hashes is a **lineage key** per user message, not the text the model reads. For a message with no
+images the key *is* that text, so a record written before images were forwarded still matches and keeps extending. A
+message carrying images adds one SHA-256 per payload, so a different image under identical text is a different key —
+otherwise a replaced attachment would render identically and be dropped as already delivered. The key is never sent;
+the model reads the text render alone.
 
 ### 3.5 Cancellation and cleanup
 - Cancel: `session/cancel`, wait for the prompt to settle (bounded). If it does not settle, or the job still has a

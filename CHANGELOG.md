@@ -13,9 +13,15 @@ First public release.
 - The `vibe-agent` OpenCode V2 provider, serving Mistral Vibe through the official `vibe-acp` runtime over the Agent
   Client Protocol on stdio. Vibe keeps its own agent loop, tools, skills, MCP servers, sessions, compaction and caching;
   the plugin supplies the process lifecycle, the persistent ACP session and the protocol translation.
-- Attached images: an image in the composer is forwarded to Vibe as an ACP image block, and the model advertises image
-  input only when the installed runtime advertises it. A runtime without that capability keeps the text placeholder, so
-  behaviour is unchanged where it cannot work.
+- Attached images: an image in the composer is forwarded to Vibe as an ACP image block. Image input is advertised per
+  model, and only when the installed runtime takes image blocks *and* Vibe's catalogue does not report the model as
+  text-only — the runtime answers once for every model it serves, so its answer alone is not enough. A runtime without
+  the capability, or a model the catalogue calls text-only, is advertised as text and OpenCode substitutes its own
+  "does not support image input" notice. A model the catalogue does not describe follows the runtime's answer, and that
+  limitation is documented rather than guessed around. Attachments are forwarded only within what Vibe accepts — png,
+  jpeg, gif, webp, 10 MiB decoded, eight per prompt — because its refusal for anything else uses the same code as an
+  in-turn failure, which would leave the session uncertain over a prompt that never ran. Anything outside those bounds
+  stays its `[attachment: <media type>]` label.
 - Model and reasoning-effort discovery from the installed runtime, published as OpenCode models and variants. Nothing is
   hardcoded; context windows are read from Vibe's own model catalogue.
 - Approval relay: every `session/request_permission` is correlated with its tool call and asserted against OpenCode's
@@ -26,6 +32,9 @@ First public release.
   pay-as-you-go literally disabled. Anything missing or malformed fails closed.
 - Persistent sessions with `session/load` across host reloads, cancellations and child crashes, and one isolated
   `vibe-acp` child per OpenCode session so parallel agents run concurrently.
+- Lineage keys over image payloads: a user message's lineage key includes a fingerprint per attached image, so the same
+  text carrying a different image is recognised as a different message rather than mistaken for one already delivered.
+  A message without images keys to its own rendered text, so existing session records keep matching.
 - Delivery accounting: a request is recorded before the prompt leaves and replaced by Vibe's own delivered counts on its
   first notification. Only acceptance is recorded, and an ambiguous recovery is refused rather than replayed.
 - Generation routing: a language model cached by the host across a plugin reload resolves the live runtime through a
