@@ -804,9 +804,10 @@ export class Sessions {
       const text = plan.seedSession ? plan.seed : followUp(plan.all.slice(delivered))
       // The images of exactly the messages this prompt delivers, and only when the
       // runtime advertised that it takes them (ARCHITECTURE §3.2). It is the same
-      // slice as the text above, so a new session carries the images of the messages
-      // that seeded it, a later turn carries only its own, and a lineage restart
-      // carries the new message rather than replaying every image it has seen.
+      // slice as the text above: a new session carries the images of the messages that
+      // seeded it, a later turn carries only its own, and a lineage restart starts from
+      // a cleared count, so its seed carries the images still visible in the history
+      // it re-sends — never one the host has already dropped from that history.
       const images = !client.capabilities.image ? [] : plan.images.slice(delivered).flat()
       if (text.length === 0) {
         throw new Refused(

@@ -133,7 +133,8 @@ that itself and a quota error surfaces as Vibe reports it.
 
 This is an ordinary OpenCode V2 provider. Its models and their reasoning-effort levels are discovered from the installed
 runtime and then appear wherever OpenCode offers model selection — Desktop, the TUI, agent configuration and the CLI —
-with nothing declared by hand. You do not write a `provider` block or per-model entries for `vibe-agent` anywhere.
+with nothing declared by hand: no `provider` block and no per-model entries are needed to use these models. The one
+exception is optional, and it only sets an approval policy (see [Approval modes](#approval-modes)).
 
 Discovery runs one throwaway `vibe-acp` child in an empty directory, sends no prompt, caches the result in plugin storage
 and refreshes it in the background after six hours. Each thinking level Vibe reports for a model becomes an OpenCode
@@ -197,9 +198,13 @@ A fifth path exists — writing Vibe models into an OMO Slim preset — and it i
 
 Attach an image in OpenCode's composer and it reaches Vibe as an ACP image block, so the model sees the pixels. The
 provider advertises image input only when the installed runtime advertises it (`agentCapabilities.promptCapabilities.image`,
-which `vibe-acp` 3.1.4 does), and it forwards the images of exactly the messages a turn delivers — never a replay of
-images already sent. On a runtime that advertises no image input, an attachment stays the text label
-`[attachment: image/png]`.
+which `vibe-acp` 3.1.4 does). Images travel with exactly the messages a prompt delivers: a follow-up sends only its own,
+and a restart's seed carries the images still visible in the history it re-sends.
+
+On a runtime that advertises no image input the provider advertises text only, and OpenCode then replaces the attachment
+with its own notice — `ERROR: Cannot read "<name>" (this model does not support image input). Inform the user.` — before
+the prompt ever reaches this provider. Vibe reads that notice as text, which is what it is. The provider's own
+`[attachment: <media type>]` label is the render for a file part that does reach it.
 
 Two other image paths never pass through OpenCode, and work either way: Vibe's own `read_file` on an image inside the
 workspace, and image results from MCP servers you configure in Vibe's own `config.toml` (a Blender render, for example)
@@ -216,9 +221,23 @@ are delivered inside Vibe's tool loop.
 | `smart-approve` | whatever a Vibe utility model decides to allow |
 | `auto-approve` | everything |
 
-Set it per model or per agent through OpenCode model options, which reach the provider as
-`{"vibe-agent": {"mode": "accept-edits"}}`. It is applied per session while the session is idle, so it does not leak to
-your Vibe CLI.
+It is a setting of the model, so a model entry carries it and every agent that selects that model inherits it:
+
+```json
+{
+  "provider": {
+    "vibe-agent": {
+      "models": {
+        "deepseek-v4-1-flash-1017": { "settings": { "mode": "accept-edits" } }
+      }
+    }
+  }
+}
+```
+
+That entry sets an option; it does not define the model, which discovery still owns, so nothing else has to be filled
+in. OpenCode 2.4.2 has no per-agent form of it: an agent selects a model and a `variant`, and the model carries its own
+settings. The mode is applied per session while the session is idle, so it does not leak to your Vibe CLI.
 
 `smart-approve`'s utility model is Vibe's own; it may run on another provider and credential route, outside the gate
 above. `auto-approve` moves every decision into Vibe — OpenCode sees nothing at all.

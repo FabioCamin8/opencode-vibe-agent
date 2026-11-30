@@ -80,9 +80,10 @@ managed/organisation deployments; client fs/terminal capabilities.
   `agentCapabilities.promptCapabilities.image`; the model advertises `input: ["text", "image"]` only when it is true, and
   a prompt carries the image blocks of exactly the messages it delivers, beside their rendered text. The text render
   keeps an `[attachment: <media type>]` label either way, so the lineage hash never depends on what the installed runtime
-  supports, and a runtime that advertises nothing keeps the text-only behaviour. Images travel with the messages they
-  belong to: a new session carries those of its seed, and a lineage restart carries the new message rather than
-  replaying images the previous session already received.
+  supports, and a runtime that advertises nothing keeps the text-only behaviour. Images travel with exactly the messages
+  the prompt delivers, because the slice is the one `followUp` uses: a follow-up carries only its own, and a lineage
+  restart starts from a cleared count, so its seed carries the images still visible in the history it re-sends — never
+  one the host has already dropped from that history.
 
 ### 3.3 Utility requests
 OpenCode `title`, `compaction` and `generate` requests are not served by Vibe in v0.1.0. The `model.request` hook marks
