@@ -16,10 +16,10 @@ Out of the box: ordinary plugin install, provider registration, dynamic model an
 Vibe authentication and allowance, direct assignment to OMO Slim agents, parallel independent sessions and worktrees,
 streaming, available usage, cancellation, reliable Windows process cleanup.
 
-Not in v0.1.0 (documented): enforced read-only roles (§4.5); OpenCode native-tool parity (§4.3); skills/MCP bridges or
-imports; configuration sync or management; title/compaction/generate served by Vibe (§3.3); fork and provider switching
-with shared native history; crash recovery beyond `session/load`; OMO host tools (e.g. `task_report`) inside Vibe;
-managed/organisation deployments; client fs/terminal capabilities.
+Not in v0.1.0 (documented): enforced read-only roles (§4.5); OpenCode native-tool parity beyond the opt-in `hostTools`
+bridge (§4.3, §4.6); skills/MCP bridges or imports; configuration sync or management; title/compaction/generate served
+by Vibe (§3.3); fork and provider switching with shared native history; crash recovery beyond `session/load`; OMO host
+tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; client fs/terminal capabilities.
 
 ## 2. Principles
 
@@ -166,6 +166,19 @@ Each generation still owns its children, permissions and storage. Disposal retir
 the runtime, and a stale finalizer cannot remove a newer registration of the same id. A reload still ends a turn that
 was running: the models are routed, the interrupted stream is not resumed.
 
+### 3.9 Wake delivery (host-tool bridge only)
+With `hostTools` off this section does nothing: no hook is registered, no ids are tracked and `input.wakes` is ignored.
+With it on, a background child's result reaches the parent as a durable `session.inbox.enqueued` notification; the
+plugin keeps a per-session pending set of `notificationID`s (filtered to synthetic subagent items), and the `context`
+hook intersects it with the ids of the messages the reopened session replays, publishing the intersection as
+`event.options["wakes"]`. `doStream` reads that back as `providerOptions["vibe-agent"]["wakes"]`, so one drained
+batch becomes exactly one `session/prompt` carrying every pending block in order — one message per turn, advancing
+the §3.1 arithmetic by exactly one. Identity is the `notificationID` alone: never the child session id, state or text,
+so repeat rounds of the same child and several notifications arriving together each deliver as their own message.
+Committed ids are persisted in the session row (and inside the in-flight marker, so a proven §3.1 recovery commits
+them); a request carrying an already-committed id is refused rather than replayed, and delivery is idempotent across
+reloads. Nothing is deduplicated by content.
+
 ## 4. Permissions
 
 ### 4.1 Ownership
@@ -200,6 +213,30 @@ outside §5's check; documented.
 Vibe-backed agents are coding and research agents. There are no enforced read-only Vibe roles. A research role may use
 Vibe in `ask` mode with OpenCode `edit` and `shell` deny rules; that refuses the edits and commands Vibe asks about,
 but it is not a read-only guarantee (§4.3) and is labelled so in the README.
+
+### 4.6 Host-tool bridge (opt-in)
+The `hostTools` plugin option (default absent = off, byte-identical to 0.1.1) allowlists OpenCode native tools to
+expose inside a Vibe-hosted session; this build bridges only `subagent`, and an unknown name fails activation loudly.
+When on, each session's `session/new`/`session/load` declares one private stdio MCP server (`opencode-host`): a small
+bridge script spawned *by Vibe* that parks each call over a per-generation pipe to the plugin, which holds the park
+bound to the served session, execution and generation — the generation token travels in the bridge's argv, never in
+env, because Vibe's descriptor cache keys on argv but not on env values. Vibe announces the tools as
+`mcp_opencode-host.<tool>`; the relay admits that group by answering the ask `allow_once` with zero policy reads —
+admission is not authorization, the native tool's own assert on the decoded input is the single authority — and refuses
+anything else. The parked call is injected into the running turn as a tool-call part without `providerExecuted` and
+resolved by an in-turn continuation that never re-enters the serialised queue and sends no new prompt; denials and
+refusals cross the MCP boundary as `isError:true` results, never JSON-RPC errors, because a JSON-RPC error becomes
+`mcp_transport_failed` and the text is dropped.
+
+A Vibe-hosted session has no OpenCode UI attached, so a policy `ask` for a bridged tool is by definition unattended:
+the `permission.asked` event is matched against the pending park and rejected as published (`permission.list` +
+`permission.reply`, since `permission.allows` is not forwarded to plugins), and the park fails with an `isError`
+diagnostic naming the tool and telling the operator to allow it in OpenCode policy (e.g.
+`{permissions:[{action:"subagent",resource:"general",effect:"allow"}]}`) or run it from OpenCode directly — a refusal
+with an explanation, never a silent deny, and never touching tools that are not bridged or sessions not served. There
+is no parked-call deadline anywhere: Vibe's own fixed 60 s MCP bound is the only clock. Abandonment (transport close,
+cancel, step abort, turn end, dispose) fails the park closed with an `isError` result and discards any late native
+result — a tool that may have executed is never replayed. The child's later result arrives as a wake (§3.9).
 
 ## 5. Credentials and billing
 

@@ -67,6 +67,8 @@ restart. The provider appears as **Vibe Agent** (`vibe-agent`).
 | --- | --- | --- |
 | `binary` | absolute path | The `vibe-acp` executable. A relative path is refused. |
 | `args` | string array | Extra arguments for `vibe-acp`. |
+| `hostTools` | string array | Off by default. When set, these OpenCode native tools are also exposed inside Vibe-hosted sessions (this build bridges only `subagent`); an unknown name fails activation. See below. |
+| `bridgeBinary` | absolute path | The JavaScript runtime that runs the private host-tool bridge when `hostTools` is on. Defaults to `node` on `PATH`, then the running bun. |
 
 When `binary` is unset the plugin looks, in order, at `VIBE_ACP_PATH`, the absolute entries of `PATH`,
 `~/.t3/tools/mistral-vibe/<version>/<platform>/`, and the `uv` tool directory. A candidate is accepted only when it is
@@ -74,6 +76,14 @@ an absolute path to an existing file and `realpath` resolves it to one; a relati
 resolves against the current working directory. That is the whole check: the executable is followed to its target and no
 ownership, mode or provenance test is made, and a `PATH` entry is trusted the way any CLI trusts it. When nothing is
 found the provider stays registered with no models.
+
+`hostTools` is off unless set, and off means exactly the 0.1.1 behaviour. When set — `"hostTools": ["subagent"]` — the
+plugin declares a private MCP server on every Vibe session so Vibe can call the listed OpenCode native tool inside its
+own loop; the call is executed by OpenCode's native `subagent` tool, and its background result reaches the session as
+a wake. Because a Vibe-hosted session has no OpenCode prompt attached, a policy `ask` for a bridged tool is rejected
+immediately with a diagnostic that names the tool and the OpenCode permission rule to allow (for example
+`{ "permissions": [{ "action": "subagent", "resource": "general", "effect": "allow" }] }`), or the call can be run
+from OpenCode directly. Denials come back as tool errors, never as silent failures.
 
 ### From source
 

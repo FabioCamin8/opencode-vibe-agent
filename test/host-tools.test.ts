@@ -1,0 +1,457 @@
+// The opt-in host-tool bridge (ARCHITECTURE §4.6, §3.9): the option surface,
+// the bridge attach, the permission admission, the park registry with its
+// in-turn resolution, the abandonment paths, and the wake ledger.
+//
+// Everything is deterministic: the fake agent spawns the real `bridge.mjs`
+// from the `mcpServers` it is handed (as Vibe does), speaks MCP to it over
+// stdio, and the parked `tools/call` is answered by the test driving the
+// continuation request, exactly as OpenCode core would after executing the
+// injected native tool.
+
+import { describe, expect, test } from "bun:test"
+
+import type { LanguageModelV3Prompt, LanguageModelV3ToolResultOutput } from "@ai-sdk/provider"
+
+import { BRIDGE_SERVER, STORAGE_SESSION } from "../src/config.ts"
+import { hostToolsOption } from "../src/plugin.ts"
+
+import {
+  conversation,
+  finish,
+  harness,
+  MemoryPermissionWatch,
+  MemoryStorage,
+  text,
+  toolCalls,
+  userPrompt,
+  waitFor,
+  type Harness,
+  type Settled,
+} from "./lib/harness.ts"
+
+/** The wire name Vibe gives the bridged tool: `mcp_<sanitised server>.<tool>`. */
+const BRIDGED = `mcp_${BRIDGE_SERVER.replaceAll(/[^A-Za-z0-9_]/g, "_")}.subagent`
+
+const SUBAGENT_INPUT = { agent: "general", description: "probe", prompt: "do the thing" }
+
+/** One turn in which Vibe calls the bridged tool and the call is parked. */
+const DELEGATE_TURN = [
+  { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
+  { permission: { id: "c1" } },
+  { mcpCall: { tool: "subagent", input: SUBAGENT_INPUT } },
+  { update: { id: "c1", status: "completed", text: "working in the background" } },
+  { text: "delegated" },
+]
+
+/**
+ * The request OpenCode sends after it executed the injected native tool: the
+ * history plus the tool result for the parked call's injected id.
+ */
+function continuation(userText: string, toolCallId: string, output: LanguageModelV3ToolResultOutput): LanguageModelV3Prompt {
+  return [
+    { role: "user", content: [{ type: "text", text: userText }] },
+    {
+      role: "assistant",
+      content: [{ type: "tool-call", toolCallId, toolName: "subagent", input: SUBAGENT_INPUT }],
+    },
+    { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "subagent", output }] },
+  ]
+}
+
+/** The option id the fake was answered with for one call. */
+function answered(h: Harness, id: string): string | undefined {
+  const entry = h.entries("permission-answer").find((candidate) => candidate.id === id)
+  if (!entry) return undefined
+  const outcome = (entry.answer as { outcome?: { outcome?: string; optionId?: string } }).outcome
+  return outcome?.optionId ?? outcome?.outcome
+}
+
+/** The injected host tool-call of a live turn. */
+function injected(turn: { parts: readonly { type: string; toolCallId?: string }[] }) {
+  return turn.parts.find((part) => part.type === "tool-call" && part.toolCallId?.startsWith("host-"))
+}
+
+/** Waits for the park to be injected into a live turn. */
+async function parked(turn: { parts: Array<{ type: string; toolCallId?: string }> }): Promise<string> {
+  await waitFor(() => (injected(turn) ? (injected(turn)!.toolCallId as string) : undefined))
+  return injected(turn)!.toolCallId as string
+}
+
+/** The MCP result the fake logged for the bridged call, if any. */
+function mcpResult(h: Harness, index = 0): { content: Array<{ text: string }>; isError?: boolean } {
+  const entries = h.entries("mcp-result")
+  expect(entries.length).toBeGreaterThan(index)
+  return entries[index]!.result as { content: Array<{ text: string }>; isError?: boolean }
+}
+
+function wakeBlock(round: string): string {
+  return `<background-result kind="subagent" sessionID="ses_child" state="completed" description="probe">${round}</background-result>`
+}
+
+describe("the hostTools option", () => {
+  test("absent, null or empty is off; unknown names fail loudly at activation", () => {
+    expect(hostToolsOption(undefined)).toBeUndefined()
+    expect(hostToolsOption(null)).toBeUndefined()
+    expect(hostToolsOption([])).toBeUndefined()
+    expect(hostToolsOption(["subagent"])).toEqual(["subagent"])
+    expect(hostToolsOption(["subagent", "subagent"])).toEqual(["subagent"])
+    expect(() => hostToolsOption(["shell"])).toThrow(/unknown `hostTools`.*"shell"/)
+    expect(() => hostToolsOption("subagent")).toThrow(/must be an array/)
+    expect(() => hostToolsOption([42])).toThrow(/non-empty string/)
+  })
+})
+
+describe("hostTools absent is byte-identical to 0.1.1", () => {
+  test("no bridge is attached, the ask keeps the generic relay, and wakes are ignored", async () => {
+    const h = harness({
+      turns: [
+        [
+          { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
+          { permission: { id: "c1" } },
+          { text: "done" },
+        ],
+      ],
+    })
+    const parts = await h.drive({ prompt: userPrompt("go"), wakes: ["msg_1"] })
+    // The session was opened with the same empty mcpServers as always.
+    const created = h.entries("recv").find((entry) => entry.method === "session/new")
+    expect(created?.mcpServers).toEqual([])
+    expect(h.entries("mcp-spawn")).toHaveLength(0)
+    // An mcp_-named tool is not bridged: it keeps the generic `vibe` action.
+    expect(h.assertions.map((entry) => entry.input.action)).toEqual(["vibe"])
+    expect(h.assertions[0]!.input.resources).toEqual([BRIDGED])
+    expect(answered(h, "c1")).toBe("allow_once")
+    // The stream is unchanged: providerExecuted on the call, stop on the finish.
+    expect(toolCalls(parts)[0]?.providerExecuted).toBe(true)
+    expect(finish(parts)?.finishReason.unified).toBe("stop")
+    // input.wakes changed nothing: the prompt was sent once, as usual.
+    expect(h.prompts()).toHaveLength(1)
+    await h.dispose()
+  })
+})
+
+describe("the bridge attach", () => {
+  test("hostTools on declares the private server on session/new and session/load, with the token in argv", async () => {
+    const storage = new MemoryStorage()
+    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: ["subagent"], storage })
+    await h.ready()
+    await h.drive({ prompt: userPrompt("one") })
+    const created = h.entries("recv").find((entry) => entry.method === "session/new")
+    const servers = created?.mcpServers as ReadonlyArray<Record<string, unknown>>
+    expect(servers).toHaveLength(1)
+    expect(servers[0]!.name).toBe(BRIDGE_SERVER)
+    expect(String(servers[0]!.command)).toBe(process.execPath)
+    const args = servers[0]!.args as string[]
+    expect(args[0]).toContain("bridge.mjs")
+    expect(args.some((arg) => arg.startsWith("--token="))).toBe(true)
+    expect(args.some((arg) => arg.startsWith("--socket="))).toBe(true)
+    expect(args.some((arg) => arg.startsWith("--session=session-1"))).toBe(true)
+    // Vibe spawned it and was offered exactly the allowlisted tool, real name.
+    await waitFor(() => (h.entries("mcp-tools").length > 0 ? true : undefined))
+    expect(h.entries("mcp-spawn")).toHaveLength(1)
+    expect(h.entries("mcp-tools")[0]!.tools).toEqual(["subagent"])
+    await h.dispose()
+
+    // A reload declares the same server on session/load.
+    const revived = harness({ turns: [[{ text: "b" }]] }, { hostTools: ["subagent"], storage })
+    await revived.ready()
+    await revived.drive({ prompt: conversation("one", "two") })
+    const loaded = revived.entries("recv").find((entry) => entry.method === "session/load")
+    const loadedServers = loaded?.mcpServers as ReadonlyArray<Record<string, unknown>>
+    expect(loadedServers).toHaveLength(1)
+    expect(loadedServers[0]!.name).toBe(BRIDGE_SERVER)
+    expect((loadedServers[0]!.args as string[]).some((arg) => arg.startsWith("--token="))).toBe(true)
+    await revived.dispose()
+  })
+})
+
+describe("a parked bridged call", () => {
+  test("admission reads no policy, the call is injected without providerExecuted, and the in-turn continuation resolves it", async () => {
+    const h = harness({ turns: [DELEGATE_TURN] }, { hostTools: ["subagent"] })
+    await h.ready()
+    const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
+    const toolCallId = await parked(turn1)
+    const call = toolCalls(turn1.parts).find((part) => part.toolCallId === toolCallId)!
+    expect(call.providerExecuted).toBeUndefined()
+    expect(call.toolName).toBe("subagent")
+    expect(finish(turn1.parts)?.finishReason.unified).toBe("tool-calls")
+    // The admission path performed zero policy reads and answered allow_once.
+    expect(h.assertions).toHaveLength(0)
+    expect(answered(h, "c1")).toBe("allow_once")
+    expect(h.events.some((entry) => entry.event === "permission.admitted")).toBe(true)
+
+    // OpenCode executed the native tool; the next request carries its result.
+    const turn2 = await h.settle({
+      prompt: continuation("delegate this", toolCallId, {
+        type: "text",
+        value: "child ses_123 is working in the background",
+      }),
+    })
+    const first = await turn1.done
+    expect(first.error).toBeUndefined()
+    // The park resolved with exactly the native result, as an MCP result.
+    const result = mcpResult(h)
+    expect(result.isError).toBeUndefined()
+    expect(result.content[0]!.text).toContain("ses_123")
+    expect(h.events.some((entry) => entry.event === "park.resolved")).toBe(true)
+    // The continuation stream carried the rest of the turn and its real finish.
+    expect(text(turn2.parts)).toContain("delegated")
+    expect(finish(turn2.parts)?.finishReason.unified).toBe("stop")
+    // One session/prompt in all: the continuation never re-entered the queue.
+    expect(h.prompts()).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("a native deny crosses back as an isError result, not a JSON-RPC error", async () => {
+    const h = harness({ turns: [DELEGATE_TURN, DELEGATE_TURN] }, { hostTools: ["subagent"] })
+    await h.ready()
+    const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
+    const toolCallId = await parked(turn1)
+    await h.settle({
+      prompt: continuation("delegate this", toolCallId, { type: "error-text", value: "Subagent denied: no rule allows it" }),
+    })
+    await turn1.done
+    const denied = mcpResult(h)
+    expect(denied.isError).toBe(true)
+    expect(denied.content[0]!.text).toContain("Subagent denied")
+
+    // A user decline (execution-denied) keeps the same shape on the next round.
+    const turn2 = h.driveLive({ prompt: conversation("delegate this", "delegate again") })
+    const secondId = await parked(turn2)
+    await h.settle({
+      prompt: continuation2("delegate this", "delegate again", secondId, {
+        type: "execution-denied",
+        reason: "The user declined this tool call",
+      }),
+    })
+    await turn2.done
+    const declined = mcpResult(h, 1)
+    expect(declined.isError).toBe(true)
+    expect(declined.content[0]!.text).toContain("declined")
+    await h.dispose()
+  })
+
+  test("a cancel mid-park fails the park closed and aborts the step", async () => {
+    const h = harness({ turns: [DELEGATE_TURN] }, { hostTools: ["subagent"], cancelSettleMs: 300 })
+    await h.ready()
+    const abort = new AbortController()
+    const turn1 = h.driveLive({ prompt: userPrompt("go"), signal: abort.signal })
+    await parked(turn1)
+    abort.abort()
+    const settled: Settled = await turn1.done
+    await waitFor(() => (h.entries("mcp-result").length > 0 ? true : undefined))
+    const result = mcpResult(h)
+    expect(result.isError).toBe(true)
+    expect(result.content[0]!.text).toContain("abandoned")
+    expect(
+      h.events.some((entry) => entry.event === "park.abandoned" && String(entry.data?.reason).includes("aborted")),
+    ).toBe(true)
+    // The step was aborted: Vibe got its session/cancel. The stream's one finish
+    // is the park's `tool-calls` — the step had already ended there for the host.
+    expect(h.entries("cancel")).toHaveLength(1)
+    expect(finish(settled.parts)?.finishReason.unified).toBe("tool-calls")
+    await h.dispose()
+  })
+
+  test("a transport close abandons the park and a late result is discarded, never replayed", async () => {
+    const h = harness(
+      {
+        turns: [
+          [
+            { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
+            { permission: { id: "c1" } },
+            { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
+            // Let the park reach the plugin before the transport is closed.
+            { afterMs: 500 },
+            { mcpKill: true },
+            { afterMs: 200 },
+            { text: "done" },
+          ],
+        ],
+      },
+      { hostTools: ["subagent"], cancelSettleMs: 300 },
+    )
+    await h.ready()
+    const turn1 = h.driveLive({ prompt: userPrompt("go") })
+    const toolCallId = await parked(turn1)
+    await waitFor(() => (h.entries("mcp-kill").length > 0 ? true : undefined))
+    await waitFor(() =>
+      h.events.some((entry) => entry.event === "park.abandoned" && entry.data?.reason === "client_disconnect")
+        ? true
+        : undefined,
+    )
+    await turn1.done
+    // No MCP result was ever delivered for the dead transport.
+    expect(h.entries("mcp-result")).toHaveLength(0)
+    // The late continuation is recognised, discarded, and sends nothing.
+    const late = await h.settle({
+      prompt: continuation("go", toolCallId, { type: "text", value: "late native result" }),
+    })
+    expect(h.events.some((entry) => entry.event === "park.late_result")).toBe(true)
+    expect(finish(late.parts)?.finishReason.raw).toBe("abandoned")
+    expect(h.prompts()).toHaveLength(1)
+    expect(h.entries("mcp-result")).toHaveLength(0)
+    await h.dispose()
+  })
+
+  test("an unattended policy ask is rejected as published and fails the park with the diagnostic", async () => {
+    const watch = new MemoryPermissionWatch()
+    watch.pending.push({ id: "per_1", sessionID: "session-1", action: "subagent", resources: ["general"] })
+    const h = harness({ turns: [DELEGATE_TURN] }, {
+      hostTools: ["subagent"],
+      permissionWatch: watch,
+      cancelSettleMs: 300,
+    })
+    await h.ready()
+    const turn1 = h.driveLive({ prompt: userPrompt("go") })
+    await parked(turn1)
+    // The native tool's assert published a pending ask; it is unattended.
+    await h.sessions.permissionAsked({ sessionID: "session-1", action: "subagent", resources: ["general"] })
+    await waitFor(() => (h.entries("mcp-result").length > 0 ? true : undefined))
+    const result = mcpResult(h)
+    expect(result.isError).toBe(true)
+    const diagnostic = result.content[0]!.text
+    expect(diagnostic).toContain("subagent")
+    expect(diagnostic).toContain('action:"subagent"')
+    expect(diagnostic).toContain('resource:"general"')
+    expect(diagnostic).toContain('effect:"allow"')
+    expect(diagnostic).toContain("run the subagent call from OpenCode directly")
+    // The pending request was rejected, not left for a human.
+    expect(watch.replies).toHaveLength(1)
+    expect(watch.replies[0]!.decision).toBe("reject")
+    expect(watch.replies[0]!.requestID).toBe("per_1")
+    expect(watch.pending).toHaveLength(0)
+    await turn1.done
+    // Asks that are not a bridged tool of a served session are never touched.
+    watch.pending.push({ id: "per_2", sessionID: "session-1", action: "edit", resources: ["a.txt"] })
+    watch.pending.push({ id: "per_3", sessionID: "session-other", action: "subagent", resources: ["general"] })
+    await h.sessions.permissionAsked({ sessionID: "session-1", action: "edit", resources: ["a.txt"] })
+    await h.sessions.permissionAsked({ sessionID: "session-other", action: "subagent", resources: ["general"] })
+    expect(watch.replies).toHaveLength(1)
+    expect(watch.pending.map((request) => request.id)).toEqual(["per_2", "per_3"])
+    await h.dispose()
+  })
+
+  test("parks are bound to their own session", async () => {
+    const h = harness({ turns: [DELEGATE_TURN, DELEGATE_TURN] }, { hostTools: ["subagent"] })
+    await h.ready()
+    const a = h.driveLive({ prompt: userPrompt("a"), sessionID: "session-a" })
+    const b = h.driveLive({ prompt: userPrompt("b"), sessionID: "session-b" })
+    const callA = await parked(a)
+    const callB = await parked(b)
+    expect(callA).not.toBe(callB)
+    // Resolving one session's park leaves the other untouched.
+    await h.settle({
+      prompt: continuation("a", callA, { type: "text", value: "A result" }),
+      sessionID: "session-a",
+    })
+    await a.done
+    expect(mcpResult(h).content[0]!.text).toContain("A result")
+    expect(h.events.some((entry) => entry.event === "park.abandoned")).toBe(false)
+    await h.settle({
+      prompt: continuation("b", callB, { type: "text", value: "B result" }),
+      sessionID: "session-b",
+    })
+    await b.done
+    expect(h.entries("mcp-result")).toHaveLength(2)
+    expect(mcpResult(h, 1).content[0]!.text).toContain("B result")
+    await h.dispose()
+  })
+})
+
+describe("the wake ledger", () => {
+  test("two rounds of the same child, distinct notification ids, are both delivered", async () => {
+    const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] }, { hostTools: ["subagent"] })
+    await h.ready()
+    await h.drive({ prompt: userPrompt(wakeBlock("round one")), wakes: ["msg_round1"] })
+    // Same child session and state, a new id: the second round still delivers.
+    await h.drive({ prompt: conversation(wakeBlock("round one"), wakeBlock("round two")), wakes: ["msg_round2"] })
+    expect(h.prompts()).toHaveLength(2)
+    expect(h.prompts()[0]).toContain("round one")
+    expect(h.prompts()[1]).toContain("round two")
+    const row = h.storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[] }
+    expect(row.wakes).toEqual(["msg_round1", "msg_round2"])
+    await h.dispose()
+  })
+
+  test("two notifications in one request become one prompt carrying both, and the count advances by one", async () => {
+    const h = harness({ turns: [[{ text: "both" }]] }, { hostTools: ["subagent"] })
+    await h.ready()
+    await h.drive({
+      prompt: conversation(wakeBlock("first"), wakeBlock("second")),
+      wakes: ["msg_1", "msg_2"],
+    })
+    expect(h.prompts()).toHaveLength(1)
+    expect(h.prompts()[0]).toContain("first")
+    expect(h.prompts()[0]).toContain("second")
+    const row = h.storage.values.get(STORAGE_SESSION + "session-1") as {
+      seen?: { count: number }
+      messages?: number
+      wakes?: string[]
+    }
+    // One prompt carried both blocks: two delivered messages, one accepted prompt.
+    expect(row.seen?.count).toBe(2)
+    expect(row.messages).toBe(1)
+    expect(row.wakes).toEqual(["msg_1", "msg_2"])
+    await h.dispose()
+  })
+
+  test("a committed notification id is refused after a reload, and nothing is sent", async () => {
+    const storage = new MemoryStorage()
+    const h = harness({ turns: [[{ text: "wake" }]] }, { hostTools: ["subagent"], storage })
+    await h.ready()
+    await h.drive({ prompt: userPrompt(wakeBlock("done")), wakes: ["msg_r"] })
+    const row = storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[] }
+    expect(row.wakes).toEqual(["msg_r"])
+    await h.dispose()
+
+    // The plugin is reloaded on the same storage and the same notification arrives again.
+    const revived = harness({ turns: [[{ text: "never" }]] }, { hostTools: ["subagent"], storage })
+    await revived.ready()
+    const second = await revived.settle({ prompt: conversation(wakeBlock("done")), wakes: ["msg_r"] })
+    expect(String(second.error)).toContain("already delivered")
+    expect(revived.prompts()).toHaveLength(0)
+    await revived.dispose()
+  })
+
+  test("the pending set is fed by inbox events and drained by delivery", async () => {
+    const h = harness({ turns: [[{ text: "woken" }]] }, { hostTools: ["subagent"] })
+    await h.ready()
+    h.sessions.inboxEnqueued({
+      sessionID: "session-1",
+      inboxID: "msg_in",
+      item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
+    })
+    // Not a subagent synthetic: never enters the pending set.
+    h.sessions.inboxEnqueued({
+      sessionID: "session-1",
+      inboxID: "msg_other",
+      item: { type: "synthetic", payload: { metadata: { source: "shell" } } },
+    })
+    expect(h.sessions.wakeIdsFor("session-1", ["msg_in", "msg_other", "msg_x"])).toEqual(["msg_in"])
+    await h.drive({ prompt: userPrompt(wakeBlock("woken")), wakes: ["msg_in"] })
+    // Delivered: out of the pending set, committed in the row.
+    expect(h.sessions.wakeIdsFor("session-1", ["msg_in"])).toEqual([])
+    const row = h.storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[] }
+    expect(row.wakes).toEqual(["msg_in"])
+    await h.dispose()
+  })
+})
+
+/** The two-message continuation for the second-round deny test. */
+function continuation2(
+  first: string,
+  second: string,
+  toolCallId: string,
+  output: LanguageModelV3ToolResultOutput,
+): LanguageModelV3Prompt {
+  return [
+    { role: "user", content: [{ type: "text", text: first }] },
+    { role: "user", content: [{ type: "text", text: second }] },
+    {
+      role: "assistant",
+      content: [{ type: "tool-call", toolCallId, toolName: "subagent", input: SUBAGENT_INPUT }],
+    },
+    { role: "tool", content: [{ type: "tool-result", toolCallId, toolName: "subagent", output }] },
+  ]
+}

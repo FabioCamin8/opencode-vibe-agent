@@ -69,6 +69,12 @@ export interface RunInput {
   readonly prompt: LanguageModelV3Prompt
   readonly signal: AbortSignal
   readonly emit: (event: TurnEvent) => void
+  /**
+   * The background-notification ids this request carries, read from the
+   * `context` hook's provider-option channel (ARCHITECTURE §3.9). Only meaningful
+   * when `hostTools` is on; ignored otherwise.
+   */
+  readonly wakes?: readonly string[]
 }
 
 /** Public plugin storage, as the host exposes it. */
@@ -166,13 +172,24 @@ interface Call extends AnnouncedCall {
   consumed: boolean
   /** A terminal update settled it; a second one is ignored. */
   settled: boolean
+  /**
+   * A bridged host tool: its announcement and result are not streamed, because
+   * the parked call is injected as its own host tool-call and its result
+   * travels through the continuation request, not the stream (§4.6).
+   */
+  bridged: boolean
 }
 
 /** One call's announcement, as the permission relay sees it. */
 interface Live {
   readonly sessionID: string
   readonly agent: string
-  readonly emit: (event: TurnEvent) => void
+  /**
+   * The sink the turn's events go to. A parked bridged call ends the first
+   * stream with `tool-calls`; the continuation request rebinds this to its own
+   * stream, so the rest of the turn (including its real finish) lands there.
+   */
+  emit: (event: TurnEvent) => void
   readonly fenced: { value: boolean }
   readonly finished: { value: boolean }
   /** Set when the turn starts closing: every later ask is cancelled, never asserted. */
@@ -189,7 +206,7 @@ interface Live {
   /** The accepted-message count this prompt leaves behind, when the count is known. */
   messages?: number
   /** The marker this turn wrote, kept so an unsettled turn blocks the next one here too. */
-  marker?: { readonly inflight: Seen; readonly prior?: Seen; readonly messages?: number }
+  marker?: { readonly inflight: Seen & { readonly wakes?: readonly string[] }; readonly prior?: Seen; readonly messages?: number }
   /** Set by the first notification after the prompt: Vibe took the request. */
   acknowledged?: boolean
   /** The durable write that acknowledgement issued, joined before the turn records. */
@@ -214,6 +231,10 @@ interface Live {
    */
   readonly abandoned: Promise<void>
   readonly abandon: () => void
+  /** Resolves when the turn has fully ended, after its finish was emitted. */
+  readonly done: Promise<void>
+  /** The background-notification ids this turn's prompt delivers (§3.9). */
+  wakes?: readonly string[]
 }
 
 interface Entry {
@@ -257,7 +278,13 @@ interface Entry {
    * describes a seed, and `messages` the accepted count it started from, absent when
    * the row predates that count.
    */
-  unverified?: { readonly inflight: Seen; readonly prior?: Seen; readonly messages?: number }
+  unverified?: {
+    readonly inflight: Seen & { readonly wakes?: readonly string[] }
+    readonly prior?: Seen
+    readonly messages?: number
+    /** Every wake id the row claims, committed plus in-flight. */
+    readonly wakes?: string[]
+  }
   /** The user messages a `session/load` replay carried, in arrival order. */
   replayed?: string[]
   /** The `messageId` `replayed` ends with, so that message's chunks concatenate. */
@@ -272,6 +299,12 @@ interface Entry {
    * written for one model says nothing about the next.
    */
   pinned?: { readonly model: string; readonly thinking?: string }
+  /**
+   * The background-notification ids already delivered to Vibe, persisted in the
+   * session row (§3.9). A request carrying one of them again is refused rather
+   * than replayed — never keyed on child session, state or text, only on the id.
+   */
+  wakes?: string[]
   live?: Live
 }
 
@@ -485,6 +518,12 @@ export class Sessions {
   /** Parked bridged calls, keyed `sessionID|rpcId`. */
   private readonly parks = new Map<string, Park>()
   private parkSeq = 0
+  /**
+   * Background-notification ids seen on the bus but not yet delivered, per
+   * OpenCode session (§3.9). The `context` hook intersects this with a
+   * request's message ids; the turn that delivers them commits and removes them.
+   */
+  private readonly pendingWakes = new Map<string, Set<string>>()
   private disposed = false
 
   constructor(private readonly options: SessionOptions) {
@@ -518,6 +557,13 @@ export class Sessions {
       )
     }
     this.launchable(input.sessionID)
+    // A request that carries the native result of a parked bridged call is a
+    // continuation of the running turn: it resolves inside that turn and never
+    // re-enters the serialised queue, which the running turn still holds (§4.6).
+    if (this.bridge !== undefined) {
+      const parks = this.parksToResolve(input.sessionID, input.prompt)
+      if (parks.length > 0) return this.continueTurn(input, parks)
+    }
     this.note("turn.queued", { sessionID: input.sessionID })
     return this.serialised(input.sessionID, () => this.turn(input))
   }
@@ -526,6 +572,7 @@ export class Sessions {
   async stop(sessionID: string, reason: string): Promise<void> {
     this.closed.add(sessionID)
     this.abandonParks(sessionID, `session stopped: ${reason}`)
+    this.pendingWakes.delete(sessionID)
     const entry = this.entries.get(sessionID)
     if (!entry) return
     if (entry.live) await this.fence(entry.live, reason)
@@ -591,6 +638,20 @@ export class Sessions {
       entry.stale = CANNOT_RESUME
     }
     if (entry.stale !== undefined) throw new Refused(entry.stale)
+    // A background notification already delivered to Vibe is never delivered
+    // again: the ledger is keyed on the notification id alone, never on child
+    // session, state or text, so a second round of the same child is a new id
+    // and still delivers (§3.9).
+    if (this.bridge !== undefined && input.wakes !== undefined && input.wakes.length > 0) {
+      const committed = new Set(entry.wakes ?? [])
+      const duplicate = input.wakes.find((id) => committed.has(id))
+      if (duplicate !== undefined) {
+        throw new Refused(
+          `vibe-agent: the background notification ${duplicate} was already delivered to Vibe, so this request ` +
+            "is refused rather than replayed. Nothing was sent to Vibe.",
+        )
+      }
+    }
     // Checked after the restore, so a request aborted while the mapping was being
     // read never spawns a child and never leaves one to join.
     if (input.signal.aborted) {
@@ -618,11 +679,16 @@ export class Sessions {
     const abandoned = new Promise<void>((resolve) => {
       abandon = resolve
     })
+    let resolveDone = () => {}
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve
+    })
     const live: Live = {
       sessionID,
       agent: input.agent,
       abandoned,
       abandon,
+      done,
       emit: input.emit,
       fenced: { value: false },
       finished: { value: false },
@@ -630,6 +696,7 @@ export class Sessions {
       calls: new Map(),
       fibers: new Set(),
       delivered: false,
+      ...(input.wakes === undefined || input.wakes.length === 0 ? {} : { wakes: input.wakes }),
     }
     entry.live = live
     try {
@@ -639,6 +706,7 @@ export class Sessions {
       // A turn that ends with a park still injected never answers it: the park
       // is failed closed rather than left for a caller that is gone.
       this.abandonParks(sessionID, "turn ended")
+      resolveDone()
     }
   }
 
@@ -660,6 +728,7 @@ export class Sessions {
     if (!value || typeof value !== "object") return
     const record = value as Record<string, unknown>
     if (typeof record.vibeSessionId !== "string" || record.vibeSessionId.length === 0) return
+    if (isStringArray(record.wakes) && record.wakes.length > 0) entry.wakes = [...record.wakes]
     if (isSeen(record.inflight)) {
       // The host died — or the write that closes the turn failed and so did its
       // invalidation — between Vibe accepting these messages and the count being
@@ -669,19 +738,35 @@ export class Sessions {
       // than the marker started from, and refuses the session when the replay cannot
       // prove either way. `seen` keeps the delivered count the marker was written
       // over, absent for a seed, and `messages` the accepted count it started from,
-      // absent when the row predates that count.
-      const marker = record.inflight as { readonly messages?: unknown }
+      // absent when the row predates that count. The marker's `wakes` are the
+      // notification ids the request carried, so a proven recovery commits them.
+      const marker = record.inflight as { readonly messages?: unknown; readonly wakes?: unknown }
+      const wakes = [...(isStringArray(record.wakes) ? record.wakes : []), ...(isStringArray(marker.wakes) ? marker.wakes : [])]
       entry.vibeSessionId = record.vibeSessionId
       entry.unverified = {
         inflight: record.inflight,
         ...(isSeen(record.seen) ? { prior: record.seen } : {}),
         ...(isCount(marker.messages) ? { messages: marker.messages } : {}),
+        ...(wakes.length > 0 ? { wakes } : {}),
       }
       return
     }
     entry.vibeSessionId = record.vibeSessionId
     if (isSeen(record.seen)) entry.seen = record.seen
     if (isCount(record.messages)) entry.messages = record.messages
+  }
+
+  /**
+   * Commits the notification ids a turn's accepted prompt delivered: appended
+   * once to the in-memory ledger, removed from the pending set (§3.9).
+   */
+  private commitWakes(entry: Entry, live: Live): void {
+    if (live.wakes === undefined) return
+    const known = new Set(entry.wakes ?? [])
+    const fresh = live.wakes.filter((id) => !known.has(id))
+    if (fresh.length === 0) return
+    entry.wakes = [...(entry.wakes ?? []), ...fresh]
+    for (const id of fresh) this.pendingWakes.get(entry.sessionID)?.delete(id)
   }
 
   /**
@@ -701,12 +786,14 @@ export class Sessions {
     const vibeSessionId = entry.vibeSessionId
     if (seen === undefined || vibeSessionId === undefined) return
     if (live.messages !== undefined) entry.messages = live.messages
+    this.commitWakes(entry, live)
     entry.unverified = undefined
     live.ack = this.options.store
       .set(STORAGE_SESSION + entry.sessionID, {
         vibeSessionId,
         seen,
         ...(live.messages === undefined ? {} : { messages: live.messages }),
+        ...(entry.wakes === undefined ? {} : { wakes: [...entry.wakes] }),
       } as never)
       .catch(() => {})
   }
@@ -770,6 +857,13 @@ export class Sessions {
     }
     entry.seen = inflight
     entry.unverified = undefined
+    // The replay proved the marker's messages arrived, so the notification ids
+    // that request carried are committed with them.
+    const committed = entry.wakes
+    if (unverified.wakes !== undefined && unverified.wakes.length > 0) {
+      entry.wakes = unverified.wakes
+      for (const id of unverified.wakes) this.pendingWakes.get(entry.sessionID)?.delete(id)
+    }
     const stored = await this.persist(entry, inflight, unverified.messages + 1)
     if (stored !== undefined) {
       // The recovery could not be recorded, so this session is still unproven: the turn
@@ -778,6 +872,7 @@ export class Sessions {
       entry.seen = undefined
       entry.unverified = unverified
       entry.messages = unverified.messages
+      entry.wakes = committed
       throw new Refused(
         `vibe-agent: this request was not sent: the saved Vibe session was recovered but that recovery could not ` +
           `be recorded (${stored.message.replace(/^vibe-agent: /, "")}), so what the session holds is still unproven. ` +
@@ -793,16 +888,23 @@ export class Sessions {
    * lets the session continue (`confirm`). A settled turn overwrites it with the
    * delivered count in `persist`, and Vibe's first notification already did.
    */
-  private async mark(entry: Entry, delivering: Seen): Promise<void> {
+  private async mark(entry: Entry, delivering: Seen, wakes?: readonly string[]): Promise<void> {
     if (entry.vibeSessionId === undefined) return
     const key = STORAGE_SESSION + entry.sessionID
     const row: Record<string, unknown> = {
       ...(entry.vibeSessionId === undefined ? {} : { vibeSessionId: entry.vibeSessionId }),
       ...(entry.seen === undefined ? {} : { seen: entry.seen }),
       ...(entry.messages === undefined ? {} : { messages: entry.messages }),
+      ...(entry.wakes === undefined ? {} : { wakes: [...entry.wakes] }),
       // The count this request started from: recovery needs it to tell this request
-      // apart from an earlier one that carried the same text.
-      inflight: { ...delivering, ...(entry.messages === undefined ? {} : { messages: entry.messages }) },
+      // apart from an earlier one that carried the same text. The notification ids
+      // the request carries travel inside the marker, so a proven recovery commits
+      // exactly them (§3.9).
+      inflight: {
+        ...delivering,
+        ...(wakes === undefined || wakes.length === 0 ? {} : { wakes: [...wakes] }),
+        ...(entry.messages === undefined ? {} : { messages: entry.messages }),
+      },
     }
     try {
       await this.options.store.set(key, row as never)
@@ -832,6 +934,7 @@ export class Sessions {
         vibeSessionId: entry.vibeSessionId,
         ...(entry.seen === undefined ? {} : { seen: entry.seen }),
         ...(entry.messages === undefined ? {} : { messages: entry.messages }),
+        ...(entry.wakes === undefined ? {} : { wakes: [...entry.wakes] }),
       } as never)
     } catch {
       // The marker stays, and the session stays refused.
@@ -859,6 +962,7 @@ export class Sessions {
         vibeSessionId: entry.vibeSessionId,
         seen,
         ...(messages === undefined ? {} : { messages }),
+        ...(entry.wakes === undefined ? {} : { wakes: [...entry.wakes] }),
       } as never)
       return undefined
     } catch (error) {
@@ -939,11 +1043,15 @@ export class Sessions {
       live.messages = entry.messages === undefined ? undefined : entry.messages + 1
       // Exactly what `mark` writes, so the in-memory reading and the durable one agree.
       live.marker = {
-        inflight: { ...delivering, ...(entry.messages === undefined ? {} : { messages: entry.messages }) },
+        inflight: {
+          ...delivering,
+          ...(live.wakes === undefined || live.wakes.length === 0 ? {} : { wakes: [...live.wakes] }),
+          ...(entry.messages === undefined ? {} : { messages: entry.messages }),
+        },
         ...(entry.seen === undefined ? {} : { prior: entry.seen }),
         ...(entry.messages === undefined ? {} : { messages: entry.messages }),
       }
-      await this.mark(entry, delivering)
+      await this.mark(entry, delivering, live.wakes)
       try {
         // The mark is the last wait before the prompt, and a cancel can land inside
         // it: nothing is sent then, so the marker must not claim a request was
@@ -1000,6 +1108,9 @@ export class Sessions {
       else if (live.delivered && live.accepted !== true && live.marker !== undefined) {
         entry.unverified = live.marker
       }
+      // An accepted prompt delivered the notification ids it carried: they are
+      // committed to the in-memory ledger and persisted with the turn's row.
+      if (live.accepted === true) this.commitWakes(entry, live)
       const stored =
         live.accepted === true ? await this.persist(entry, seenOf(plan.keys), live.messages) : undefined
       // A turn that settled for any reason still consumed what Vibe counted: the
@@ -1470,15 +1581,26 @@ export class Sessions {
       // Vibe announces a call with its input before it asks; an update without an
       // input is not enough to publish a call whose arguments OpenCode must judge.
       if (tool === undefined || rawInput === undefined) return
-      call = { id, tool, rawInput, consumed: false, settled: false }
+      call = { id, tool, rawInput, consumed: false, settled: false, bridged: this.isBridged(tool) }
       live.calls.set(id, call)
-      live.emit({ type: "tool-call", id, tool, input: rawInput })
+      // A bridged call is not streamed: the park injects it as a host tool-call
+      // and its result comes back through the continuation, not the stream.
+      if (!call.bridged) live.emit({ type: "tool-call", id, tool, input: rawInput })
     }
     const status = typeof update.status === "string" ? update.status : undefined
     if (call.settled || (status !== "completed" && status !== "failed")) return
     call.settled = true
     const failure = status === "failed"
-    live.emit({ type: "tool-result", id, tool: call.tool, text: resultText(update, failure), isError: failure })
+    if (!call.bridged) {
+      live.emit({ type: "tool-result", id, tool: call.tool, text: resultText(update, failure), isError: failure })
+    }
+  }
+
+  /** Whether an announced tool is one of this activation's bridged host tools. */
+  private isBridged(tool: string): boolean {
+    if (this.bridge === undefined) return false
+    const prefix = this.bridge.prefix
+    return tool.startsWith(prefix) && (this.options.hostTools ?? []).includes(tool.slice(prefix.length))
   }
 
   /** The finish of one turn: settle open calls as errors, then report per-turn usage. */
@@ -1486,7 +1608,7 @@ export class Sessions {
     if (live.finished.value) return
     live.finished.value = true
     for (const call of live.calls.values()) {
-      if (call.settled) continue
+      if (call.settled || call.bridged) continue
       call.settled = true
       live.emit({
         type: "tool-result",
@@ -1725,6 +1847,112 @@ export class Sessions {
       `OpenCode's policy — for example {permissions:[{action:${JSON.stringify(park.action)},resource:${JSON.stringify(resources[0])},effect:"allow"}]} ` +
       `in opencode.json — or run the ${park.tool} call from OpenCode directly.`
     this.onAbandon(park, "unattended permission ask", diagnostic)
+  }
+
+  /**
+   * The parks of one session that this request's tool results answer: a
+   * continuation is a request whose `role: "tool"` parts name a parked call's
+   * injected id. Matched by toolCallId only — never by child session, state or
+   * text.
+   */
+  private parksToResolve(sessionID: string, prompt: LanguageModelV3Prompt): Park[] {
+    const ids = new Set<string>()
+    for (const message of prompt) {
+      if (message.role !== "tool") continue
+      for (const part of message.content) {
+        if (part.type === "tool-result") ids.add(part.toolCallId)
+      }
+    }
+    if (ids.size === 0) return []
+    return [...this.parks.values()].filter((park) => park.sessionID === sessionID && ids.has(park.toolCallId))
+  }
+
+  /**
+   * A continuation of the running turn: it resolves the parks from its own
+   * prompt, rebinds the turn's sink to this request's stream and resolves when
+   * the turn ends — inside the turn, never through the serialised queue, which
+   * the running turn still holds (§4.6, §3.1). No prompt is sent: Vibe's turn
+   * is still inside the original `session/prompt`, waiting on the bridged call
+   * this result answers. A late result for a park that was already failed or
+   * resolved is discarded, never replayed.
+   */
+  private async continueTurn(input: RunInput, parks: Park[]): Promise<void> {
+    const entry = this.entries.get(input.sessionID)
+    const live = entry?.live
+    this.note("turn.continuation", { sessionID: input.sessionID, calls: parks.map((park) => park.toolCallId) })
+    const onAbort = () => {
+      if (live && !live.fenced.value) void this.fence(live, "aborted")
+    }
+    input.signal.addEventListener("abort", onAbort, { once: true })
+    try {
+      if (live === undefined || live.fenced.value) {
+        // The turn is gone: every park was already failed closed, so these
+        // results are late and are discarded.
+        for (const park of parks) {
+          this.note("park.late_result", { sessionID: park.sessionID, toolCallId: park.toolCallId, state: park.state })
+        }
+        input.emit({ type: "finish", reason: "stop", raw: "abandoned" })
+        return
+      }
+      for (const park of parks) {
+        const result = toolResultOf(input.prompt, park.toolCallId)
+        if (park.state !== "injected" || result === undefined) {
+          this.note("park.late_result", { sessionID: park.sessionID, toolCallId: park.toolCallId, state: park.state })
+          continue
+        }
+        park.state = "resolved"
+        // The native result crosses the MCP boundary as a result — `isError`
+        // for a deny or decline, so Vibe keeps the text — never a JSON-RPC error.
+        park.transport.reply(park.rpcId, {
+          ok: !result.isError,
+          ...(result.isError ? { isError: true } : {}),
+          content: [{ type: "text", text: result.text }],
+        })
+        this.note("park.resolved", {
+          sessionID: park.sessionID,
+          toolCallId: park.toolCallId,
+          rpcId: park.rpcId,
+          isError: result.isError,
+        })
+      }
+      live.emit = input.emit
+      await live.done
+    } finally {
+      input.signal.removeEventListener("abort", onAbort)
+    }
+  }
+
+  /**
+   * `session.inbox.enqueued` (ARCHITECTURE §3.9): a synthetic subagent
+   * notification is remembered per session until a request delivers it. Only
+   * the notification id is kept — never the child session, state or text.
+   */
+  inboxEnqueued(data: unknown): void {
+    if (this.bridge === undefined) return
+    const record = data as
+      | {
+          sessionID?: unknown
+          inboxID?: unknown
+          item?: { type?: unknown; payload?: { metadata?: { source?: unknown } } }
+        }
+      | undefined
+    if (typeof record?.sessionID !== "string" || typeof record.inboxID !== "string") return
+    if (record.item?.type !== "synthetic" || record.item.payload?.metadata?.source !== "subagent") return
+    const set = this.pendingWakes.get(record.sessionID) ?? new Set<string>()
+    set.add(record.inboxID)
+    this.pendingWakes.set(record.sessionID, set)
+    this.note("wake.enqueued", { sessionID: record.sessionID, notification: record.inboxID })
+  }
+
+  /**
+   * The notification ids one request carries, in message order: the
+   * intersection of the request's message ids with the session's pending set.
+   * The `context` hook publishes exactly these under the wake channel.
+   */
+  wakeIdsFor(sessionID: string, messageIds: ReadonlyArray<unknown>): string[] {
+    const pending = this.pendingWakes.get(sessionID)
+    if (pending === undefined) return []
+    return messageIds.filter((id): id is string => typeof id === "string" && pending.has(id))
   }
 
   // ------------------------------------------------------------------ fencing
@@ -1968,4 +2196,50 @@ function valueOf(rawInput: unknown, field: string): string | undefined {
 function sameResources(left: ReadonlyArray<string> | undefined, right: ReadonlyArray<string>): boolean {
   if (left === undefined) return true
   return left.length === right.length && left.every((resource) => right.includes(resource))
+}
+
+/** Whether a stored value is an array of strings. */
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string")
+}
+
+/**
+ * The native result one continuation request carries for a parked call: the
+ * tool-result part's output as text, with `isError` for a deny (`execution-denied`,
+ * `error-text`, `error-json`). That flag is what becomes the MCP result's
+ * `isError`, so a refusal stays distinguishable from a transport failure.
+ */
+function toolResultOf(
+  prompt: LanguageModelV3Prompt,
+  toolCallId: string,
+): { readonly text: string; readonly isError: boolean } | undefined {
+  for (const message of prompt) {
+    if (message.role !== "tool") continue
+    for (const part of message.content) {
+      if (part.type !== "tool-result" || part.toolCallId !== toolCallId) continue
+      const output = part.output
+      switch (output.type) {
+        case "text":
+          return { text: output.value, isError: false }
+        case "json":
+          return { text: JSON.stringify(output.value), isError: false }
+        case "error-text":
+          return { text: output.value, isError: true }
+        case "error-json":
+          return { text: JSON.stringify(output.value), isError: true }
+        case "execution-denied":
+          return { text: output.reason ?? "The tool call was denied.", isError: true }
+        case "content":
+          return {
+            text:
+              output.value
+                .filter((block) => block.type === "text")
+                .map((block) => block.text)
+                .join("\n") || "The call completed.",
+            isError: false,
+          }
+      }
+    }
+  }
+  return undefined
 }

@@ -31,6 +31,7 @@ import {
   PROVIDER_PACKAGE,
   ROUTE_HEADER,
   STORAGE_CATALOG,
+  WAKE_CHANNEL,
 } from "./config.ts"
 import {
   Sessions,
@@ -235,6 +236,38 @@ export default Plugin.define({
                   }).data
                   if (!data?.sessionID || typeof data.action !== "string") return
                   await sessions.permissionAsked({ sessionID: data.sessionID, action: data.action, resources: data.resources })
+                }),
+              ),
+              Effect.catchCause(() => Effect.void),
+            ),
+        )
+
+        // The wake channel (§3.9): a subagent background notification is enqueued
+        // on the bus before the request that carries it is built, and the ids
+        // cannot travel in the prompt itself — core strips them — so the
+        // `context` hook intersects the pending set with the request's message
+        // ids and publishes them as a provider option the model reads back in
+        // `doStream`. With the option off neither hook nor subscription exists.
+        yield* ctx.session.hook(
+          "context",
+          (event) =>
+            Effect.sync(() => {
+              const ids = sessions.wakeIdsFor(
+                event.sessionID,
+                event.messages.map((message) => message.id),
+              )
+              if (ids.length > 0) event.options[WAKE_CHANNEL] = { notifications: ids }
+            }),
+          { providerID: PROVIDER_ID },
+        )
+        yield* Effect.forkScoped(
+          ctx.event
+            .subscribe({ types: ["session.inbox.enqueued"] })
+            .pipe(
+              Stream.runForEach((event) =>
+                Effect.promise(async () => {
+                  const data = (event as { data?: unknown }).data
+                  if (data !== undefined) sessions.inboxEnqueued(data)
                 }),
               ),
               Effect.catchCause(() => Effect.void),

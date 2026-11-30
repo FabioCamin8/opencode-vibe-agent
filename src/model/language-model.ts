@@ -24,6 +24,7 @@ import {
   ROUTE_HEADER,
   SESSION_HEADER,
   UTILITY_SETTING,
+  WAKE_CHANNEL,
   parseKind,
   parseMode,
 } from "../config.ts"
@@ -86,6 +87,7 @@ export class VibeLanguageModel implements LanguageModelV3 {
           mode: parseMode(settings.mode),
           prompt: options.prompt,
           signal,
+          ...(settings.wakes === undefined ? {} : { wakes: settings.wakes }),
           emit: (event) => {
             if (controller.cancelled) return
             for (const part of convert(event)) start.enqueue(part)
@@ -149,14 +151,21 @@ function refused(message: string): ReadableStream<LanguageModelV3StreamPart> {
  * The model options this provider reads, out of `providerOptions["vibe-agent"]`:
  * `thinking` is the model variant OpenCode selected (`Model.VariantID` with
  * `settings: { thinking }`) and `mode` is the approval policy of §4.4, so both
- * are settable per OMO agent through OpenCode's model options.
+ * are settable per OMO agent through OpenCode's model options. `wakes` is the
+ * wake channel (§3.9): the background-notification ids the `context` hook
+ * attached to this very request, which only exist when `hostTools` is on.
  */
-export function providerOptions(value: unknown): { thinking?: string; mode?: string } {
+export function providerOptions(value: unknown): { thinking?: string; mode?: string; wakes?: string[] } {
   if (!value || typeof value !== "object") return {}
   const record = value as Record<string, unknown>
+  const channel = record[WAKE_CHANNEL] as { notifications?: unknown } | undefined
+  const notifications = Array.isArray(channel?.notifications)
+    ? channel.notifications.filter((id): id is string => typeof id === "string" && id.length > 0)
+    : []
   return {
     ...(typeof record.thinking === "string" && record.thinking.length > 0 ? { thinking: record.thinking } : {}),
     ...(typeof record.mode === "string" && record.mode.length > 0 ? { mode: record.mode } : {}),
+    ...(notifications.length > 0 ? { wakes: notifications } : {}),
   }
 }
 

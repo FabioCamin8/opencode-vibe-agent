@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Opt-in host-tool bridge: the `hostTools` plugin option (off by default; absent or empty is byte-identical to 0.1.1)
+  exposes allowlisted OpenCode native tools — this build bridges only `subagent` — inside Vibe-hosted sessions through
+  a private per-session MCP server. Parked calls are executed by the native tool inside the running turn, denials and
+  refusals return as `isError` tool results, an unattended policy ask for a bridged tool is rejected as published with
+  a diagnostic naming the OpenCode permission rule to allow, and the child's later result is delivered as a wake
+  (one prompt per drained batch, committed notification ids persisted and never replayed). The `bridgeBinary` option
+  selects the JavaScript runtime for the bridge (default: `node` on `PATH`, then bun).
+
 ## [0.1.1] — 2026-11-30
 
 ### Fixed

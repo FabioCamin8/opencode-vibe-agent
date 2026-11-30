@@ -4,6 +4,7 @@
 // Everything is deterministic: the fake agent answers from its script, the
 // permission assertion is a fake Effect, and no model or network is involved.
 
+import { randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -12,6 +13,8 @@ import { Effect } from "effect"
 import {
   Sessions,
   type DirectorySource,
+  type PendingPermission,
+  type PermissionWatch,
   type RunInput,
   type SessionStore,
 } from "../../src/acp/sessions.ts"
@@ -21,6 +24,9 @@ import type { SessionKind } from "../../src/config.ts"
 import type { SpawnSeam } from "../../src/runtime/process.ts"
 
 export const AGENT = join(import.meta.dir, "..", "fake", "agent.ts")
+
+/** The private bridge script the harness points `mcpServers` at. */
+export const BRIDGE_SCRIPT = join(import.meta.dir, "..", "..", "src", "bridge.mjs")
 
 export interface LogEntry {
   readonly t: number
@@ -126,6 +132,12 @@ export interface HarnessOptions {
   readonly directory?: DirectorySource
   /** How long a cancel gets before the tree is retired. */
   readonly cancelSettleMs?: number
+  /** The opt-in host tools to bridge; absent leaves the bridge unattached. */
+  readonly hostTools?: readonly string[]
+  /** The runtime that runs the bridge script; defaults to this process's own. */
+  readonly bridgeBinary?: string
+  /** The host's pending-permission surface, for the unattended-ask path. */
+  readonly permissionWatch?: PermissionWatch
 }
 
 export interface Harness {
@@ -142,9 +154,13 @@ export interface Harness {
   prompts(): string[]
   /** The environment the child received, for the named variables only. */
   childEnv(): Record<string, string | null>
+  /** Binds the bridge listener, when the harness has one. */
+  ready(): Promise<void>
   drive(options: DriveOptions): Promise<LanguageModelV3StreamPart[]>
   /** Runs one turn and returns the parts it emitted, even when the turn throws. */
   settle(options: DriveOptions): Promise<Settled>
+  /** Runs one turn while exposing its parts as they arrive. */
+  driveLive(options: DriveOptions): LiveTurn
   dispose(): Promise<void>
 }
 
@@ -158,6 +174,28 @@ export interface DriveOptions {
   readonly thinking?: string
   readonly mode?: "ask" | "accept-edits" | "smart-approve" | "auto-approve"
   readonly signal?: AbortSignal
+  /** The background-notification ids this request carries (§3.9). */
+  readonly wakes?: readonly string[]
+}
+
+/** One turn driven live: its parts so far, and its settled result. */
+export interface LiveTurn {
+  readonly parts: LanguageModelV3StreamPart[]
+  readonly done: Promise<Settled>
+}
+
+/** A pending-permission surface a test controls, as `ctx.permission` would be. */
+export class MemoryPermissionWatch implements PermissionWatch {
+  readonly pending: PendingPermission[] = []
+  readonly replies: Array<{ sessionID: string; requestID: string; decision: string; message?: string }> = []
+  async list(sessionID: string): Promise<ReadonlyArray<PendingPermission>> {
+    return this.pending.filter((request) => request.sessionID === sessionID)
+  }
+  async reply(sessionID: string, requestID: string, decision: "reject", message?: string): Promise<void> {
+    this.replies.push({ sessionID, requestID, decision, ...(message === undefined ? {} : { message }) })
+    const index = this.pending.findIndex((request) => request.id === requestID)
+    if (index >= 0) this.pending.splice(index, 1)
+  }
 }
 
 export function harness(script: unknown, options: HarnessOptions = {}): Harness {
@@ -176,6 +214,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     ...process.env,
     MISTRAL_API_KEY: "synthetic-not-a-real-key",
   }
+  const hostTools = options.hostTools?.length !== undefined && options.hostTools.length > 0 ? options.hostTools : undefined
   const sessions = new Sessions({
     launcher: {
       binary: process.execPath,
@@ -187,6 +226,17 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     assert: options.assert ?? allowing(assertions),
     directory: options.directory ?? (async () => cwd),
     ...(options.cancelSettleMs === undefined ? {} : { cancelSettleMs: options.cancelSettleMs }),
+    ...(hostTools === undefined ? {} : { hostTools }),
+    ...(hostTools === undefined
+      ? {}
+      : {
+          bridge: {
+            binary: options.bridgeBinary ?? process.execPath,
+            script: BRIDGE_SCRIPT,
+            token: randomUUID(),
+          },
+        }),
+    ...(options.permissionWatch === undefined ? {} : { permissionWatch: options.permissionWatch }),
     note: (event, data) => events.push(data === undefined ? { event } : { event, data }),
   })
 
@@ -218,8 +268,14 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
       const path = join(dir, "child-env.json")
       return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Record<string, string | null>) : {}
     },
+    ready: () => sessions.ready(),
     drive: async (drive) => driveTurn(sessions, { ...drive, directory: drive.directory ?? cwd }),
     settle: (drive) => settleTurn(sessions, { ...drive, directory: drive.directory ?? cwd }),
+    driveLive: (drive) => {
+      const parts: LanguageModelV3StreamPart[] = []
+      const done = settleTurn(sessions, { ...drive, directory: drive.directory ?? cwd }, parts)
+      return { parts, done }
+    },
     dispose: async () => {
       await sessions.dispose()
       clearInterval(host)
@@ -241,8 +297,12 @@ export async function driveTurn(sessions: Sessions, options: DriveOptions): Prom
 }
 
 /** Runs one turn without throwing, so a failed turn's stream can be inspected. */
-export async function settleTurn(sessions: Sessions, options: DriveOptions): Promise<Settled> {
-  const parts: LanguageModelV3StreamPart[] = []
+export async function settleTurn(
+  sessions: Sessions,
+  options: DriveOptions,
+  sink?: LanguageModelV3StreamPart[],
+): Promise<Settled> {
+  const parts: LanguageModelV3StreamPart[] = sink ?? []
   const convert = converter()
   const input: RunInput = {
     sessionID: options.sessionID ?? "session-1",
@@ -253,6 +313,7 @@ export async function settleTurn(sessions: Sessions, options: DriveOptions): Pro
     ...(options.mode === undefined ? {} : { mode: options.mode }),
     prompt: options.prompt,
     signal: options.signal ?? new AbortController().signal,
+    ...(options.wakes === undefined ? {} : { wakes: options.wakes }),
     emit: (event: TurnEvent) => {
       for (const part of convert(event)) parts.push(part)
     },

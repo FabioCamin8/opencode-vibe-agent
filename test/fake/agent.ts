@@ -44,6 +44,13 @@
 //   { "permission": { "id": "c1", "scope": ["outside_directory"] } }
 //   { "permissions": [{ "id": "c1" }, { "id": "c2" }] }   // concurrent asks
 //   { "backgroundPermission": { "id": "c1" } }            // ask, without waiting
+//   { "mcpCall": { "server": "opencode-host", "tool": "subagent", "input": {…} } }
+//                                  // send tools/call to a spawned MCP server and
+//                                  // await its answer (blocks the step, as Vibe's
+//                                  // own bridged call blocks its turn)
+//   { "mcpCallAsync": { … } }       // the same, without awaiting
+//   { "mcpKill": true | "name" }    // kill the spawned MCP server, closing its
+//                                  // transport to the plugin mid-call
 //   { "failPrompt": "message", "failCode": -32603 }  // answer the in-flight prompt with
 //                                  // an error carrying that code (default -32000)
 //   { "spawnDescendant": "pid-file" }  // start a grandchild that outlives this one
@@ -59,6 +66,137 @@ interface Ask {
   readonly options?: ReadonlyArray<{ readonly optionId: string; readonly kind?: string; readonly name?: string }>
   /** Scopes put on the grant options' `_meta.required_permissions`, as Vibe does. */
   readonly scope?: ReadonlyArray<string>
+}
+
+/** One `tools/call` the script sends to an MCP server spawned from `mcpServers`. */
+interface McpCall {
+  readonly server?: string
+  readonly tool: string
+  readonly input?: unknown
+}
+
+/** An MCP server the fake spawns from a session's `mcpServers`, as Vibe does. */
+interface McpChild {
+  readonly name: string
+  readonly child: ReturnType<typeof Bun.spawn>
+  readonly stdin: { write(chunk: string): unknown }
+  readonly waiting: Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>
+  nextId: number
+  buffer: string
+}
+
+const mcps = new Map<string, McpChild>()
+
+/** Sends one JSON-RPC request to a spawned MCP server and awaits its answer. */
+function mcpRequest(mcp: McpChild, method: string, params: unknown): Promise<unknown> {
+  const id = mcp.nextId++
+  mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n")
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      mcp.waiting.delete(id)
+      reject(new Error(`${method} timed out`))
+    }, 20_000)
+    timer.unref?.()
+    mcp.waiting.set(id, {
+      resolve: (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      reject: (error) => {
+        clearTimeout(timer)
+        reject(error)
+      },
+    })
+  })
+}
+
+function mcpNotify(mcp: McpChild, method: string, params: unknown): void {
+  mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n")
+}
+
+/**
+ * Spawns every server a `session/new` / `session/load` declares and runs the
+ * MCP handshake Vibe runs: `initialize`, `notifications/initialized`,
+ * `tools/list`. The tools the bridge advertises are logged, so a test can
+ * prove what Vibe was offered.
+ */
+function mcpSpawnAll(servers: unknown): void {
+  if (!Array.isArray(servers)) return
+  for (const server of servers as ReadonlyArray<Record<string, unknown>>) {
+    const name = String(server.name ?? "mcp")
+    if (mcps.has(name)) continue
+    const command = String(server.command ?? "")
+    const args = Array.isArray(server.args) ? server.args.map(String) : []
+    const env: Record<string, string> = { ...process.env } as Record<string, string>
+    if (Array.isArray(server.env)) {
+      for (const entry of server.env as ReadonlyArray<Record<string, unknown>>) {
+        env[String(entry.name)] = String(entry.value)
+      }
+    }
+    const child = Bun.spawn([command, ...args], { cwd: stateDir, env, stdio: ["pipe", "pipe", "pipe"] })
+    const stdin = child.stdin
+    if (!stdin || typeof stdin === "number") {
+      log({ ev: "mcp-error", name, error: "the spawned server has no stdin pipe" })
+      continue
+    }
+    const mcp: McpChild = { name, child, stdin, waiting: new Map(), nextId: 1, buffer: "" }
+    mcps.set(name, mcp)
+    log({ ev: "mcp-spawn", name, command, args })
+    void (async () => {
+      try {
+        const decoder = new TextDecoder()
+        for await (const chunk of child.stdout) {
+          mcp.buffer += decoder.decode(chunk, { stream: true })
+          let index = mcp.buffer.indexOf("\n")
+          while (index >= 0) {
+            const line = mcp.buffer.slice(0, index).trim()
+            mcp.buffer = mcp.buffer.slice(index + 1)
+            if (line.length > 0) {
+              let message: Record<string, unknown>
+              try {
+                message = JSON.parse(line) as Record<string, unknown>
+              } catch {
+                message = {}
+              }
+              const id = message.id
+              if (typeof id === "number" && (message.result !== undefined || message.error !== undefined)) {
+                const waiter = mcp.waiting.get(id)
+                mcp.waiting.delete(id)
+                if (waiter) {
+                  if (message.error !== undefined) waiter.reject(new Error(JSON.stringify(message.error)))
+                  else waiter.resolve(message.result)
+                }
+              }
+            }
+            index = mcp.buffer.indexOf("\n")
+          }
+        }
+      } catch {
+        // The server died; its pending calls time out.
+      }
+    })()
+    void child.stderr.pipeTo(new WritableStream({ write: () => {} })).catch(() => {})
+    void (async () => {
+      try {
+        await mcpRequest(mcp, "initialize", {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "fake-vibe", version: "0.0.0" },
+        })
+        mcpNotify(mcp, "notifications/initialized", {})
+        const tools = (await mcpRequest(mcp, "tools/list", {})) as { tools?: ReadonlyArray<{ name?: string }> } | undefined
+        log({ ev: "mcp-tools", name, tools: (tools?.tools ?? []).map((tool) => String(tool.name)) })
+      } catch (error) {
+        log({ ev: "mcp-error", name, error: String(error) })
+      }
+    })()
+  }
+}
+
+/** The one MCP server to call, by name or the only one spawned. */
+function mcpPick(server: string | undefined): McpChild | undefined {
+  if (server !== undefined) return mcps.get(server)
+  return mcps.values().next().value as McpChild | undefined
 }
 
 interface Step {
@@ -91,6 +229,12 @@ interface Step {
   readonly permission?: Ask
   readonly permissions?: ReadonlyArray<Ask>
   readonly backgroundPermission?: Ask
+  /** A `tools/call` sent to a spawned MCP server; awaited, like Vibe's bridged call. */
+  readonly mcpCall?: McpCall
+  /** The same call, started without awaiting it. */
+  readonly mcpCallAsync?: McpCall
+  /** Kill a spawned MCP server, closing its transport to the plugin. */
+  readonly mcpKill?: string | boolean
   readonly failPrompt?: string
   /** The code `failPrompt` answers with; `-32000` unless a test needs another one. */
   readonly failCode?: number
@@ -440,6 +584,42 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
       void ask(step.backgroundPermission, sessionId)
       continue
     }
+    if (step.mcpCall !== undefined || step.mcpCallAsync !== undefined) {
+      const call = (step.mcpCall ?? step.mcpCallAsync) as McpCall
+      const mcp = mcpPick(call.server)
+      const send = () => {
+        if (!mcp) {
+          log({ ev: "mcp-error", error: "no MCP server was spawned" })
+          return Promise.resolve(undefined)
+        }
+        return mcpRequest(mcp, "tools/call", { name: call.tool, arguments: call.input ?? {} }).then(
+          (result) => {
+            log({ ev: "mcp-result", server: mcp.name, result })
+            return result
+          },
+          (error: unknown) => {
+            log({ ev: "mcp-error", server: mcp.name, error: String(error) })
+            return undefined
+          },
+        )
+      }
+      if (step.mcpCall !== undefined) await send()
+      else void send()
+      continue
+    }
+    if (step.mcpKill !== undefined) {
+      const name = step.mcpKill === true ? undefined : String(step.mcpKill)
+      const mcp = mcpPick(name)
+      if (mcp) {
+        log({ ev: "mcp-kill", name: mcp.name })
+        try {
+          mcp.child.kill()
+        } catch {
+          // Already gone.
+        }
+      }
+      continue
+    }
     if (step.failPrompt !== undefined) {
       send({ id: promptId, error: { code: step.failCode ?? -32000, message: step.failPrompt } })
       continue
@@ -557,6 +737,8 @@ async function handle(line: string): Promise<void> {
       cancelled = false
       const sessionId = nextSessionId()
       log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
+      // Vibe spawns every declared MCP server when the session opens.
+      mcpSpawnAll(params.mcpServers)
       // A new session starts on Vibe's own default mode, not on this provider's.
       currentMode = "accept-edits"
       update({ sessionUpdate: "usage_update", used: 0, size: 200_000, _meta: { promptTokens: 0, completionTokens: 0 } }, sessionId)
@@ -566,7 +748,8 @@ async function handle(line: string): Promise<void> {
     case "session/load": {
       cancelled = false
       const sessionId = String(params.sessionId)
-      log({ ev: "recv", method, cwd: params.cwd, sessionId })
+      log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
+      mcpSpawnAll(params.mcpServers)
       if (script.load?.error) {
         send({ id, error: { code: -32000, message: script.load.error } })
         return
