@@ -13,6 +13,9 @@ First public release.
 - The `vibe-agent` OpenCode V2 provider, serving Mistral Vibe through the official `vibe-acp` runtime over the Agent
   Client Protocol on stdio. Vibe keeps its own agent loop, tools, skills, MCP servers, sessions, compaction and caching;
   the plugin supplies the process lifecycle, the persistent ACP session and the protocol translation.
+- Attached images: an image in the composer is forwarded to Vibe as an ACP image block, and the model advertises image
+  input only when the installed runtime advertises it. A runtime without that capability keeps the text placeholder, so
+  behaviour is unchanged where it cannot work.
 - Model and reasoning-effort discovery from the installed runtime, published as OpenCode models and variants. Nothing is
   hardcoded; context windows are read from Vibe's own model catalogue.
 - Approval relay: every `session/request_permission` is correlated with its tool call and asserted against OpenCode's

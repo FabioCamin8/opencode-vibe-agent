@@ -4,6 +4,10 @@ Mistral Vibe as an [OpenCode](https://github.com/anomalyco/opencode) V2 provider
 **`vibe-agent`**, and each of its models is the official Mistral Vibe runtime (`vibe-acp`) driven over the Agent Client
 Protocol on stdio, authenticated by your own Vibe sign-in.
 
+It is a general-purpose provider. Any OpenCode agent, subagent or plain interactive session can select a Vibe model,
+and nothing in the package depends on a particular orchestration setup. OMO Slim is one optional way to route roles onto
+it, covered [below](#using-vibe-models-with-omo-slim-optional).
+
 Vibe keeps its own agent loop and its native capabilities: shell, file operations, search, `AGENTS.md` and project
 context, skills, MCP servers, sessions, compaction and caching. The plugin supplies only the integration OpenCode cannot
 do itself: one `vibe-acp` child per OpenCode session, one persistent Vibe session inside it, every approval request
@@ -127,17 +131,16 @@ that itself and a quota error surfaces as Vibe reports it.
 
 ## Models and reasoning effort
 
-Model ids and thinking levels are discovered from the installed runtime, never hardcoded: one throwaway `vibe-acp`
-child in an empty directory, no prompt, cached in plugin storage and refreshed in the background after six hours. A
-model advertises exactly the thinking levels Vibe reports for it, as OpenCode variants:
+This is an ordinary OpenCode V2 provider. Its models and their reasoning-effort levels are discovered from the installed
+runtime and then appear wherever OpenCode offers model selection — Desktop, the TUI, agent configuration and the CLI —
+with nothing declared by hand. You do not write a `provider` block or per-model entries for `vibe-agent` anywhere.
 
-```json
-{ "model": "vibe-agent/<model-id>", "variant": "<level>" }
-```
-
-On one pinned runtime the ids were `deepseek-v4-1-flash-1017` (`off`, `low`, `high`, `max`) and `zai-glm-5-3-flash`
-(`low`, `high`, `max`). **Take the exact ids and levels from discovery** — those are what one Vibe build advertised, not
-a contract. OpenCode rejects a variant a model does not have, so never invent a level.
+Discovery runs one throwaway `vibe-acp` child in an empty directory, sends no prompt, caches the result in plugin storage
+and refreshes it in the background after six hours. Each thinking level Vibe reports for a model becomes an OpenCode
+**variant** of that model, carrying `thinking`. On one pinned runtime the ids were `deepseek-v4-1-flash-1017` (`off`,
+`low`, `high`, `max`) and `zai-glm-5-3-flash` (`low`, `high`, `max`). **Take the exact ids and levels from discovery** —
+those are what one Vibe build advertised, not a contract. OpenCode rejects a variant a model does not have, so never
+invent a level.
 
 Choosing `Default` in the variant menu means **no variant**, so the model runs with Vibe's own `thinking` setting. Every
 other menu entry is an explicit level. Discovery publishes the strongest level a model advertises as its settings, which
@@ -148,6 +151,59 @@ Each model's **context window** comes from Vibe's own catalogue, because ACP pub
 `max_context_length` onto OpenCode's `limit.context`. An exact id wins; a unique alias is accepted; an id claimed by
 several entries with different windows is treated as unknown. Nothing is inferred: a missing, unreadable or malformed
 catalogue, or a model it does not list, leaves OpenCode's own default (200 000) in place.
+
+### Choosing a model and an effort
+
+**1 — Desktop and the TUI.** Pick a **Vibe Agent** model in the model menu; that model's reasoning-effort levels are its
+variants. In the TUI, `/variants` (aliases `/effort` and `/thinking`) lists them, and `Ctrl+T` cycles them. Both lists
+come from discovery, so there is nothing to configure first.
+
+**2 — An agent's model.** `agents.<name>.model` takes `provider/model` or `provider/model#variant`:
+
+```json
+{
+  "agents": {
+    "build": { "model": "vibe-agent/deepseek-v4-1-flash-1017#high" }
+  }
+}
+```
+
+**3 — The same selection, structured.** The object form is equivalent, with the variant as its own field:
+
+```json
+{
+  "agents": {
+    "build": {
+      "model": { "providerID": "vibe-agent", "model": "deepseek-v4-1-flash-1017", "variant": "high" }
+    }
+  }
+}
+```
+
+**4 — The command line.** `opencode run` carries the variant after `#`:
+
+```sh
+opencode run --model 'vibe-agent/deepseek-v4-1-flash-1017#high' "summarise this repository"
+```
+
+**The root `model` setting keeps no variant.** `model` at the top level of a configuration chooses the default model
+only: a variant written there decodes and is then discarded, so a session started from that default runs at the model's
+own default effort. Put the effort on the agent, or pick it in the model menu, when it matters.
+
+A fifth path exists — writing Vibe models into an OMO Slim preset — and it is covered in
+[its own section](#using-vibe-models-with-omo-slim-optional). It is optional; nothing here depends on it.
+
+## Images
+
+Attach an image in OpenCode's composer and it reaches Vibe as an ACP image block, so the model sees the pixels. The
+provider advertises image input only when the installed runtime advertises it (`agentCapabilities.promptCapabilities.image`,
+which `vibe-acp` 3.1.4 does), and it forwards the images of exactly the messages a turn delivers — never a replay of
+images already sent. On a runtime that advertises no image input, an attachment stays the text label
+`[attachment: image/png]`.
+
+Two other image paths never pass through OpenCode, and work either way: Vibe's own `read_file` on an image inside the
+workspace, and image results from MCP servers you configure in Vibe's own `config.toml` (a Blender render, for example)
+are delivered inside Vibe's tool loop.
 
 ## Approval modes
 
@@ -245,7 +301,9 @@ level on its first turn even when they already match — otherwise Vibe would in
 
 ## Using Vibe models with OMO Slim (optional)
 
-Vibe works with any OpenCode agent configuration; OMO Slim is one way to route roles. If you use it, **keep the
+Optional, and only if you already use OMO Slim: the provider works without it, and this section is the only place its
+own configuration appears. Vibe works with any OpenCode agent configuration; OMO Slim is one way to route roles. If you
+use it, **keep the
 orchestrator on the host provider and put Vibe on the worker roles.** The orchestrator's job is to call host tools —
 `task`, `read`, `grep`, `edit`, the skills and MCP servers OpenCode provides — and this adapter exposes none of them to
 Vibe, because Vibe runs its own tool loop. An orchestrator on `vibe-agent` would therefore drive nothing in OpenCode.
@@ -260,7 +318,7 @@ non-Vibe model before that is pleasant — see the next section. Full orchestrat
 {
   "presets": {
     "vibe": {
-      "extends": "claude-openai-mistral",
+      "extends": "<your existing preset>",
       "agents": {
         "explorer": { "model": "vibe-agent/zai-glm-5-3-flash", "variant": "low" },
         "oracle": { "model": "vibe-agent/deepseek-v4-1-flash-1017", "variant": "high" },
@@ -272,9 +330,9 @@ non-Vibe model before that is pleasant — see the next section. Full orchestrat
 }
 ```
 
-`extends` inherits the rest — including the orchestrator's model — from the preset you already use. Replace both ids and
-every `variant` with what your discovery returned, and keep such a preset non-default: switching back to your own preset
-is the rollback path. On roles you route to Vibe, set `skills_include_local` to `false`, or the role's catalogue merges
+`extends` names the preset you already use, so it inherits everything else — including the orchestrator's model. Replace
+`<your existing preset>`, both ids and every `variant` with what your discovery returned, and keep such a preset
+non-default: switching back to your own preset is the rollback path. On roles you route to Vibe, set `skills_include_local` to `false`, or the role's catalogue merges
 every local skill.
 
 ## Title and compaction need a non-Vibe model
