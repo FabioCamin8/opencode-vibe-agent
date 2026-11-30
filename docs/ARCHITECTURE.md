@@ -76,6 +76,13 @@ managed/organisation deployments; client fs/terminal capabilities.
 - The first prompt of a Vibe session carries the OpenCode system/role instructions for the task, followed by the user
   input. Later prompts carry every user input admitted since the last delivered one, in order (normally one message).
   Vibe keeps the history, so the provider-side prefix cache is reused.
+- Attached images are prompt content, not filenames. `initialize` records
+  `agentCapabilities.promptCapabilities.image`; the model advertises `input: ["text", "image"]` only when it is true, and
+  a prompt carries the image blocks of exactly the messages it delivers, beside their rendered text. The text render
+  keeps an `[attachment: <media type>]` label either way, so the lineage hash never depends on what the installed runtime
+  supports, and a runtime that advertises nothing keeps the text-only behaviour. Images travel with the messages they
+  belong to: a new session carries those of its seed, and a lineage restart carries the new message rather than
+  replaying images the previous session already received.
 
 ### 3.3 Utility requests
 OpenCode `title`, `compaction` and `generate` requests are not served by Vibe in v0.1.0. The `model.request` hook marks

@@ -42,6 +42,8 @@ const PROVIDER = Provider.ID.make(PROVIDER_ID)
 interface CatalogCache {
   readonly models: readonly CatalogModel[]
   readonly fetched: number
+  /** What the installed runtime accepts in a prompt; absent in an old cache. */
+  readonly image?: boolean
   /** The shape this plugin wrote; a cache from another shape is re-discovered. */
   readonly v?: number
 }
@@ -54,7 +56,7 @@ const CATALOG_TTL_MS = 6 * 60 * 60 * 1000
  * older plugin carries no limits and no default effort, and serving it would keep
  * publishing the old values for six hours.
  */
-const CATALOG_VERSION = 2
+const CATALOG_VERSION = 3
 
 export default Plugin.define({
   id: PLUGIN_ID,
@@ -110,6 +112,9 @@ export default Plugin.define({
 
       const cached = yield* Effect.promise(() => readCache(ctx))
       let catalog: CatalogModel[] = [...(cached?.models ?? [])]
+      // What this runtime accepts, as its own `initialize` reported it. A cache
+      // written before the flag existed is text-only until discovery runs again.
+      let image = cached?.image === true
       yield* ctx.provider.transform((editor) => {
         editor.add({
           info: {
@@ -118,7 +123,7 @@ export default Plugin.define({
             activation: "auto",
             package: PROVIDER_PACKAGE,
           } as unknown as Provider.Info,
-          models: catalog.map((model) => modelInfo(model)) as unknown as Model.Info[],
+          models: catalog.map((model) => modelInfo(model, image)) as unknown as Model.Info[],
         })
       })
 
@@ -168,10 +173,14 @@ export default Plugin.define({
             signal: discovery.signal,
           }),
         )
-        if (discovered.length === 0) return
-        if (JSON.stringify(discovered) === JSON.stringify(catalog)) return
-        catalog = discovered
-        yield* ctx.storage.set(STORAGE_CATALOG, { models: discovered, fetched: Date.now(), v: CATALOG_VERSION } as never)
+        if (discovered.models.length === 0) return
+        if (JSON.stringify([discovered.models, discovered.image]) === JSON.stringify([catalog, image])) return
+        catalog = [...discovered.models]
+        image = discovered.image
+        yield* ctx.storage.set(
+          STORAGE_CATALOG,
+          { models: discovered.models, image: discovered.image, fetched: Date.now(), v: CATALOG_VERSION } as never,
+        )
         yield* ctx.provider.reload()
       }).pipe(Effect.catchCause(() => Effect.void))
       // Only a missing or stale cache is refreshed; a fresh one is served as is.
@@ -226,15 +235,22 @@ export function sessionDirectory(session: unknown, sessionID: string): string {
   return directory
 }
 
-export function modelInfo(model: CatalogModel): Model.Info {
+export function modelInfo(model: CatalogModel, image = false): Model.Info {
   const defaults = Model.Info.default(PROVIDER, Model.ID.make(model.id))
   const effort = strongest(model.thinking)
   return {
     ...defaults,
     name: model.name,
-    // Vibe takes text prompts; attachments are not forwarded and never reach the
-    // model (ARCHITECTURE §1). Its native tools are its own, not OpenCode's.
-    capabilities: { ...defaults.capabilities, tools: true, input: ["text"], output: ["text"] },
+    // What a prompt may carry is the runtime's own answer, never assumed: a
+    // runtime that advertises `promptCapabilities.image` takes image blocks, and
+    // one that does not keeps the text-only advertisement and its placeholder
+    // (ARCHITECTURE §3.2). Its native tools are its own, not OpenCode's.
+    capabilities: {
+      ...defaults.capabilities,
+      tools: true,
+      input: image ? ["text", "image"] : ["text"],
+      output: ["text"],
+    },
     // ACP publishes no window, so this is either the catalogue's
     // `max_context_length` or OpenCode's own default when it establishes none.
     // `usage_update.size` is Vibe's compaction budget, never used here (§3.6).
@@ -261,7 +277,7 @@ export function modelInfo(model: CatalogModel): Model.Info {
 async function readCache(ctx: Plugin.Context): Promise<CatalogCache | undefined> {
   const value = (await Effect.runPromise(ctx.storage.get(STORAGE_CATALOG))) as CatalogCache | undefined
   if (!value || !Array.isArray(value.models) || value.v !== CATALOG_VERSION) return undefined
-  return { models: value.models, fetched: typeof value.fetched === "number" ? value.fetched : 0 }
+  return { models: value.models, fetched: typeof value.fetched === "number" ? value.fetched : 0, image: value.image === true }
 }
 
 function stringOption(value: unknown): string | undefined {

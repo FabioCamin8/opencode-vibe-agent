@@ -36,7 +36,7 @@ function log(stateDir: string): Array<Record<string, unknown>> {
 describe("A2 discovery", () => {
   test("it reports the ids, names and thinking levels Vibe advertises", async () => {
     const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
-    const catalog: CatalogModel[] = await discover({
+    const { models: catalog } = await discover({
       binary: process.execPath,
       args: f.args,
       env: process.env,
@@ -50,7 +50,7 @@ describe("A2 discovery", () => {
 
   test("a model's window comes from the catalogue passed in, and nothing is invented", async () => {
     const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
-    const catalog: CatalogModel[] = await discover({
+    const { models: catalog } = await discover({
       binary: process.execPath,
       args: f.args,
       env: process.env,
@@ -60,6 +60,14 @@ describe("A2 discovery", () => {
     // ACP publishes no window, so a model the catalogue does not establish carries
     // no `context` at all — the provider default is OpenCode's decision, not this one.
     expect(catalog.find((model) => model.id === "deepseek-v4-1-flash-1017")).not.toHaveProperty("context")
+  })
+
+  test("it reports what the runtime accepts in a prompt", async () => {
+    const plain = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+    expect((await discover({ binary: process.execPath, args: plain.args, env: process.env })).image).toBe(false)
+
+    const vision = fixture({ models: MODELS, initialModels: [MODELS[0]!.id], imageCapability: true })
+    expect((await discover({ binary: process.execPath, args: vision.args, env: process.env })).image).toBe(true)
   })
 
   test("no prompt is ever sent", async () => {

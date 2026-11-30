@@ -20,6 +20,21 @@ import { CLIENT_INFO } from "../config.ts"
 import { Tail, sanitize } from "../redact.ts"
 import { spawn, stop, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 
+/** What `initialize` said this runtime can take in a prompt (ARCHITECTURE §3.2). */
+export interface RuntimeCapabilities {
+  /** `agentCapabilities.promptCapabilities.image`: image blocks are accepted. */
+  readonly image: boolean
+}
+
+/** Nothing is assumed: a runtime that says nothing about images takes text only. */
+const TEXT_ONLY: RuntimeCapabilities = { image: false }
+
+function capabilitiesOf(answer: unknown): RuntimeCapabilities {
+  const agent = (answer as { agentCapabilities?: { promptCapabilities?: { image?: unknown } } } | undefined)
+    ?.agentCapabilities
+  return { image: agent?.promptCapabilities?.image === true }
+}
+
 export interface SessionUpdateNotification {
   readonly sessionId: string
   readonly update: Record<string, unknown> & { sessionUpdate?: string }
@@ -92,6 +107,8 @@ export class AcpClient {
   private connection!: Connection
   /** The one handler for this child's own exit, registered by the owner. */
   private exitHandler?: () => void
+  /** What this runtime said it takes; text only until `initialize` says otherwise. */
+  private runtime: RuntimeCapabilities = TEXT_ONLY
 
   private constructor(
     private readonly child: ChildProcess,
@@ -183,14 +200,22 @@ export class AcpClient {
     return this.errors.read(cap)
   }
 
-  async initialize(): Promise<void> {
-    await this.request("initialize", {
+  async initialize(): Promise<RuntimeCapabilities> {
+    const answer = await this.request("initialize", {
       protocolVersion: PROTOCOL_VERSION,
       // No fs, no terminal, no elicitation: Vibe reaches the workspace only
       // through its own contained tools (ARCHITECTURE §3.1).
       clientCapabilities: {},
       clientInfo: CLIENT_INFO,
     })
+    // The runtime's own answer decides what a prompt may carry (ARCHITECTURE §3.2).
+    this.runtime = capabilitiesOf(answer)
+    return this.runtime
+  }
+
+  /** What this child advertises; `initialize` must have run first. */
+  get capabilities(): RuntimeCapabilities {
+    return this.runtime
   }
 
   async newSession(cwd: string): Promise<SessionResponse> {

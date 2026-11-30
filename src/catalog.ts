@@ -32,6 +32,13 @@ export interface CatalogModel {
   readonly context?: number
 }
 
+/** What one discovery child established: the models, and what a prompt may carry. */
+export interface Discovery {
+  readonly models: ReadonlyArray<CatalogModel>
+  /** `promptCapabilities.image` from this runtime's own `initialize` (ARCHITECTURE §3.2). */
+  readonly image: boolean
+}
+
 export interface DiscoverInput {
   readonly binary: string
   /** The catalogue's windows, by model id; `undefined` publishes none. */
@@ -55,11 +62,11 @@ export class DiscoveryRefused extends Error {
   }
 }
 
-export async function discover(input: DiscoverInput): Promise<CatalogModel[]> {
+export async function discover(input: DiscoverInput): Promise<Discovery> {
   const cwd = mkdtempSync(join(tmpdir(), "vibe-agent-discovery-"))
   const discard = input.discard ?? ((path: string) => rmSync(path, { recursive: true, force: true }))
   let failure: unknown
-  let discovered: CatalogModel[] | undefined
+  let discovered: Discovery | undefined
   try {
     discovered = await session(input, cwd)
   } catch (error) {
@@ -83,7 +90,7 @@ export async function discover(input: DiscoverInput): Promise<CatalogModel[]> {
     )
   }
   if (failure !== undefined) throw failure
-  return discovered ?? []
+  return discovered ?? { models: [], image: false }
 }
 
 /**
@@ -108,7 +115,7 @@ function withCleanup(failure: unknown, cleanup: Error): unknown {
 /** Discovery owns its child itself: no `Sessions` disposal may stop it. */
 const OWNER = Symbol("vibe-agent.discovery")
 
-async function session(input: DiscoverInput, cwd: string): Promise<CatalogModel[]> {
+async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
   const client = AcpClient.start({
     binary: input.binary,
     ...(input.args ? { args: input.args } : {}),
@@ -128,7 +135,7 @@ async function session(input: DiscoverInput, cwd: string): Promise<CatalogModel[
   let failure: unknown
   try {
     if (input.signal?.aborted) throw new DiscoveryRefused("vibe-agent: discovery was stopped")
-    await client.initialize()
+    const capabilities = await client.initialize()
     const opened = await client.newSession(cwd)
     let options = opened.configOptions ?? []
     let models = selectValues(options, "model")
@@ -153,7 +160,7 @@ async function session(input: DiscoverInput, cwd: string): Promise<CatalogModel[
     }
     // The catalogue leaves only through the close below: a `throw` in the `finally`
     // overrides this return, so an unproven teardown can never hand one back.
-    return catalog
+    return { models: catalog, image: capabilities.image }
   } catch (error) {
     failure = error
     throw error

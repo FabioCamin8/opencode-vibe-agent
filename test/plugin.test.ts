@@ -193,6 +193,16 @@ describe("the registered model", () => {
     expect(info.capabilities.input).toEqual(["text"])
     expect(info.capabilities.output).toEqual(["text"])
   })
+
+  test("image input is advertised only when the runtime advertises it", () => {
+    // The runtime's own `initialize` answer decides this; nothing is assumed. A
+    // model advertised as text-only would otherwise be handed image parts that the
+    // provider then has nowhere to put (ARCHITECTURE §3.2).
+    const withImage = modelInfo(catalog, true) as unknown as { capabilities: { input: string[] } }
+    expect(withImage.capabilities.input).toEqual(["text", "image"])
+    const without = modelInfo(catalog, false) as unknown as { capabilities: { input: string[] } }
+    expect(without.capabilities.input).toEqual(["text"])
+  })
 })
 
 describe("the model options", () => {

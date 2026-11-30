@@ -1685,3 +1685,85 @@ function occurrences(haystack: string, needle: string): number {
   }
   return total
 }
+
+// An attached image is a prompt content block, not a filename and not a hint
+// (ARCHITECTURE §3.2). What a prompt may carry is the runtime's own answer, so the
+// capability decides between a real block and today's text placeholder.
+describe("attached images", () => {
+  const PNG =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+  const withImage = (text: string, mediaType = "image/png", data: string = PNG): LanguageModelV3Prompt => [
+    { role: "user", content: [{ type: "text", text }, { type: "file", mediaType, data }] },
+  ]
+
+  const sent = (h: Harness, index = 0) => {
+    const prompts = h.entries("recv").filter((entry) => entry.method === "session/prompt")
+    return (prompts[index]?.prompt ?? []) as Array<Record<string, unknown>>
+  }
+
+  test("an image the runtime advertises travels as its own ACP block", async () => {
+    const h = harness({ imageCapability: true, turns: [[{ text: "seen" }]] })
+    await h.settle({ prompt: withImage("what is this") })
+
+    const blocks = sent(h)
+    expect(blocks.map((block) => block.type)).toEqual(["text", "image"])
+    // Byte for byte what OpenCode handed over: no re-encoding, no path.
+    expect(blocks[1]).toMatchObject({ type: "image", mimeType: "image/png", data: PNG })
+    // The text render keeps its label either way, so the lineage hash does not
+    // depend on what the installed runtime happens to support.
+    expect(String(blocks[0]!.text)).toContain("[attachment: image/png]")
+    await h.dispose()
+  })
+
+  test("a runtime that advertises no image keeps the placeholder and sends text only", async () => {
+    const h = harness({ turns: [[{ text: "seen" }]] })
+    await h.settle({ prompt: withImage("what is this") })
+
+    const blocks = sent(h)
+    expect(blocks.map((block) => block.type)).toEqual(["text"])
+    expect(String(blocks[0]!.text)).toContain("[attachment: image/png]")
+    await h.dispose()
+  })
+
+  test("an image is delivered once, not again on the next turn", async () => {
+    const h = harness({ imageCapability: true, turns: [[{ text: "a" }], [{ text: "b" }]] })
+    await h.settle({ prompt: withImage("first") })
+    await h.settle({
+      prompt: [...withImage("first"), { role: "user", content: [{ type: "text", text: "second" }] }],
+    })
+
+    expect(sent(h, 0).map((block) => block.type)).toEqual(["text", "image"])
+    // The replayed heart of this file's contract: only the newly admitted message.
+    expect(sent(h, 1).map((block) => block.type)).toEqual(["text"])
+    expect(String(sent(h, 1)[0]!.text)).toContain("second")
+    await h.dispose()
+  })
+
+  test("a non-image attachment stays a text placeholder", async () => {
+    const h = harness({ imageCapability: true, turns: [[{ text: "seen" }]] })
+    await h.settle({ prompt: withImage("a document", "application/pdf", "JVBERi0=") })
+
+    const blocks = sent(h)
+    expect(blocks.map((block) => block.type)).toEqual(["text"])
+    expect(String(blocks[0]!.text)).toContain("[attachment: application/pdf]")
+    await h.dispose()
+  })
+
+  test("a lineage restart carries the new message and replays no delivered image", async () => {
+    const h = harness({ imageCapability: true, turns: [[{ text: "a" }], [{ text: "b" }]] })
+    await h.settle({ prompt: withImage("original") })
+    // The host rewrote the history, so the next request seeds a new Vibe session
+    // from the visible transcript — and carries no image, because this message has
+    // none: an image already delivered is not fed in again.
+    await h.settle({ prompt: [{ role: "user", content: [{ type: "text", text: "edited" }] }] })
+
+    const blocks = sent(h, 1)
+    expect(blocks.map((block) => block.type)).toEqual(["text"])
+    // The seed is the rewritten history and nothing else: the delivered image is
+    // not replayed into the new session.
+    expect(String(blocks[0]!.text)).toContain("<opencode-transcript>")
+    expect(String(blocks[0]!.text)).not.toContain("[attachment:")
+    await h.dispose()
+  })
+})

@@ -142,6 +142,8 @@ interface Script {
   readonly inheritForeign?: { readonly model?: string; readonly thinking?: string }
   /** Answer a config write with no `configOptions`, so its effect is unverified. */
   readonly omitConfigOptions?: boolean
+  /** Advertise `promptCapabilities.image` on `initialize`; absent is text only. */
+  readonly imageCapability?: boolean
   readonly turns?: ReadonlyArray<ReadonlyArray<Step>>
 }
 
@@ -512,7 +514,11 @@ async function handle(line: string): Promise<void> {
         result: {
           protocolVersion: 1,
           agentCapabilities: {
-            promptCapabilities: { image: false, audio: false, embeddedContext: false },
+            promptCapabilities: {
+              image: script.imageCapability === true,
+              audio: false,
+              embeddedContext: false,
+            },
             // A session can be reopened, which is what §3.1 relies on.
             loadSession: true,
           },

@@ -29,7 +29,7 @@ import {
   type SessionResponse,
 } from "./client.ts"
 import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts"
-import { NOTICE, content, followUp, seedEndsWith, transcript } from "../model/prompt.ts"
+import { NOTICE, content, followUp, seedEndsWith, transcript, type ImageBlock } from "../model/prompt.ts"
 import {
   EMPTY_USAGE,
   carryCounters,
@@ -238,6 +238,8 @@ interface Plan {
   readonly seed: string
   /** Every user message of this request, which becomes the new `seen`. */
   readonly all: ReadonlyArray<string>
+  /** The images those messages carry, parallel to `all`. */
+  readonly images: ReadonlyArray<ReadonlyArray<ImageBlock>>
 }
 
 /**
@@ -500,6 +502,7 @@ export class Sessions {
       restart,
       seed: rendered.seed,
       all: rendered.users,
+      images: rendered.userImages,
     }
 
     let abandon = () => {}
@@ -797,7 +800,14 @@ export class Sessions {
       if (plan.restart) live.emit({ type: "text", text: NOTICE })
       // What is still undelivered is derived here, not in `turn`: `confirm` can move
       // the delivered count after that plan was made.
-      const text = plan.seedSession ? plan.seed : followUp(plan.all.slice(entry.seen?.count ?? 0))
+      const delivered = entry.seen?.count ?? 0
+      const text = plan.seedSession ? plan.seed : followUp(plan.all.slice(delivered))
+      // The images of exactly the messages this prompt delivers, and only when the
+      // runtime advertised that it takes them (ARCHITECTURE §3.2). It is the same
+      // slice as the text above, so a new session carries the images of the messages
+      // that seeded it, a later turn carries only its own, and a lineage restart
+      // carries the new message rather than replaying every image it has seen.
+      const images = !client.capabilities.image ? [] : plan.images.slice(delivered).flat()
       if (text.length === 0) {
         throw new Refused(
           "vibe-agent: this request adds no user message to the conversation, so nothing was sent to Vibe. If the " +
@@ -831,7 +841,7 @@ export class Sessions {
         throw error
       }
       live.prompting = true
-      const pending = client.prompt(opened.sessionId, content(text))
+      const pending = client.prompt(opened.sessionId, content(text, images))
       // Dispatched from here on: the prompt is out, but only Vibe's evidence — or its
       // answer — establishes that it was taken, which is what the record follows.
       live.delivered = true

@@ -23,7 +23,19 @@ interface Rendered {
   readonly seed: string
   /** Every user message, rendered in order; a later turn sends the tail. */
   readonly users: ReadonlyArray<string>
+  /** The images each user message carries, parallel to `users` (empty when none). */
+  readonly userImages: ReadonlyArray<ReadonlyArray<ImageBlock>>
 }
+
+/**
+ * One image Vibe can take, in ACP's own block shape: base64 payload plus the
+ * media type. Only built for media Vibe advertised it accepts (ARCHITECTURE §3.2).
+ */
+export type ImageBlock = {
+  readonly type: "image"
+  readonly data: string
+  readonly mimeType: string
+} & Record<string, unknown>
 
 function json(value: unknown): string {
   try {
@@ -44,7 +56,10 @@ function textOf(content: unknown): string[] {
     }
     if (part.type === "reasoning") continue
     if (part.type === "file") {
-      // Attachments are not forwarded: Vibe receives text only (ARCHITECTURE §1).
+      // A label for the attachment. When the runtime accepts the media type, the
+      // payload travels beside this text as its own block (ARCHITECTURE §3.2); the
+      // label stays either way, so the render — and the lineage hash over it — do
+      // not depend on what the installed runtime happens to support.
       lines.push(`[attachment: ${String(part.mediaType ?? "unknown")}]`)
       continue
     }
@@ -70,12 +85,40 @@ function block(role: string, lines: ReadonlyArray<string>): string {
 }
 
 /**
+ * The image blocks one message's file parts carry, in order.
+ *
+ * The text render keeps a placeholder for every attachment (§3.2), so a message
+ * whose only part is an image still counts as a delivered user message. This is
+ * the payload that travels beside that text when the runtime accepts images. A
+ * URL is not fetched here: it stays a placeholder rather than a silent download.
+ */
+function imagesOf(content: unknown): ImageBlock[] {
+  if (!Array.isArray(content)) return []
+  const images: ImageBlock[] = []
+  for (const part of content as ReadonlyArray<Record<string, unknown>>) {
+    if (part.type !== "file") continue
+    const mediaType = typeof part.mediaType === "string" ? part.mediaType : undefined
+    if (mediaType === undefined || !mediaType.startsWith("image/")) continue
+    const data = part.data
+    if (typeof data === "string") {
+      images.push({ type: "image", data, mimeType: mediaType })
+      continue
+    }
+    if (data instanceof Uint8Array) {
+      images.push({ type: "image", data: Buffer.from(data).toString("base64"), mimeType: mediaType })
+    }
+  }
+  return images
+}
+
+/**
  * Renders the whole visible prompt. Roles become tags even for a single message,
  * so the shape of a one-message request is the shape of every later turn.
  */
 export function transcript(prompt: LanguageModelV3Prompt): Rendered {
   const blocks: string[] = []
   const users: string[] = []
+  const userImages: Array<ReadonlyArray<ImageBlock>> = []
   for (const message of prompt) {
     if (message.role === "system") {
       const text = typeof message.content === "string" ? message.content : textOf(message.content).join("\n")
@@ -85,9 +128,12 @@ export function transcript(prompt: LanguageModelV3Prompt): Rendered {
     const lines = textOf(message.content)
     if (lines.length === 0) continue
     blocks.push(block(message.role, lines))
-    if (message.role === "user") users.push(block("user", lines))
+    if (message.role === "user") {
+      users.push(block("user", lines))
+      userImages.push(imagesOf(message.content))
+    }
   }
-  return { seed: [TRANSCRIPT_OPEN, ...blocks, TRANSCRIPT_CLOSE].join("\n"), users }
+  return { seed: [TRANSCRIPT_OPEN, ...blocks, TRANSCRIPT_CLOSE].join("\n"), users, userImages }
 }
 
 /** A later turn: every newly admitted user input, in order, as one text block. */
@@ -114,7 +160,14 @@ export const NOTICE =
   "delivered to it, so the visible history was re-sent as plain text. The next request is not cached.\n" +
   "</opencode-notice>"
 
-/** The ACP `session/prompt` content for one text. */
-export function content(text: string): Array<{ readonly type: "text"; readonly text: string }> {
-  return [{ type: "text", text }]
+/**
+ * The ACP `session/prompt` content for one turn: the rendered text, then the
+ * images the runtime accepts, in one user message. ACP carries a prompt as an
+ * array of blocks, so an image needs no marker, no path and no round trip.
+ */
+export function content(
+  text: string,
+  images: ReadonlyArray<ImageBlock> = [],
+): Array<{ readonly type: "text"; readonly text: string } | ImageBlock> {
+  return [{ type: "text", text }, ...images]
 }
