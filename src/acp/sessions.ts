@@ -48,6 +48,7 @@ import {
   type BridgeTransport,
 } from "./bridge.ts"
 import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts"
+import { instructionSources } from "../model/instructions.ts"
 import {
   MAX_IMAGES_PER_PROMPT,
   MAX_IMAGE_BYTES,
@@ -702,7 +703,7 @@ export class Sessions {
       )
     }
     const entry = this.entry(sessionID, cwd)
-    const rendered = transcript(input.prompt)
+    const rendered = transcript(input.prompt, instructionSources(this.options.launcher.env, cwd))
     await this.restore(entry)
     // A row left behind by a host that died mid-request is checked against the
     // reopened session's replay, never resumed blindly — and a request that cannot
@@ -2124,7 +2125,7 @@ export class Sessions {
       // settled, so the undelivered message is sent now, in this same request —
       // queueing it behind the finished turn would leave the parked call to its
       // own MCP cap and abandon it with a "nothing ran" answer after it ran.
-      const rendered = transcript(input.prompt)
+      const rendered = transcript(input.prompt, instructionSources(this.options.launcher.env, entry?.cwd))
       if (
         entry?.seen !== undefined &&
         rendered.users.length > entry.seen.count &&
