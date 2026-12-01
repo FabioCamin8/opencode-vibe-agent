@@ -27,7 +27,8 @@
   },
   "exports": {
     ".": "./src/plugin.ts",
-    "./plugin": "./src/plugin.ts"
+    "./plugin": "./src/plugin.ts",
+    "./tui": "./src/tui.ts"
   },
   "files": [
     "src",
