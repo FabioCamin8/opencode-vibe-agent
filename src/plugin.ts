@@ -295,9 +295,8 @@ export default Plugin.define({
               return found
             })
             .catch((error: unknown) => {
-              const reason = error instanceof Error ? error.message : String(error)
-              const cause = (error as { cause?: { message?: string } }).cause?.message
-              console.error(`[vibe-agent] discovery.failed ${sanitize(cause ? `${reason} <- ${cause}` : reason)}`)
+              const line = discoveryFailureLine(error, discovery.signal.aborted)
+              if (line) console.error(line)
               throw error
             }),
         )
@@ -316,6 +315,21 @@ export default Plugin.define({
 
     }).pipe(Effect.orDie),
 })
+
+/**
+ * What a refresh reports when discovery fails (ARCHITECTURE §3.7). A refresh aborted
+ * by teardown is rejected with the same shape as a broken child — the finalizer aborts
+ * the signal and discovery throws "stopped" — so a stopped discovery reports nothing:
+ * an expected shutdown must never read as a failure in the host's log. Anything else
+ * is reported with its cleanup cause, because a failed refresh publishes no provider
+ * and therefore leaves no other trace.
+ */
+export function discoveryFailureLine(error: unknown, stopped: boolean): string | undefined {
+  if (stopped) return undefined
+  const reason = error instanceof Error ? error.message : String(error)
+  const cause = (error as { cause?: { message?: string } }).cause?.message
+  return `[vibe-agent] discovery.failed ${sanitize(cause ? `${reason} <- ${cause}` : reason)}`
+}
 
 /**
  * The `model.request` handoff (ARCHITECTURE §3.3): the request kind, so a title,

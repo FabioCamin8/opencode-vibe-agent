@@ -170,6 +170,10 @@ describe("A2 discovery", () => {
     await stopAll()
   })
 
+  // Regression cover for the failure path, which the catalog change leaves unchanged:
+  // this one also passes against the parent commit. The branch the change adds is the
+  // test above, where a catalogue survives the removal. Kept because the injected
+  // `discard` path had no test at all before this.
   test("a failed discovery keeps its own error when the removal also fails", async () => {
     const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
     const error = await discover({

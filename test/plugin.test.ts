@@ -18,7 +18,14 @@ import {
   ROUTE_HEADER,
   SESSION_HEADER,
 } from "../src/config.ts"
-import { modelInfo, modelRequest, sessionDirectory, vetRetry, type ModelRequestEvent } from "../src/plugin.ts"
+import {
+  discoveryFailureLine,
+  modelInfo,
+  modelRequest,
+  sessionDirectory,
+  vetRetry,
+  type ModelRequestEvent,
+} from "../src/plugin.ts"
 import { VibeLanguageModel, providerOptions } from "../src/model/language-model.ts"
 import { register } from "../src/runtime/router.ts"
 import { parts, text, userPrompt, harness, type Harness } from "./lib/harness.ts"
@@ -336,5 +343,25 @@ describe("the language model's ingress", () => {
       expect(written).toEqual(mode === "accept-edits" ? [] : [mode])
       await h.dispose()
     }
+  })
+})
+
+describe("a failed discovery reports itself", () => {
+  test("a stopped discovery says nothing, so a teardown never reads as a failure", () => {
+    const stopped = new Error("vibe-agent: discovery was stopped")
+    expect(discoveryFailureLine(stopped, true)).toBeUndefined()
+  })
+
+  test("a real failure carries its cleanup cause on one line", () => {
+    const error = Object.assign(new Error("vibe-agent: discovery was stopped"), {
+      cause: new Error("EBUSY: resource busy or locked"),
+    })
+    const line = discoveryFailureLine(error, false)
+    expect(line).toContain("discovery.failed")
+    expect(line).toContain("EBUSY")
+  })
+
+  test("a value that is not an error is still reported", () => {
+    expect(discoveryFailureLine("the child refused", false)).toContain("the child refused")
   })
 })
