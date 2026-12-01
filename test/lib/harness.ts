@@ -4,7 +4,6 @@
 // Everything is deterministic: the fake agent answers from its script, the
 // permission assertion is a fake Effect, and no model or network is involved.
 
-import { randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -258,11 +257,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     ...(hostTools === undefined
       ? {}
       : {
-          bridge: {
-            binary: options.bridgeBinary ?? process.execPath,
-            script: BRIDGE_SCRIPT,
-            token: randomUUID(),
-          },
+          bridge: { binary: options.bridgeBinary ?? process.execPath, script: BRIDGE_SCRIPT },
         }),
     ...(options.permissionWatch === undefined ? {} : { permissionWatch: options.permissionWatch }),
     note: (event, data) => events.push(data === undefined ? { event } : { event, data }),

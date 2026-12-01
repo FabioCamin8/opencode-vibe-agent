@@ -120,7 +120,6 @@ export default Plugin.define({
         decision,
         decision.mode === "off" ? undefined : bridgeBinaryOption(options.bridgeBinary, env),
         fileURLToPath(new URL("./bridge.mjs", import.meta.url)),
-        generation,
       )
       if (wiring.disabled !== undefined) console.error(wiring.disabled)
       const bridge = wiring.bridge
@@ -471,15 +470,17 @@ function argsOption(value: unknown): string[] | undefined {
  * disable. An explicit `bridgeBinary` that is not an existing file still throws,
  * before this is called — that is a configuration error, not a missing dependency.
  *
- * The generation token travels in the bridge's argv, never in env: Vibe's descriptor
- * cache keys on argv but not on env values, so an env-carried token could attach a
- * stale spawn to a new generation.
+ * The generation decides the endpoint name, which is random and carries no secret;
+ * that name travels in the bridge's argv, so Vibe's descriptor cache — which keys on
+ * argv and not on env values — always spawns a fresh process instead of attaching a
+ * stale one to a new generation. The token that authenticates a session's pipe is
+ * derived from that same generation inside `Bridge` and travels only in the entry's
+ * environment, where it is not public.
  */
 export function wireBridge(
   decision: HostToolsDecision,
   binary: string | undefined,
   script: string,
-  token: string,
 ): { readonly bridge?: BridgeOptions; readonly disabled?: string } {
   if (decision.mode === "off") return {}
   if (binary === undefined) {
@@ -489,7 +490,7 @@ export function wireBridge(
         "set the plugin option `bridgeBinary` to node, or put `node` on PATH",
     }
   }
-  return { bridge: { binary, script, token } }
+  return { bridge: { binary, script } }
 }
 
 /**

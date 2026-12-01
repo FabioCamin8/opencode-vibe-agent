@@ -292,11 +292,15 @@ folders, so they stay bridged although Vibe has a tool by each name.
 
 With the bridge on, each session's `session/new`/`session/load` declares one private stdio MCP server
 (`opencode-host`): a small bridge script spawned *by Vibe* that parks each call over a per-generation pipe to the
-plugin, which holds the park bound to the served session, execution and generation — the generation token travels in
-the bridge's argv, never in env, because Vibe's descriptor cache keys on argv but not on env values. Vibe announces the
-tools as `mcp_opencode-host.<tool>`; the relay admits that group by answering the ask `allow_once` with zero policy
-reads — admission is not authorization, the native tool's own assert on the decoded input is the single authority —
-and refuses anything else. The parked call is injected into the running turn as a tool-call part without
+plugin, which holds the park bound to the served session, execution and generation. The pipe's name is random for
+each generation and carries no secret, because a pipe name is listable; the name is in the bridge's argv, so a
+descriptor cached from an older generation never attaches a stale process. The token that authenticates a connection
+is HMAC-SHA256 of the session id under a per-generation secret, and it travels only in the environment of that
+session's MCP server entry — never in argv, which a process listing shows. A `hello` that names another session is
+refused and the connection is closed before it is bound, so one session's bridge speaks for that session alone.
+Vibe announces the tools as `mcp_opencode-host.<tool>`; the relay admits that group by answering the ask `allow_once`
+with zero policy reads — admission is not authorization, the native tool's own assert on the decoded input is the
+single authority — and refuses anything else. The parked call is injected into the running turn as a tool-call part without
 `providerExecuted` and resolved by an in-turn continuation that never re-enters the serialised queue and sends no new
 prompt for the result itself (a steer the same request also carries is sent once the running turn has settled); denials
 and refusals cross the MCP boundary as `isError:true` results, never JSON-RPC errors, because a JSON-RPC error becomes

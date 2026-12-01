@@ -64,8 +64,11 @@ const spawnBridge = async () => {
     server.once("error", reject)
     server.listen(socketPath, resolve)
   })
-  const child = spawn(node!, [BRIDGE_SCRIPT, `--socket=${socketPath}`, "--token=tok", "--session=session-1"], {
+  // The token arrives in the environment of the MCP server entry, never in argv, which
+  // a process listing would show.
+  const child = spawn(node!, [BRIDGE_SCRIPT, `--socket=${socketPath}`, "--session=session-1"], {
     stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, VIBE_AGENT_BRIDGE_TOKEN: "tok" },
   })
   let stdout = ""
   child.stdout!.setEncoding("utf8")

@@ -211,6 +211,12 @@ interface ServerEntry {
   readonly name?: string
   readonly command?: string
   readonly args?: string[]
+  readonly env?: ReadonlyArray<{ readonly name?: string; readonly value?: string }>
+}
+
+/** The token the descriptor for one session carries, and nothing else may. */
+function bridgeToken(entry: ServerEntry | undefined): string | undefined {
+  return entry?.env?.find((variable) => variable.name === "VIBE_AGENT_BRIDGE_TOKEN")?.value
 }
 
 /** The MCP result the fake logged for the bridged call, if any. */
@@ -336,7 +342,7 @@ describe("hostTools off ([] or null) is byte-identical to 0.1.1", () => {
 })
 
 describe("the bridge attach", () => {
-  test("hostTools on declares the private server on session/new and session/load, with the token in argv", async () => {
+  test("hostTools on declares the private server with the token in env and the session in argv", async () => {
     const storage = new MemoryStorage()
     const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: ["subagent"], storage })
     await h.ready()
@@ -349,16 +355,22 @@ describe("the bridge attach", () => {
     expect(String(servers![0]!.command)).toBe(process.execPath)
     const args = servers![0]!.args ?? []
     expect(args[0]).toContain("bridge.mjs")
-    expect(args.some((arg) => arg.startsWith("--token="))).toBe(true)
     expect(args.some((arg) => arg.startsWith("--socket="))).toBe(true)
     expect(args.some((arg) => arg.startsWith("--session=session-1"))).toBe(true)
+    // The token is a secret: it travels in the entry's environment, which a process
+    // listing does not show, and never in argv.
+    const token = bridgeToken(servers![0])
+    expect(token).toMatch(/^[0-9a-f]{64}$/)
+    expect(args.some((arg) => arg.startsWith("--token="))).toBe(false)
+    expect(args.join(" ")).not.toContain(token!)
     // Vibe spawned it and was offered exactly the allowlisted tool, real name.
     await waitFor(() => (h.entries("mcp-tools").length > 0 ? true : undefined))
     expect(h.entries("mcp-spawn")).toHaveLength(1)
     expect(h.entries("mcp-tools")[0]!.tools).toEqual(["subagent"])
     await h.dispose()
 
-    // A reload declares the same server on session/load.
+    // A reload declares the same server on session/load — with a token of that
+    // generation, so a descriptor cached from the old one cannot authenticate.
     const revived = harness({ turns: [[{ text: "b" }]] }, { hostTools: ["subagent"], storage })
     await revived.ready()
     await revived.drive({ prompt: conversation("one", "two") })
@@ -367,7 +379,9 @@ describe("the bridge attach", () => {
     const loadedServers = loaded?.mcpServers as ServerEntry[] | undefined
     expect(loadedServers).toHaveLength(1)
     expect(loadedServers![0]!.name).toBe(BRIDGE_SERVER)
-    expect((loadedServers![0]!.args ?? []).some((arg) => arg.startsWith("--token="))).toBe(true)
+    expect(bridgeToken(loadedServers![0])).toMatch(/^[0-9a-f]{64}$/)
+    expect(bridgeToken(loadedServers![0])).not.toBe(token)
+    expect((loadedServers![0]!.args ?? []).some((arg) => arg.startsWith("--token="))).toBe(false)
     await revived.dispose()
   })
 
