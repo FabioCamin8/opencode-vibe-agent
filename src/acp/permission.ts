@@ -14,9 +14,9 @@
 //   4. anything else is the generic `vibe` action, and a known action whose
 //      resource is missing is refused rather than downgraded.
 //
-// A bridged host tool (`mcp_<bridge>.<tool>` of the allowlist) is different: it
-// is *admitted* — answered `allow_once` with no policy read at all — because
-// the native tool's own `assert` runs when OpenCode executes the injected call
+// A bridged host tool (`mcp_<bridge>.<tool>` of the session's advertised set) is
+// different: it is *admitted* — answered `allow_once` with no policy read at all —
+// because the native tool's own `assert` runs when OpenCode executes the injected call
 // and is the single authority (ARCHITECTURE §4.6).
 //
 // The assertion runs through the public Effect entry as a session-owned fiber, so
@@ -167,12 +167,12 @@ export function map(input: MapInput): Mapping {
   const known = ACTIONS[tool]
   // A bridged host tool is admitted, not asserted here: the answer is `allow_once`
   // and the only policy read is the native tool's own `assert` when OpenCode
-  // executes the injected call (ARCHITECTURE §4.6). One that is not in the
-  // allowlist is refused — never silently downgraded to the generic action.
+  // executes the injected call (ARCHITECTURE §4.6). One this session does not
+  // advertise is refused — never silently downgraded to the generic action.
   if (input.bridge !== undefined && tool.startsWith(input.bridge.prefix)) {
     const local = tool.slice(input.bridge.prefix.length)
     if (input.bridge.tools.has(local)) return { kind: "admit", tool, local }
-    return refuse(`the bridged tool ${tool} is not in this session's hostTools allowlist`)
+    return refuse(`the bridged tool ${tool} is not advertised in this session`)
   }
   // The announced scope is Vibe's own list of what this call reaches outside the
   // workdir, so it becomes the external-directory check before the action — for

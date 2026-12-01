@@ -100,8 +100,11 @@ function block(role: string, lines: ReadonlyArray<string>): string {
  * error is indistinguishable from the in-turn one with the same code — so the
  * session would stay uncertain over an attachment that provably never arrived.
  * Not sending it is the only fix that cannot guess wrong.
+ *
+ * Exported because a tool result crosses the MCP boundary as the same blocks: an
+ * image Vibe would reject is not offered as one (ARCHITECTURE §4.6).
  */
-const ACP_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
+export const ACP_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 /** Vibe counts image blocks per prompt, and this provider sends one prompt per turn. */
 export const MAX_IMAGES_PER_PROMPT = 8

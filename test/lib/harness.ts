@@ -8,7 +8,12 @@ import { randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import type {
+  LanguageModelV3CallOptions,
+  LanguageModelV3FunctionTool,
+  LanguageModelV3Prompt,
+  LanguageModelV3StreamPart,
+} from "@ai-sdk/provider"
 import { Effect } from "effect"
 import {
   Sessions,
@@ -19,11 +24,25 @@ import {
   type SessionStore,
 } from "../../src/acp/sessions.ts"
 import type { Assert, AssertRequest } from "../../src/acp/permission.ts"
+import { toolSpecs } from "../../src/model/language-model.ts"
 import { make as converter, type TurnEvent } from "../../src/model/convert.ts"
 import type { SessionKind } from "../../src/config.ts"
 import type { SpawnSeam } from "../../src/runtime/process.ts"
 
 export const AGENT = join(import.meta.dir, "..", "fake", "agent.ts")
+
+/**
+ * The tool set every test request carries unless it says otherwise. `subagent` is the
+ * real OpenCode 2.4.x tool name for delegation, so this is the shape a live request has.
+ */
+export const PASSED_TOOLS: readonly LanguageModelV3FunctionTool[] = [
+  {
+    type: "function",
+    name: "subagent",
+    description: "Spawns an agent in a child session to work on the specified task.",
+    inputSchema: { type: "object", properties: { agent: { type: "string" }, prompt: { type: "string" } } },
+  },
+]
 
 /** The private bridge script the harness points `mcpServers` at. */
 export const BRIDGE_SCRIPT = join(import.meta.dir, "..", "..", "src", "bridge.mjs")
@@ -132,7 +151,11 @@ export interface HarnessOptions {
   readonly directory?: DirectorySource
   /** How long a cancel gets before the tree is retired. */
   readonly cancelSettleMs?: number
-  /** The opt-in host tools to bridge; absent leaves the bridge unattached. */
+  /**
+   * The host tools to bridge: absent leaves the bridge unattached, `[]` attaches it
+   * automatic (whatever the request carried, minus Vibe's native equivalents), and a
+   * non-empty array is an allowlist.
+   */
   readonly hostTools?: readonly string[]
   /** The runtime that runs the bridge script; defaults to this process's own. */
   readonly bridgeBinary?: string
@@ -176,6 +199,8 @@ export interface DriveOptions {
   readonly signal?: AbortSignal
   /** The background-notification ids this request carries (§3.9). */
   readonly wakes?: readonly string[]
+  /** The tools the host passes this request, as OpenCode's `options.tools` does. */
+  readonly tools?: LanguageModelV3CallOptions["tools"]
 }
 
 /** One turn driven live: its parts so far, and its settled result. */
@@ -214,7 +239,8 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     ...process.env,
     MISTRAL_API_KEY: "synthetic-not-a-real-key",
   }
-  const hostTools = options.hostTools?.length !== undefined && options.hostTools.length > 0 ? options.hostTools : undefined
+  // `[]` means automatic: a bridge is attached and advertises what the request carried.
+  const hostTools = options.hostTools === undefined ? undefined : options.hostTools
   const sessions = new Sessions({
     launcher: {
       binary: process.execPath,
@@ -312,6 +338,7 @@ export async function settleTurn(
     ...(options.thinking === undefined ? {} : { thinking: options.thinking }),
     ...(options.mode === undefined ? {} : { mode: options.mode }),
     prompt: options.prompt,
+    tools: toolSpecs(options.tools ?? [...PASSED_TOOLS]),
     signal: options.signal ?? new AbortController().signal,
     ...(options.wakes === undefined ? {} : { wakes: options.wakes }),
     emit: (event: TurnEvent) => {

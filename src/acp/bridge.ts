@@ -10,7 +10,9 @@
 //
 // The wire protocol is newline-delimited JSON (see `bridge.mjs`); this module
 // owns only the transport and the descriptor, all decisions belong to
-// `Sessions`.
+// `Sessions`. The handshake is what starts a session's tool list: once a
+// connection has bound a session, the plugin writes the tools it advertises for
+// that session back over the same pipe.
 
 import { createServer, type Server, type Socket } from "node:net"
 import { tmpdir } from "node:os"
@@ -35,8 +37,19 @@ export interface BridgeCall {
   readonly input: unknown
 }
 
-/** One text block of an MCP result. */
-type BridgeContent = ReadonlyArray<{ readonly type: "text"; readonly text: string }>
+/** One tool a session advertises to Vibe: what the host passes, nothing more. */
+export interface BridgeTool {
+  readonly name: string
+  readonly description?: string
+  readonly inputSchema?: unknown
+}
+
+/** One content block of an MCP result: text, or an image Vibe can take. */
+export type BridgeBlock =
+  | { readonly type: "text"; readonly text: string }
+  | { readonly type: "image"; readonly data: string; readonly mimeType: string }
+
+export type BridgeContent = ReadonlyArray<BridgeBlock>
 
 /**
  * What the plugin answers a parked call with: an MCP result, never a JSON-RPC
@@ -51,11 +64,15 @@ export type BridgeResult =
 export interface BridgeTransport {
   /** Answers one parked `tools/call` this transport carried. */
   readonly reply: (rpcId: string, result: BridgeResult) => void
+  /** The tools this session advertises, sent once the connection has said hello. */
+  readonly tools: (list: ReadonlyArray<BridgeTool>) => void
   /** Opaque identity, so a close fails only this transport's parks. */
   readonly id: object
 }
 
 export interface BridgeHandlers {
+  /** The handshake bound a session: this is what it advertises to that bridge. */
+  onHello(sessionID: string, transport: BridgeTransport): void
   onCall(sessionID: string, call: BridgeCall, transport: BridgeTransport): void
   onCancel(sessionID: string, rpcId: string): void
   onClose(transport: BridgeTransport): void
@@ -136,6 +153,13 @@ export class Bridge {
     this.sockets.add(socket)
     const transport: BridgeTransport = {
       id: socket,
+      tools: (list) => {
+        try {
+          socket.write(JSON.stringify({ kind: "tools", tools: list }) + "\n")
+        } catch {
+          // Already closed; the handshake answers an empty list and no park is involved.
+        }
+      },
       reply: (rpcId, result) => {
         try {
           socket.write(
@@ -178,6 +202,7 @@ export class Bridge {
             return
           }
           sessionID = typeof frame.session === "string" && frame.session.length > 0 ? frame.session : undefined
+          if (sessionID !== undefined) this.handlers.onHello(sessionID, transport)
           continue
         }
         // A frame before `hello` has no session to bind a call to, so it is

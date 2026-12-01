@@ -184,8 +184,21 @@ function mcpSpawnAll(servers: unknown): void {
           clientInfo: { name: "fake-vibe", version: "0.0.0" },
         })
         mcpNotify(mcp, "notifications/initialized", {})
-        const tools = (await mcpRequest(mcp, "tools/list", {})) as { tools?: ReadonlyArray<{ name?: string }> } | undefined
-        log({ ev: "mcp-tools", name, tools: (tools?.tools ?? []).map((tool) => String(tool.name)) })
+        const tools = (await mcpRequest(mcp, "tools/list", {})) as
+          | { tools?: ReadonlyArray<{ name?: string; description?: string }> }
+          | undefined
+        log({
+          ev: "mcp-tools",
+          name,
+          tools: (tools?.tools ?? []).map((tool) => String(tool.name)),
+          // The description each tool carries, so a test can prove how the bridge
+          // introduces a tool to the model, not only that it is listed.
+          descriptions: Object.fromEntries(
+            (tools?.tools ?? [])
+              .filter((tool) => typeof tool.description === "string")
+              .map((tool) => [String(tool.name), String(tool.description)]),
+          ),
+        })
       } catch (error) {
         log({ ev: "mcp-error", name, error: String(error) })
       }

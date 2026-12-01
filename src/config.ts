@@ -82,17 +82,6 @@ export const STORAGE_CATALOG = "models"
 export const STORAGE_SESSION = "session/"
 
 /**
- * The tool set the `hostTools` default mode serves (ARCHITECTURE §4.6): what 0.1.1
- * shipped, and what a defaulted option stays equal to until the advertised set comes
- * from the host instead. `subagent` is the only entry whose native execution is
- * guaranteed to return inside Vibe's fixed 60 s MCP call bound: it delegates and
- * returns immediately, so the background child's result arrives later as a wake, not
- * inside the call.
- */
-export const HOST_TOOLS = ["subagent"] as const
-export type HostTool = (typeof HOST_TOOLS)[number]
-
-/**
  * OpenCode tools whose capability Vibe already covers with its own built-ins, so
  * bridging them would only give the model two ways to do one thing: `bash` (Vibe's
  * shell tools), `read`/`write`/`edit` and `patch`/`multiedit`/`apply_patch`
@@ -120,6 +109,21 @@ export const NATIVE_TOOL_NAMES: ReadonlySet<string> = new Set([
   "websearch",
   "task",
 ])
+
+/**
+ * The one sentence prefixed to the advertised description of a host tool whose
+ * capability Vibe also has natively, so the model picks the host's version: OpenCode's
+ * `todowrite`, `question` and `skill` render in the user's interface and read OpenCode's
+ * own skill folders, while Vibe's `todo`, `ask_user_question` and `skill` act on none of
+ * that. Closed on purpose — a name absent here is advertised with the host's description
+ * untouched.
+ */
+export const TOOL_STEERS: Readonly<Record<string, string>> = {
+  todowrite: "Use this instead of your built-in `todo` tool: it is shown in the user's OpenCode interface.",
+  question:
+    "Use this instead of your built-in `ask_user_question` tool: it is shown in the user's OpenCode interface.",
+  skill: "Use this instead of your built-in `skill` tool: it reads the user's OpenCode skills.",
+}
 
 /**
  * What a `hostTools` option means (ARCHITECTURE §4.6): absent is the default, which

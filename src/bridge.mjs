@@ -1,22 +1,25 @@
 // The private host-tool bridge: a short-lived stdio MCP server that Vibe spawns
 // because the plugin declares it in `session/new` / `session/load` `mcpServers`.
 //
-// It exposes exactly the opt-in `hostTools` allowlist under the tools' real
-// native names and schemas (transcribed verbatim from OpenCode 2.4.3
-// `packages/core/src/tool/plugin/subagent.ts`), so Vibe's model calls them like
-// any other tool. A `tools/call` is NEVER answered here: it is parked and sent
-// to the plugin over a local pipe (argv `--socket`, authenticated by the
-// generation token in argv `--token`, never in env), which makes OpenCode
-// execute the real native tool canonically and sends the correlated result
-// back. Denials and refusals come back as an MCP *result* with `isError: true`
-// — never a JSON-RPC error, which Vibe would flatten into an indistinguishable
-// `mcp_transport_failed` and drop the text.
+// Its tool list comes from the plugin, never from this file: OpenCode passes the
+// provider the tools of the session, and the plugin answers its `hello` with
+// exactly the set it advertises for that session — Vibe's native duplicates and
+// provider-owned tools already removed. Those tools keep their real native names
+// and schemas, so Vibe's model calls them like any other tool. A `tools/call` is
+// NEVER answered here: it is parked and sent to the plugin over a local pipe
+// (argv `--socket`, authenticated by the generation token in argv `--token`, never
+// in env), which makes OpenCode execute the real native tool canonically and sends
+// the correlated result back. Denials and refusals come back as an MCP *result*
+// with `isError: true` — never a JSON-RPC error, which Vibe would flatten into an
+// indistinguishable `mcp_transport_failed` and drop the text.
 //
 // Frames on the plugin pipe are newline-delimited JSON:
 //   bridge -> plugin: { kind: "hello", token, session, pid }
 //                     { kind: "call", rpcId, tool, input }
 //                     { kind: "cancel", rpcId }        (Vibe's notifications/cancelled)
-//   plugin -> bridge: { kind: "result", rpcId, ok, isError?, content: [{ type: "text", text }] }
+//   plugin -> bridge: { kind: "tools", tools: [{ name, description?, inputSchema? }] }
+//                     { kind: "result", rpcId, ok, isError?, content: [{ type: "text", text }
+//                       | { type: "image", data, mimeType }] }
 //                     (only an explicit `ok: true` is a success: a frame that omits
 //                      `ok`, or carries it as a non-boolean, is answered as a refusal)
 //
@@ -37,58 +40,33 @@ const SOCKET = arg("socket")
 const TOKEN = arg("token")
 const SESSION = arg("session")
 
-// ---- The exposed tools: OpenCode's real native definitions --------------------
-
-// Verbatim from subagent.ts: `export const description = [...]` joined with "\n".
-const SUBAGENT_DESCRIPTION = [
-  "Spawns an agent in a child session to work on the specified task.",
-  'Subagents always run in the background: the call returns immediately with a sessionID, and you receive a `<background-result kind="subagent">` message each time the child goes idle, including after later work.',
-  "Keep working on non-overlapping tasks, or briefly tell the user what you launched and end your response. Do not sleep, poll, or proactively check on the child's progress.",
-  "New child sessions start with fresh context, so include all relevant context and instructions when you don't pass a sessionID.",
-  "Pass the returned sessionID to continue that specific child conversation. A follow-up to a running child joins its current run.",
-].join("\n")
-
-// Verbatim from `export const Input = Schema.Struct({...})`; each description is
-// the field's `annotate({ description })`, and `required` the three non-optional
-// keys. A Struct drops unknown keys, hence additionalProperties: false.
-const SUBAGENT_TOOL = {
-  name: "subagent",
-  description: SUBAGENT_DESCRIPTION,
-  inputSchema: {
-    type: "object",
-    properties: {
-      agent: {
-        type: "string",
-        description:
-          "The type of specialized agent to use for this task. If the user asks for a subagent by a name that is not one of the available subagents, they most likely mean a model: pick a suitable agent and pass the name through the model parameter instead.",
-      },
-      description: { type: "string", description: "A short 3-5 word label for the task, displayed to the user" },
-      prompt: { type: "string", description: "The task for the subagent to perform" },
-      model: {
-        type: "string",
-        description:
-          'NEVER set this unless the user explicitly asks for a particular model or variant. It must be a chat model; image and decision models can\'t run subagents. The value is written as "providerID/modelID", or "providerID/modelID#variant" to include a variant. Do not guess the ID: look the model up with the models tool, filtering to your own provider first.',
-      },
-      sessionID: {
-        type: "string",
-        description: "Send a follow-up to an existing subagent, running or finished. Omit to start a new one.",
-      },
-    },
-    required: ["agent", "description", "prompt"],
-    additionalProperties: false,
-  },
-}
-
-// The allowlist this build bridges. The plugin validates `hostTools` against
-// the same closed set, so the two never drift: an unknown name is refused at
-// activation, not here.
-const TOOLS = new Map([[SUBAGENT_TOOL.name, SUBAGENT_TOOL]])
-
 // ---- The plugin pipe -----------------------------------------------------------
 
 let socket
 let connected = false
 const parked = new Map() // string rpcId -> true
+
+// ---- The tools this session advertises ----------------------------------------
+//
+// Sent by the plugin as soon as the pipe connects, because only the plugin knows what
+// OpenCode passed the provider for this session. Vibe asks `tools/list` once per
+// connection and never re-lists (it does not handle `notifications/tools/list_changed`),
+// so this is the whole exposure of one session. A list that never arrives is answered
+// empty, never held forever.
+let tools = null
+const heldLists = []
+let holdTimer
+const HOLD_MS = 2000
+
+const answerList = (id) => {
+  write({ jsonrpc: "2.0", id, result: { tools: tools ?? [] } })
+}
+
+const releaseLists = () => {
+  clearTimeout(holdTimer)
+  holdTimer = undefined
+  for (const id of heldLists.splice(0)) answerList(id)
+}
 
 const sendToPlugin = (frame) => {
   if (socket && connected) {
@@ -138,12 +116,19 @@ if (SOCKET) {
       } catch {
         continue
       }
+      if (frame?.kind === "tools") {
+        tools = Array.isArray(frame.tools) ? frame.tools : []
+        releaseLists()
+        continue
+      }
       if (frame?.kind === "result" && frame.rpcId !== undefined) answerPark(String(frame.rpcId), frame)
     }
   })
   const lost = () => {
     if (!connected) return
     connected = false
+    // No list is coming from a dead plugin: a held `tools/list` is answered empty.
+    releaseLists()
     // The plugin is gone: every parked call dies with it, and no caller is left
     // to receive a result, so each one is answered as a failed MCP result.
     for (const rpcId of [...parked.keys()]) {
@@ -195,11 +180,15 @@ async function handle(message) {
     case "ping":
       return write({ jsonrpc: "2.0", id, result: {} })
     case "tools/list":
-      return write({ jsonrpc: "2.0", id, result: { tools: [...TOOLS.values()] } })
+      // The plugin's list is the answer. Until it arrives, the request is held for a
+      // short grace and then answered empty — Vibe never gets a list it did not ask for.
+      if (tools !== null) return answerList(id)
+      heldLists.push(id)
+      if (holdTimer === undefined) holdTimer = setTimeout(releaseLists, HOLD_MS)
+      return
     case "tools/call": {
       const name = String(message.params?.name ?? "")
-      const tool = TOOLS.get(name)
-      if (tool === undefined) {
+      if (tools !== null && !tools.some((tool) => tool.name === name)) {
         // An unknown tool is a protocol error, not a refusal: it never carried a call.
         return write({ jsonrpc: "2.0", id, error: { code: -32602, message: `unknown tool: ${name}` } })
       }

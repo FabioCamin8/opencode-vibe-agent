@@ -28,6 +28,7 @@ import {
   parseKind,
   parseMode,
 } from "../config.ts"
+import type { BridgeTool } from "../acp/bridge.ts"
 import type { RunInput, Sessions } from "../acp/sessions.ts"
 import { resolve } from "../runtime/router.ts"
 import { make as converter } from "./convert.ts"
@@ -98,6 +99,7 @@ export class VibeLanguageModel implements LanguageModelV3 {
           ...(settings.thinking === undefined ? {} : { thinking: settings.thinking }),
           mode: parseMode(settings.mode),
           prompt: options.prompt,
+          tools: toolSpecs(options.tools),
           signal,
           ...(settings.wakes === undefined ? {} : { wakes: settings.wakes }),
           emit: (event) => {
@@ -125,6 +127,24 @@ export class VibeLanguageModel implements LanguageModelV3 {
     })
     return stream
   }
+}
+
+/**
+ * The tools the host offered, as the bridge advertises them. Provider tools are not
+ * callable through MCP and are skipped; nothing else is interpreted, because the
+ * schemas are the host's own.
+ */
+export function toolSpecs(tools: LanguageModelV3CallOptions["tools"]): BridgeTool[] {
+  const specs: BridgeTool[] = []
+  for (const tool of tools ?? []) {
+    if (tool.type !== "function" || tool.name.length === 0) continue
+    specs.push({
+      name: tool.name,
+      ...(typeof tool.description === "string" && tool.description.length > 0 ? { description: tool.description } : {}),
+      ...(tool.inputSchema === undefined ? {} : { inputSchema: tool.inputSchema }),
+    })
+  }
+  return specs
 }
 
 /** What one request runs on, or the reason it cannot run at all. */

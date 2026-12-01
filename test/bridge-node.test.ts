@@ -90,6 +90,11 @@ const spawnBridge = async () => {
 
 type BridgeProc = Awaited<ReturnType<typeof spawnBridge>>
 
+const TOOLS_FRAME = {
+  kind: "tools",
+  tools: [{ name: "subagent", description: "spawn", inputSchema: { type: "object" } }],
+}
+
 const handshake = async (bridge: BridgeProc) => {
   bridge.send({
     jsonrpc: "2.0",
@@ -98,6 +103,8 @@ const handshake = async (bridge: BridgeProc) => {
     params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } },
   })
   await waitFor(() => (bridge.reply(1) !== undefined && bridge.frame("hello") !== undefined ? true : undefined))
+  // The plugin answers with the session's tools as soon as it has the hello.
+  bridge.answer(TOOLS_FRAME)
 }
 
 const parkSubagent = async (bridge: BridgeProc, id: number) => {
@@ -130,6 +137,18 @@ describe("bridge.mjs under node", () => {
       expect(bridge.parkedCall("3")).toMatchObject({ kind: "call", rpcId: "3", tool: "subagent" })
       // The call stays parked: without a result frame the bridge never answers it.
       expect(bridge.reply(3)).toBeUndefined()
+    } finally {
+      await bridge.dispose()
+    }
+  })
+
+  run("a tools/list that arrives before the plugin's list is answered empty, not held forever", async () => {
+    const bridge = await spawnBridge()
+    try {
+      // No handshake answer, no tools frame: the handshake grace is the only clock.
+      bridge.send({ jsonrpc: "2.0", id: 2, method: "tools/list" })
+      await waitFor(() => (bridge.reply(2) !== undefined ? true : undefined), 5000)
+      expect((bridge.reply(2)?.result as { tools?: unknown[] }).tools).toEqual([])
     } finally {
       await bridge.dispose()
     }

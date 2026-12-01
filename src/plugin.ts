@@ -23,7 +23,6 @@ import {
   AGENT_HEADER,
   DEFAULT_APPROVAL_MODE,
   decideHostTools,
-  HOST_TOOLS,
   KIND_HEADER,
   PACKAGE_NAME,
   PLUGIN_ID,
@@ -95,10 +94,9 @@ export default Plugin.define({
       // This activation's identity. It is what the `model.request` hook writes, so
       // a cached language model resolves this runtime and never a disposed one.
       const generation = randomUUID()
-      // The host-tool bridge (ARCHITECTURE §4.6): on by default, off for `null` and `[]`,
-      // and a missing JavaScript runtime only disables it. An explicit array is an
-      // allowlist; absent is automatic, which until the tool list is host-driven means
-      // the tool set 0.1.1 shipped.
+      // The host-tool bridge (ARCHITECTURE §4.6): on by default, off for `null` and `[]`.
+      // An explicit array is an allowlist; absent is automatic, and automatic means the
+      // empty array — the session advertises what each request actually carried.
       const decision = decideHostTools(options.hostTools)
       const wiring = wireBridge(
         decision,
@@ -109,7 +107,7 @@ export default Plugin.define({
       if (wiring.disabled !== undefined) console.error(wiring.disabled)
       const bridge = wiring.bridge
       const hostTools =
-        bridge === undefined ? undefined : decision.mode === "allow" ? [...decision.tools] : [...HOST_TOOLS]
+        bridge === undefined ? undefined : decision.mode === "allow" ? [...decision.tools] : []
       const sessions = new Sessions({
         launcher: { binary, ...(args ? { args } : {}), env },
         store,

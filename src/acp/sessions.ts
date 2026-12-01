@@ -17,7 +17,15 @@ import { statSync } from "node:fs"
 import { isAbsolute } from "node:path"
 import type { LanguageModelV3Prompt, LanguageModelV3Usage } from "@ai-sdk/provider"
 import { Effect, Fiber } from "effect"
-import { STORAGE_SESSION, UTILITY_SETTING, parseMode, type ApprovalMode, type SessionKind } from "../config.ts"
+import {
+  NATIVE_TOOL_NAMES,
+  STORAGE_SESSION,
+  TOOL_STEERS,
+  UTILITY_SETTING,
+  parseMode,
+  type ApprovalMode,
+  type SessionKind,
+} from "../config.ts"
 import { sanitize } from "../redact.ts"
 import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import {
@@ -30,15 +38,19 @@ import {
 } from "./client.ts"
 import {
   Bridge,
+  type BridgeBlock,
   type BridgeCall,
+  type BridgeContent,
   type BridgeOptions,
   type BridgeResult,
+  type BridgeTool,
   type BridgeTransport,
 } from "./bridge.ts"
 import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts"
 import {
   MAX_IMAGES_PER_PROMPT,
   NOTICE,
+  ACP_IMAGE_TYPES,
   content,
   followUp,
   seedEndsWith,
@@ -67,6 +79,12 @@ export interface RunInput {
   readonly thinking?: string
   readonly mode?: ApprovalMode
   readonly prompt: LanguageModelV3Prompt
+  /**
+   * The tools the host passed this request, as its provider call carried them
+   * (ARCHITECTURE §4.6). Absent means the request carried none; the bridge
+   * advertises exactly this set, minus Vibe's native equivalents.
+   */
+  readonly tools?: readonly BridgeTool[]
   readonly signal: AbortSignal
   readonly emit: (event: TurnEvent) => void
   /**
@@ -107,12 +125,12 @@ export interface SessionOptions {
   /** Bounded wait for `session/cancel` to settle its prompt (§3.5). */
   readonly cancelSettleMs?: number
   /**
-   * The opt-in host tools to bridge into Vibe (ARCHITECTURE §4.6). Absent or
-   * empty means off: no bridge is attached, no park exists and `input.wakes`
-   * is ignored, byte-identical to a build without the option.
+   * The host tools to bridge into Vibe (ARCHITECTURE §4.6). Absent means off: no
+   * bridge, no park, no hooks. An empty array means automatic — whatever the host
+   * passes, minus `NATIVE_TOOL_NAMES` — and a non-empty array is an allowlist.
    */
   readonly hostTools?: readonly string[]
-  /** How the private bridge is run; required when `hostTools` is non-empty. */
+  /** How the private bridge is run; required when `hostTools` is set. */
   readonly bridge?: BridgeOptions
   /**
    * The host's pending-permission surface (`ctx.permission.list` / `reply`),
@@ -331,13 +349,12 @@ interface Park {
 }
 
 /**
- * How a bridged tool's native execution is judged: the OpenCode action its own
- * `assert` runs, and the input field that becomes the resource. `subagent`
- * asserts `action: "subagent"` on the agent it resolved.
+ * The input field that names a bridged tool's resource (ARCHITECTURE §4.6). Used only
+ * for the unattended-ask diagnostic and for matching `permission.asked`; admission
+ * itself reads no policy. `subagent` names the agent it was asked to run, every other
+ * tool names itself.
  */
-const HOST_ACTIONS: Readonly<Record<string, { readonly action: string; readonly resourceField?: string; readonly fallback?: string }>> = {
-  subagent: { action: "subagent", resourceField: "agent", fallback: "general" },
-}
+const RESOURCE_FIELDS: Readonly<Record<string, string>> = { subagent: "agent" }
 
 /** What one turn sends: the seed of a new session, or the inputs not yet delivered. */
 interface Plan {
@@ -524,13 +541,15 @@ export class Sessions {
    * request's message ids; the turn that delivers them commits and removes them.
    */
   private readonly pendingWakes = new Map<string, Set<string>>()
+  /** The tools the host offered each session, as the last request carried them. */
+  private readonly tools = new Map<string, readonly BridgeTool[]>()
   private disposed = false
 
   constructor(private readonly options: SessionOptions) {
-    const hostTools = options.hostTools ?? []
-    if (hostTools.length > 0) {
+    if (options.hostTools !== undefined) {
       if (!options.bridge) throw new Error("vibe-agent: `hostTools` is set but no bridge runtime was provided")
       this.bridge = new Bridge(options.bridge, {
+        onHello: (sessionID, transport) => this.onBridgeHello(sessionID, transport),
         onCall: (sessionID, call, transport) => this.onBridgeCall(sessionID, call, transport),
         onCancel: (sessionID, rpcId) => this.onBridgeCancel(sessionID, rpcId),
         onClose: (transport) => this.onBridgeClose(transport),
@@ -566,6 +585,11 @@ export class Sessions {
       )
     }
     this.launchable(input.sessionID)
+    // What the host offered this request; the bridge advertises the same set.
+    if (this.bridge !== undefined && input.tools !== undefined) {
+      this.tools.set(input.sessionID, input.tools)
+      this.note("tools.received", { sessionID: input.sessionID, tools: input.tools.map((tool) => tool.name) })
+    }
     // A request that carries the native result of a parked bridged call is a
     // continuation of the running turn: it resolves inside that turn and never
     // re-enters the serialised queue, which the running turn still holds (§4.6).
@@ -589,6 +613,7 @@ export class Sessions {
     this.closed.add(sessionID)
     this.abandonParks(sessionID, `session stopped: ${reason}`)
     this.pendingWakes.delete(sessionID)
+    this.tools.delete(sessionID)
     const entry = this.entries.get(sessionID)
     if (!entry) return
     if (entry.live) await this.fence(entry.live, reason)
@@ -1597,7 +1622,7 @@ export class Sessions {
       // Vibe announces a call with its input before it asks; an update without an
       // input is not enough to publish a call whose arguments OpenCode must judge.
       if (tool === undefined || rawInput === undefined) return
-      call = { id, tool, rawInput, consumed: false, settled: false, bridged: this.isBridged(tool) }
+      call = { id, tool, rawInput, consumed: false, settled: false, bridged: this.isBridged(live.sessionID, tool) }
       live.calls.set(id, call)
       // A bridged call is not streamed: the park injects it as a host tool-call
       // and its result comes back through the continuation, not the stream.
@@ -1612,11 +1637,55 @@ export class Sessions {
     }
   }
 
-  /** Whether an announced tool is one of this activation's bridged host tools. */
-  private isBridged(tool: string): boolean {
+  /**
+   * What this session advertises to Vibe: the tools the host passed, in its order,
+   * minus the ones Vibe already has natively, minus anything an explicit allowlist
+   * excludes. Empty is a legitimate answer — a first turn that passed no tools
+   * advertises none — and there is no fallback list: what the host does not pass,
+   * Vibe cannot call.
+   */
+  private advertised(sessionID: string): BridgeTool[] {
+    const passed = this.tools.get(sessionID) ?? []
+    const allow = this.options.hostTools ?? []
+    const seen = new Set<string>()
+    const tools: BridgeTool[] = []
+    for (const tool of passed) {
+      if (tool.name.length === 0 || seen.has(tool.name) || NATIVE_TOOL_NAMES.has(tool.name)) continue
+      if (allow.length > 0 && !allow.includes(tool.name)) continue
+      seen.add(tool.name)
+      // A tool whose capability Vibe also has natively is steered in its own
+      // description, because the model chooses between the two by what it reads here.
+      const steer = TOOL_STEERS[tool.name]
+      const description =
+        steer === undefined
+          ? tool.description
+          : tool.description === undefined || tool.description.length === 0
+            ? steer
+            : `${steer} ${tool.description}`
+      tools.push({
+        name: tool.name,
+        ...(description === undefined ? {} : { description }),
+        // MCP requires an object schema, and a tool without one is still callable.
+        inputSchema: tool.inputSchema ?? { type: "object", properties: {} },
+      })
+    }
+    return tools
+  }
+
+  /** Hands the bridge the set it advertises for this session, once it says hello. */
+  private onBridgeHello(sessionID: string, transport: BridgeTransport): void {
+    const tools = this.advertised(sessionID)
+    this.note("tools.advertised", { sessionID, tools: tools.map((tool) => tool.name) })
+    transport.tools(tools)
+  }
+
+  /** Whether an announced tool is one this session advertises. */
+  private isBridged(sessionID: string, tool: string): boolean {
     if (this.bridge === undefined) return false
     const prefix = this.bridge.prefix
-    return tool.startsWith(prefix) && (this.options.hostTools ?? []).includes(tool.slice(prefix.length))
+    if (!tool.startsWith(prefix)) return false
+    const name = tool.slice(prefix.length)
+    return this.advertised(sessionID).some((advertised) => advertised.name === name)
   }
 
   /** The finish of one turn: settle open calls as errors, then report per-turn usage. */
@@ -1673,7 +1742,12 @@ export class Sessions {
       location: entry.cwd,
       ...(this.bridge === undefined
         ? {}
-        : { bridge: { prefix: this.bridge.prefix, tools: new Set(this.options.hostTools ?? []) } }),
+        : {
+            bridge: {
+              prefix: this.bridge.prefix,
+              tools: new Set(this.advertised(entry.sessionID).map((tool) => tool.name)),
+            },
+          }),
     })
     const id = request.toolCall.toolCallId
     const call = id === undefined ? undefined : live.calls.get(id)
@@ -1725,19 +1799,18 @@ export class Sessions {
   private onBridgeCall(sessionID: string, call: BridgeCall, transport: BridgeTransport): void {
     const entry = this.entries.get(sessionID)
     const live = entry?.live
-    const host = HOST_ACTIONS[call.tool]
-    if (this.bridge === undefined || !this.options.hostTools?.includes(call.tool) || !host) {
+    if (this.bridge === undefined || !this.advertised(sessionID).some((tool) => tool.name === call.tool)) {
       transport.reply(call.rpcId, {
         ok: false,
         isError: true,
         content: [
           {
             type: "text",
-            text: `vibe-agent: the bridged call ${JSON.stringify(call.tool)} is not an allowlisted host tool, so it was refused and nothing ran.`,
+            text: `vibe-agent: the bridged call ${JSON.stringify(call.tool)} is not advertised in this session, so it was refused and nothing ran.`,
           },
         ],
       })
-      this.note("park.refused", { sessionID, tool: call.tool, reason: "not allowlisted" })
+      this.note("park.refused", { sessionID, tool: call.tool, reason: "not advertised" })
       return
     }
     if (!live || live.fenced.value || live.finished.value) {
@@ -1776,15 +1849,18 @@ export class Sessions {
       this.note("park.refused", { sessionID, tool: call.tool, reason: "one outstanding park per turn" })
       return
     }
-    const agent = host.resourceField === undefined ? undefined : valueOf(call.input, host.resourceField)
+    const field = RESOURCE_FIELDS[call.tool]
+    const resource = field === undefined ? undefined : valueOf(call.input, field)
     const park: Park = {
       key: `${sessionID}|${call.rpcId}`,
       sessionID,
       rpcId: call.rpcId,
       toolCallId: `host-${++this.parkSeq}`,
       tool: call.tool,
-      action: host.action,
-      resources: [agent ?? host.fallback ?? call.tool],
+      // OpenCode's own action for a tool call is the tool's name; `subagent` is no
+      // exception, and the resource is what it was asked to run when that is knowable.
+      action: call.tool,
+      resources: [resource ?? call.tool],
       input: call.input,
       transport,
       state: "injected",
@@ -1972,8 +2048,8 @@ export class Sessions {
         park.transport.reply(
           park.rpcId,
           result.isError
-            ? { ok: false, isError: true, content: [{ type: "text", text: result.text }] }
-            : { ok: true, content: [{ type: "text", text: result.text }] },
+            ? { ok: false, isError: true, content: result.content }
+            : { ok: true, content: result.content },
         )
         this.note("park.resolved", {
           sessionID: park.sessionID,
@@ -2265,6 +2341,17 @@ function isDirectory(path: string): boolean {
   }
 }
 
+/**
+ * What one non-text content block of a tool result is called: its media type when it
+ * carries one, its URL or id when that is what it names, its own tag otherwise. A
+ * placeholder keeps the block visible instead of dropping it.
+ */
+function attachmentLabel(block: { readonly type: string; readonly mediaType?: string; readonly url?: string }): string {
+  if (block.mediaType !== undefined) return block.mediaType
+  if (block.url !== undefined) return block.url
+  return block.type
+}
+
 /** The string field of an invocation's raw input, when it is one. */
 function valueOf(rawInput: unknown, field: string): string | undefined {
   if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return undefined
@@ -2316,18 +2403,17 @@ function lastToolMessage(
 }
 
 /**
- * The native result one continuation request carries for a parked call: the
- * tool-result part's output as text, with `isError` for a deny (`execution-denied`,
- * `error-text`, `error-json`). Read from the last message that carries the id —
- * the same message `parksToResolve` matched — so a replayed earlier copy of the
- * result never wins over the one the host just wrote. That flag is what becomes
- * the MCP result's `isError`, so a refusal stays distinguishable from a transport
- * failure.
+ * The native result one continuation request carries for a parked call: the tool-result
+ * part's output as MCP content blocks, with `isError` for a deny (`execution-denied`,
+ * `error-text`, `error-json`). Read from the last message that carries the id — the same
+ * message `parksToResolve` matched — so a replayed earlier copy of the result never wins
+ * over the one the host just wrote. That flag is what becomes the MCP result's `isError`,
+ * so a refusal stays distinguishable from a transport failure.
  */
 function toolResultOf(
   prompt: LanguageModelV3Prompt,
   toolCallId: string,
-): { readonly text: string; readonly isError: boolean } | undefined {
+): { readonly content: BridgeContent; readonly isError: boolean } | undefined {
   for (let index = prompt.length - 1; index >= 0; index--) {
     const message = prompt[index]
     if (message === undefined || message.role !== "tool") continue
@@ -2336,24 +2422,43 @@ function toolResultOf(
       const output = part.output
       switch (output.type) {
         case "text":
-          return { text: output.value, isError: false }
+          return { content: [{ type: "text", text: output.value }], isError: false }
         case "json":
-          return { text: JSON.stringify(output.value), isError: false }
+          return { content: [{ type: "text", text: JSON.stringify(output.value) }], isError: false }
         case "error-text":
-          return { text: output.value, isError: true }
+          return { content: [{ type: "text", text: output.value }], isError: true }
         case "error-json":
-          return { text: JSON.stringify(output.value), isError: true }
+          return { content: [{ type: "text", text: JSON.stringify(output.value) }], isError: true }
         case "execution-denied":
-          return { text: output.reason ?? "The tool call was denied.", isError: true }
-        case "content":
+          return { content: [{ type: "text", text: output.reason ?? "The tool call was denied." }], isError: true }
+        case "content": {
+          const content: BridgeBlock[] = []
+          for (const block of output.value) {
+            if (block.type === "text") {
+              content.push({ type: "text", text: block.text })
+              continue
+            }
+            // The two base64 image shapes are the same bytes, so both cross as an image
+            // when Vibe's own decoder accepts the media type.
+            if (
+              (block.type === "file-data" || block.type === "image-data") &&
+              ACP_IMAGE_TYPES.has(block.mediaType)
+            ) {
+              content.push({ type: "image", data: block.data, mimeType: block.mediaType })
+              continue
+            }
+            // Anything else keeps a placeholder: an image Vibe would reject must not
+            // fail the whole result, and nothing is silently dropped.
+            content.push({
+              type: "text",
+              text: `[attachment: ${attachmentLabel(block)}]`,
+            })
+          }
           return {
-            text:
-              output.value
-                .filter((block) => block.type === "text")
-                .map((block) => block.text)
-                .join("\n") || "The call completed.",
+            content: content.length === 0 ? [{ type: "text", text: "The call completed." }] : content,
             isError: false,
           }
+        }
       }
     }
   }
