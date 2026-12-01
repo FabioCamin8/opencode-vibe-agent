@@ -157,6 +157,10 @@ and the refresh itself is silent, so it reports `discovery.failed` with the fail
 such an activation leaves. A scratch directory that cannot be removed is reported as `discovery.cleanup` and costs no
 catalogue: on Windows a background child that inherited the directory as its cwd makes the removal throw `EBUSY`, and the
 directory is left in place either way, so withholding the catalogue would only turn a hygiene failure into no provider.
+Every scratch directory lives under one parent, `<os temp>/opencode-vibe-agent/`, and an activation sweeps that parent's
+entries older than an hour — best effort, never a reason to withhold a catalogue, and reported as one note in the same
+line. A host that exited mid-refresh therefore costs one empty directory, and only until the next refresh. The removal
+retries, because Bun's `fs.rmSync` ignores `maxRetries` and `retryDelay` (`src/temp.ts`).
 
 ### 3.8 Plugin reload and generation routing
 OpenCode caches one language model per location and serves it again after this plugin's hooks are replaced, so a model

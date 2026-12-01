@@ -28,6 +28,12 @@ The suite is deterministic and makes no model call. One test is skipped on Windo
 are covered by CI. If you change behaviour that a test describes, change the test in the same commit and say why in the
 commit message.
 
+Test temp directories live under one root, `<os temp>/opencode-vibe-agent-tests/<pid>-<random>`, which the `bunfig.toml`
+preload (`test/lib/temp-root.ts`) creates and points `os.tmpdir()` and the temp variables at before any test module
+loads — so a fixture, a spawned child or a `mkdtempSync` in a test all land there with no per-test teardown. A detached
+janitor removes the root when the run ends, and the next run sweeps anything a killed run left behind, so the suite
+litters nothing even when it is interrupted. Run `bun test` from the repository root: the preload resolves from there.
+
 Please do not add tests that need a live Vibe session, real inference or network access. Live evidence is recorded in
 commit messages and issue reports, not in the suite.
 
