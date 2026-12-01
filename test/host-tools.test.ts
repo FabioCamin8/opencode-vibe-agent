@@ -1152,6 +1152,63 @@ describe("the wake ledger", () => {
     expect(row.wakes).toEqual(["msg_in"])
     await h.dispose()
   })
+
+  test("an enqueued notification that no request carried survives a reload", async () => {
+    const storage = new MemoryStorage()
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { hostTools: [], storage })
+    await h.ready()
+    // A first turn, so a session row exists at all.
+    await h.drive({ prompt: userPrompt("hello") })
+    // The child's result lands between two requests, which is the case a reload loses.
+    h.sessions.inboxEnqueued({
+      sessionID: "session-1",
+      inboxID: "msg_after",
+      item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
+    })
+    // An ordinary turn, carrying no wake, still writes the row.
+    await h.drive({ prompt: conversation("hello", "two") })
+    const row = storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[]; pending?: string[] }
+    // Neither delivered nor committed: it must not look unread from Vibe's side…
+    expect(row.wakes).toBeUndefined()
+    // …but it must be on disk, or the reload has nothing to restore.
+    expect(row.pending).toEqual(["msg_after"])
+    await h.dispose()
+
+    const revived = harness({ turns: [[{ text: "resumed" }], [{ text: "woken" }]] }, { hostTools: [], storage })
+    await revived.ready()
+    // Nothing is loaded yet: `restore()` is called from `turn()`, and the `context`
+    // hook that reads `wakeIdsFor` runs before the request reaches `turn()` — so the
+    // first request after a reload cannot publish a restored id.
+    expect(revived.sessions.wakeIdsFor("session-1", ["msg_after"])).toEqual([])
+    // One ordinary request loads the row. It extends the delivered history, so it
+    // continues the same Vibe session instead of reseeding it.
+    await revived.drive({ prompt: conversation("hello", "two", "resume") })
+    // Now the pending set is in memory, so the context hook can publish the id.
+    expect(revived.sessions.wakeIdsFor("session-1", ["msg_after", "msg_other"])).toEqual(["msg_after"])
+    // And it is delivered rather than refused as already committed.
+    await revived.drive({ prompt: conversation("hello", "two", "resume", wakeBlock("late")), wakes: ["msg_after"] })
+    expect(revived.prompts()).toHaveLength(2)
+    const after = storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[]; pending?: string[] }
+    expect(after.wakes).toEqual(["msg_after"])
+    expect(after.pending ?? []).toEqual([])
+    await revived.dispose()
+  })
+
+  test("a delivered id leaves the pending set on acceptance, and stays out of it afterwards", async () => {
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { hostTools: [] })
+    await h.ready()
+    h.sessions.inboxEnqueued({
+      sessionID: "session-1",
+      inboxID: "msg_one",
+      item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
+    })
+    expect(h.sessions.wakeIdsFor("session-1", ["msg_one"])).toEqual(["msg_one"])
+    await h.drive({ prompt: userPrompt(wakeBlock("one")), wakes: ["msg_one"] })
+    expect(h.sessions.wakeIdsFor("session-1", ["msg_one"])).toEqual([])
+    const row = h.storage.values.get(STORAGE_SESSION + "session-1") as { pending?: string[] }
+    expect(row.pending ?? []).toEqual([])
+    await h.dispose()
+  })
 })
 
 /** The two-message continuation for the second-round deny test. */
