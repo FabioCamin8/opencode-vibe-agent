@@ -4,6 +4,8 @@
 // by an installed `vibe-acp`; the package name only has to satisfy the `aisdk:`
 // routing rule, it is never resolved from npm.
 
+import { readFileSync } from "node:fs"
+
 export const PLUGIN_ID = "opencode.vibe-agent"
 export const PROVIDER_ID = "vibe-agent"
 export const PROVIDER_NAME = "Vibe Agent"
@@ -11,8 +13,22 @@ export const PACKAGE_NAME = "opencode-vibe-agent"
 /** `Provider.Info.package`; core strips the prefix before the `sdk` hook sees it. */
 export const PROVIDER_PACKAGE = `aisdk:${PACKAGE_NAME}`
 
+/**
+ * The version this package ships as, read from its own manifest the way `bridge.mjs`
+ * reads it for its `serverInfo`: a release bump is the only edit, so a version the
+ * wire claims can never disagree with the package it came from.
+ */
+function manifestVersion(): string {
+  try {
+    const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
+    return typeof manifest.version === "string" ? manifest.version : "0.0.0"
+  } catch {
+    return "0.0.0"
+  }
+}
+
 /** Honest client identity: Vibe reports it upstream, so it is never spoofed. */
-export const CLIENT_INFO = { name: "opencode-vibe-agent", version: "0.1.0" } as const
+export const CLIENT_INFO = { name: PACKAGE_NAME, version: manifestVersion() } as const
 
 /**
  * The two provider-scoped request headers this plugin adds (ARCHITECTURE §3.3). The
