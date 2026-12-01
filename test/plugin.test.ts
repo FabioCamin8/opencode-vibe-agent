@@ -17,11 +17,14 @@ import {
   PROVIDER_ID,
   ROUTE_HEADER,
   SESSION_HEADER,
+  VIBE_NOT_INSTALLED,
+  VIBE_OUTDATED,
 } from "../src/config.ts"
 import {
   discoveryFailureLine,
   modelInfo,
   modelRequest,
+  placeholders,
   sessionDirectory,
   vetRetry,
   wireBridge,
@@ -392,5 +395,56 @@ describe("the host-tool wiring", () => {
     const wiring = wireBridge({ mode: "allow", tools: ["todowrite"] }, undefined, SCRIPT, "gen-1")
     expect(wiring.bridge).toBeUndefined()
     expect(wiring.disabled).toContain("hostTools.disabled")
+  })
+})
+
+describe("the placeholder a resolution failure registers", () => {
+  const OUTDATED = {
+    reason: "outdated" as const,
+    version: "3.1.4",
+    error: "vibe-agent: the runtime at C:/x/vibe-acp.exe reports version 3.1.4",
+  }
+
+  test("exactly one model, and its name says what happened", () => {
+    const models = placeholders(OUTDATED)
+    expect(models).toHaveLength(1)
+    expect(models[0]!.id).toBe(VIBE_OUTDATED)
+    expect(models[0]!.name).toContain("3.1.4")
+    expect(models[0]!.name).toContain("too old")
+    // No variants: there is nothing to select a reasoning level on.
+    expect(models[0]!.thinking).toEqual([])
+    const missing = placeholders({ reason: "missing", error: "vibe-agent: no runtime" })
+    expect(missing[0]!.id).toBe(VIBE_NOT_INSTALLED)
+    expect(missing[0]!.name).toContain("not installed")
+  })
+
+  test("a request to it answers with the command and stops, instead of failing", async () => {
+    // No headers, no generation, no session: the placeholder check runs before routing,
+    // which is why this cannot spawn anything even with a real runtime installed.
+    const result = await new VibeLanguageModel(VIBE_NOT_INSTALLED).doStream({ prompt: [] } as never)
+    const streamed: LanguageModelV3StreamPart[] = []
+    await result.stream.pipeTo(
+      new WritableStream({ write: (part) => void streamed.push(part) }),
+    )
+    expect(streamed[0]!.type).toBe("stream-start")
+    expect(streamed.map((part) => part.type)).toContain("text-delta")
+    const text = streamed
+      .filter((part): part is Extract<LanguageModelV3StreamPart, { type: "text-delta" }> => part.type === "text-delta")
+      .map((part) => part.delta)
+      .join("")
+    expect(text).toContain("uv tool install mistral-vibe")
+    expect(text).toContain("VIBE_ACP_PATH")
+    const finish = streamed.at(-1) as Extract<LanguageModelV3StreamPart, { type: "finish" }>
+    expect(finish.type).toBe("finish")
+    // Clean, not an error: `error` is what makes one surface show a failed step.
+    expect(finish.finishReason.unified).toBe("stop")
+  })
+
+  test("a real model id is untouched by the placeholder path", async () => {
+    // No headers and no live generation: the ordinary refusal, not a placeholder answer.
+    const result = await new VibeLanguageModel("deepseek-v4-1-flash-1017").doStream({ prompt: [] } as never)
+    const types: string[] = []
+    await result.stream.pipeTo(new WritableStream({ write: (part) => void types.push(part.type) }))
+    expect(types).toContain("error")
   })
 })

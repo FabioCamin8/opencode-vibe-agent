@@ -32,6 +32,8 @@ import {
   PROVIDER_PACKAGE,
   ROUTE_HEADER,
   STORAGE_CATALOG,
+  VIBE_NOT_INSTALLED,
+  VIBE_OUTDATED,
   WAKE_CHANNEL,
   type HostToolsDecision,
 } from "./config.ts"
@@ -46,7 +48,12 @@ import { discover, strongest, type CatalogModel } from "./catalog.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { readLimits } from "./model/limits.ts"
 import { sanitize } from "./redact.ts"
-import { canonicalPath, locate, locateNode } from "./runtime/locate.ts"
+import {
+  canonicalPath,
+  locateNode,
+  resolveRuntime,
+  type RuntimeFailure,
+} from "./runtime/locate.ts"
 import { register, retire } from "./runtime/router.ts"
 
 const PROVIDER = Provider.ID.make(PROVIDER_ID)
@@ -75,7 +82,18 @@ export default Plugin.define({
   effect: (ctx) =>
     Effect.gen(function* () {
       const options = ctx.options as Record<string, unknown>
-      const binary = locate({ binary: stringOption(options.binary) })
+      const resolved = resolveRuntime({ binary: stringOption(options.binary) })
+      // One line per activation, before anything else can fail: which runtime this
+      // process runs on, or why there is none. A support report starts with this line.
+      console.error(
+        resolved.runtime === undefined
+          ? `[vibe-agent] runtime.placeholder ${resolved.error}`
+          : `[vibe-agent] runtime.resolved ${resolved.runtime.binary}` +
+              (resolved.runtime.version === undefined ? " (version unparsed)" : ` v${resolved.runtime.version}`),
+      )
+      // Soft on purpose (D8): a missing or too-old runtime is a model that explains the
+      // fix, never a failed activation. Only a broken option fails activation.
+      const binary = resolved.runtime?.binary
       const args = argsOption(options.args)
       const env = process.env
 
@@ -164,8 +182,11 @@ export default Plugin.define({
         }),
       )
 
-      const cached = yield* Effect.promise(() => readCache(ctx))
-      let catalog: CatalogModel[] = [...(cached?.models ?? [])]
+      // A placeholder catalogue is never read from the cache and never written to it:
+      // the cache belongs to a runtime that exists, and a failed resolution must not
+      // overwrite what a working install discovered.
+      const cached = resolved.runtime === undefined ? undefined : yield* Effect.promise(() => readCache(ctx))
+      let catalog: CatalogModel[] = resolved.runtime === undefined ? placeholders(resolved) : [...(cached?.models ?? [])]
       // What this runtime accepts, as its own `initialize` reported it. A cache
       // written before the flag existed is text-only until discovery runs again.
       let image = cached?.image === true
@@ -411,6 +432,22 @@ export function modelInfo(model: CatalogModel, image = false): Model.Info {
       ...(effort === undefined ? {} : { thinking: effort }),
     },
   } as unknown as Model.Info
+}
+
+/**
+ * The catalogue a resolution failure registers (D8): exactly one model, whose own name
+ * carries the state so the picker says what happened before anything is selected. Its
+ * answer comes from `PLACEHOLDER_TEXT` when a request reaches it, so no child, session
+ * or discovery is involved — and `refresh` below returns immediately with no `binary`,
+ * so nothing is discovered and no cache is written over the user's.
+ */
+export function placeholders(failure: RuntimeFailure): CatalogModel[] {
+  const id = failure.reason === "missing" ? VIBE_NOT_INSTALLED : VIBE_OUTDATED
+  const name =
+    failure.reason === "missing"
+      ? "Vibe not installed — select for the fix"
+      : `Vibe ${failure.version ?? "below 3.2.0"} is too old — select for the fix`
+  return [{ id, name, thinking: [] }]
 }
 
 async function readCache(ctx: Plugin.Context): Promise<CatalogCache | undefined> {

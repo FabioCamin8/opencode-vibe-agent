@@ -171,3 +171,36 @@ export const BRIDGE_SERVER = "opencode-host"
  * back as `providerOptions["vibe-agent"][WAKE_CHANNEL]`.
  */
 export const WAKE_CHANNEL = "wakes"
+
+/**
+ * The two placeholder models a resolution failure registers (D8, ARCHITECTURE §3.1).
+ * The ids are fixed strings so the sentence a user pastes into a support report is
+ * greppable, and so `PLACEHOLDER_TEXT[id]` can be the whole lookup the language model
+ * needs — no runtime, no session, no headers.
+ */
+export const VIBE_NOT_INSTALLED = "vibe-not-installed"
+export const VIBE_OUTDATED = "vibe-outdated"
+export type PlaceholderID = typeof VIBE_NOT_INSTALLED | typeof VIBE_OUTDATED
+
+/**
+ * What a request to a placeholder model answers. It is ordinary assistant text, not an
+ * `error` stream part: an error part fails the step in one surface and shows nothing
+ * useful in the other, while a text answer reads the same in the TUI and the GUI.
+ */
+export const PLACEHOLDER_TEXT: Readonly<Record<PlaceholderID, string>> = {
+  [VIBE_NOT_INSTALLED]:
+    "This provider has no model yet, because no `vibe-acp` runtime was found on this machine.\n\n" +
+    "Fix it in one command, then restart OpenCode:\n\n" +
+    "    uv tool install mistral-vibe\n" +
+    "    vibe --setup\n\n" +
+    "If your runtime lives somewhere else — another drive, a pinned version, a venv — set the plugin option " +
+    "`binary` to its absolute path, or set `VIBE_ACP_PATH` in the environment OpenCode starts from. " +
+    "`uv tool upgrade mistral-vibe` updates an existing install. This plugin never downloads a runtime.",
+  [VIBE_OUTDATED]:
+    "This provider has no model yet, because the `vibe-acp` runtime installed here is older than the version " +
+    "this build is written against.\n\n" +
+    "Fix it in one command, then restart OpenCode:\n\n" +
+    "    uv tool upgrade mistral-vibe\n\n" +
+    "If you keep several installs, point the plugin option `binary` (or `VIBE_ACP_PATH`) at the newer one. " +
+    "The version this build needs is named in the `runtime.placeholder` line OpenCode logged at startup.",
+}

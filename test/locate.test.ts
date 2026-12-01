@@ -6,7 +6,14 @@ import { describe, expect, test } from "bun:test"
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { locate } from "../src/runtime/locate.ts"
+import {
+  atLeast,
+  locate,
+  resolveRuntime,
+  vibeVersion,
+  type RuntimeFailure,
+  type RuntimeResolution,
+} from "../src/runtime/locate.ts"
 
 function binDir(): string {
   const root = mkdtempSync(join(tmpdir(), "vibe-locate-"))
@@ -60,9 +67,9 @@ describe("binary lookup", () => {
 })
 
 // There is no provenance check beyond "absolute, canonical, a file": PATH
-// lookup trusts the user's PATH the way any CLI does, and the known install
-// roots (the T3 tools directory, the uv tool directory) are searched after the
-// operator's own choices (Oracle re-check 1 #9, README).
+// lookup trusts the user's PATH the way any CLI does, and the known install root
+// (the uv tool directory) is searched after the operator's own choices (Oracle
+// re-check 1 #9, README).
 describe("lookup roots", () => {
   test("the explicit option and VIBE_ACP_PATH come first", () => {
     const chosen = binDir()
@@ -105,17 +112,106 @@ describe("lookup roots", () => {
       const uvExe = fake(uv)
       expect(locate({ env: { PATH: "" }, home })).toBe(realpathSync(uvExe))
       rmSync(uv, { recursive: true, force: true })
-
-      // The T3 tools directory, newest version first, platform directory name
-      // not predicted.
-      const older = join(home, ".t3", "tools", "mistral-vibe", "3.1.4", "some-platform")
-      const newer = join(home, ".t3", "tools", "mistral-vibe", "3.2.0", "another-platform")
-      expect(older).not.toBe(newer)
-      mkdirSync(newer, { recursive: true })
-      const newerExe = fake(newer)
-      expect(locate({ env: { PATH: "" }, home })).toBe(realpathSync(newerExe))
     } finally {
       rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  test("another tool's private runtime directory is not searched", () => {
+    const home = mkdtempSync(join(tmpdir(), "vibe-locate-home-"))
+    try {
+      // T3 Code's managed copy. This machine has 3.1.4 and 3.2.0 here; the point is
+      // that neither is the user's own install, so neither is chosen automatically —
+      // a copy that happens to meet the floor today is still someone else's to upgrade.
+      // A user may still point `binary` at one.
+      const t3 = join(home, ".t3", "tools", "mistral-vibe", "3.2.0", "windows-x86_64")
+      mkdirSync(t3, { recursive: true })
+      fake(t3)
+      expect(locate({ env: { PATH: "" }, home })).toBeUndefined()
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("the runtime this build accepts", () => {
+  const probe = (text: string | undefined) => () => text
+
+  /** The refusal a resolution produced; a resolved runtime fails the test here. */
+  function failure(resolution: RuntimeResolution): RuntimeFailure {
+    if (resolution.runtime !== undefined) {
+      throw new Error(`expected a refusal, but ${resolution.runtime.binary} resolved`)
+    }
+    return resolution
+  }
+
+  test("the floor is compared numerically, not as text", () => {
+    expect(atLeast("3.2.0", "3.2.0")).toBe(true)
+    expect(atLeast("3.10.0", "3.9.0")).toBe(true)
+    expect(atLeast("3.1.4", "3.2.0")).toBe(false)
+    expect(atLeast("4.0.0", "3.2.0")).toBe(true)
+  })
+
+  test("the version is read from the banner the runtime prints", () => {
+    expect(vibeVersion("C:/x/vibe-acp.exe", probe("vibe-acp 3.2.0\r\n"))).toBe("3.2.0")
+    expect(vibeVersion("C:/x/vibe-acp.exe", probe("vibe-acp 3.2.0\n"))).toBe("3.2.0")
+    expect(vibeVersion("C:/x/vibe-acp.exe", probe("vibe-acp dev-build"))).toBeUndefined()
+    expect(vibeVersion("C:/x/vibe-acp.exe", probe(""))).toBeUndefined()
+    expect(vibeVersion("C:/x/vibe-acp.exe", probe(undefined))).toBeUndefined()
+  })
+
+  test("a runtime below the floor is refused, and the message names the upgrade", () => {
+    const dir = binDir()
+    try {
+      const exe = fake(dir)
+      const refused = failure(resolveRuntime({ binary: exe, env: {}, home: tmpdir(), run: probe("vibe-acp 3.1.4\r\n") }))
+      expect(refused.runtime).toBeUndefined()
+      // The kind is what activation branches on to pick the placeholder model (D8).
+      expect(refused.reason).toBe("outdated")
+      expect(refused.version).toBe("3.1.4")
+      expect(refused.error).toContain("3.1.4")
+      expect(refused.error).toContain("3.2.0")
+      expect(refused.error).toContain("uv tool upgrade mistral-vibe")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("an unparsed version is accepted, so a renamed banner cannot lock anyone out", () => {
+    const dir = binDir()
+    try {
+      const exe = fake(dir)
+      const resolved = resolveRuntime({ binary: exe, env: {}, home: tmpdir(), run: probe("vibe-acp nightly") })
+      expect(resolved.error).toBeUndefined()
+      expect(resolved.runtime).toEqual({ binary: realpathSync(exe) })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("finding nothing is a refusal that carries the install command", () => {
+    const home = mkdtempSync(join(tmpdir(), "vibe-locate-home-"))
+    try {
+      const refused = failure(resolveRuntime({ env: { PATH: "" }, home }))
+      expect(refused.runtime).toBeUndefined()
+      expect(refused.reason).toBe("missing")
+      expect(refused.error).toContain("uv tool install mistral-vibe")
+      expect(refused.error).toContain("binary")
+      expect(refused.error).toContain("VIBE_ACP_PATH")
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  test("a runtime at the floor resolves with its version", () => {
+    const dir = binDir()
+    try {
+      const exe = fake(dir)
+      const resolved = resolveRuntime({ binary: exe, env: {}, home: tmpdir(), run: probe("vibe-acp 3.2.0\r\n") })
+      expect(resolved.error).toBeUndefined()
+      expect(resolved.runtime).toEqual({ binary: realpathSync(exe), version: "3.2.0" })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })
