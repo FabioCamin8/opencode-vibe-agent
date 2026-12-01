@@ -193,6 +193,21 @@ export interface Seen {
   readonly hash: string
 }
 
+/**
+ * One session row as storage holds it (§3.1). Every writer builds it through `rowOf`,
+ * so the four of them agree on the field order and on the rule that a count storage
+ * never took is absent rather than zero.
+ */
+interface SessionRow {
+  vibeSessionId: string
+  seen?: Seen
+  messages?: number
+  wakes?: string[]
+  pending?: string[]
+  /** The request in flight, until a replay proves its delivery and the row settles. */
+  inflight?: Seen & { wakes?: string[]; messages?: number }
+}
+
 /** One ACP call announced in the stream; the permission request carries only its id. */
 interface Call extends AnnouncedCall {
   /** An ask has used it; a second ask for the same call can never be mapped. */
@@ -877,6 +892,29 @@ export class Sessions {
   }
 
   /**
+   * One stored row (§3.1), the way all four writers build it. The order is the one
+   * storage has always been given — mapping, delivered counts, then the ids no request
+   * has carried yet — and a count storage never took is absent rather than zero, so a
+   * reader can tell "not delivered" from "delivered none". `messages` is taken from the
+   * caller because `acknowledge` and `persist` write the count this turn accepted,
+   * which is not always the one the entry already holds.
+   */
+  private rowOf(
+    entry: Entry,
+    vibeSessionId: string,
+    seen: Seen | undefined,
+    messages: number | undefined,
+  ): SessionRow {
+    const pending = this.pendingRow(entry.sessionID)
+    const row: SessionRow = { vibeSessionId }
+    if (seen !== undefined) row.seen = seen
+    if (messages !== undefined) row.messages = messages
+    if (entry.wakes !== undefined) row.wakes = [...entry.wakes]
+    if (pending.length > 0) row.pending = [...pending]
+    return row
+  }
+
+  /**
    * Records the delivered count as soon as Vibe shows it took the prompt (§3.1): its
    * first notification that can only follow an accepted prompt is that evidence, so a
    * host that dies later leaves a resumable row instead of a marker nothing can settle.
@@ -895,15 +933,8 @@ export class Sessions {
     if (live.messages !== undefined) entry.messages = live.messages
     this.commitWakes(entry, live)
     entry.unverified = undefined
-    const pending = this.pendingRow(entry.sessionID)
     live.ack = this.options.store
-      .set(STORAGE_SESSION + entry.sessionID, {
-        vibeSessionId,
-        seen,
-        ...(live.messages === undefined ? {} : { messages: live.messages }),
-        ...(entry.wakes === undefined ? {} : { wakes: [...entry.wakes] }),
-        ...(pending.length === 0 ? {} : { pending: [...pending] }),
-      } as never)
+      .set(STORAGE_SESSION + entry.sessionID, this.rowOf(entry, vibeSessionId, seen, live.messages))
       .catch(() => {})
   }
 
@@ -1000,25 +1031,17 @@ export class Sessions {
   private async mark(entry: Entry, delivering: Seen, wakes?: readonly string[]): Promise<void> {
     if (entry.vibeSessionId === undefined) return
     const key = STORAGE_SESSION + entry.sessionID
-    const pending = this.pendingRow(entry.sessionID)
-    const row: Record<string, unknown> = {
-      ...(entry.vibeSessionId === undefined ? {} : { vibeSessionId: entry.vibeSessionId }),
-      ...(entry.seen === undefined ? {} : { seen: entry.seen }),
-      ...(entry.messages === undefined ? {} : { messages: entry.messages }),
-      ...(entry.wakes === undefined ? {} : { wakes: [...entry.wakes] }),
-      ...(pending.length === 0 ? {} : { pending: [...pending] }),
-      // The count this request started from: recovery needs it to tell this request
-      // apart from an earlier one that carried the same text. The notification ids
-      // the request carries travel inside the marker, so a proven recovery commits
-      // exactly them (§3.9).
-      inflight: {
-        ...delivering,
-        ...(wakes === undefined || wakes.length === 0 ? {} : { wakes: [...wakes] }),
-        ...(entry.messages === undefined ? {} : { messages: entry.messages }),
-      },
-    }
+    // The count this request started from: recovery needs it to tell this request
+    // apart from an earlier one that carried the same text. The notification ids
+    // the request carries travel inside the marker, so a proven recovery commits
+    // exactly them (§3.9).
+    const inflight: Seen & { wakes?: string[]; messages?: number } = { ...delivering }
+    if (wakes !== undefined && wakes.length > 0) inflight.wakes = [...wakes]
+    if (entry.messages !== undefined) inflight.messages = entry.messages
+    const row = this.rowOf(entry, entry.vibeSessionId, entry.seen, entry.messages)
+    row.inflight = inflight
     try {
-      await this.options.store.set(key, row as never)
+      await this.options.store.set(key, row)
     } catch (error) {
       // Fail closed: nothing is sent, and no child is started for it.
       throw new Refused(
@@ -1037,18 +1060,11 @@ export class Sessions {
   private async unmark(entry: Entry): Promise<void> {
     if (entry.vibeSessionId === undefined) return
     const key = STORAGE_SESSION + entry.sessionID
-    const pending = this.pendingRow(entry.sessionID)
     try {
       // The Vibe session exists whatever the request did, so its id stays: only the
       // counts go back to what they were, and a session that has delivered nothing
       // simply carries neither.
-      await this.options.store.set(key, {
-        vibeSessionId: entry.vibeSessionId,
-        ...(entry.seen === undefined ? {} : { seen: entry.seen }),
-        ...(entry.messages === undefined ? {} : { messages: entry.messages }),
-        ...(entry.wakes === undefined ? {} : { wakes: [...entry.wakes] }),
-        ...(pending.length === 0 ? {} : { pending: [...pending] }),
-      } as never)
+      await this.options.store.set(key, this.rowOf(entry, entry.vibeSessionId, entry.seen, entry.messages))
     } catch {
       // The marker stays, and the session stays refused.
     }
@@ -1070,15 +1086,8 @@ export class Sessions {
     entry.unverified = undefined
     if (messages !== undefined) entry.messages = messages
     const key = STORAGE_SESSION + entry.sessionID
-    const pending = this.pendingRow(entry.sessionID)
     try {
-      await this.options.store.set(key, {
-        vibeSessionId: entry.vibeSessionId,
-        seen,
-        ...(messages === undefined ? {} : { messages }),
-        ...(entry.wakes === undefined ? {} : { wakes: [...entry.wakes] }),
-        ...(pending.length === 0 ? {} : { pending: [...pending] }),
-      } as never)
+      await this.options.store.set(key, this.rowOf(entry, entry.vibeSessionId, seen, messages))
       return undefined
     } catch (error) {
       try {
