@@ -158,6 +158,8 @@ export interface HarnessOptions {
   readonly hostTools?: readonly string[]
   /** The runtime that runs the bridge script; defaults to this process's own. */
   readonly bridgeBinary?: string
+  /** A fixed endpoint name, so a test can occupy the path first. Absent means random. */
+  readonly bridgeName?: string
   /** The host's pending-permission surface, for the unattended-ask path. */
   readonly permissionWatch?: PermissionWatch
 }
@@ -176,8 +178,8 @@ export interface Harness {
   prompts(): string[]
   /** The environment the child received, for the named variables only. */
   childEnv(): Record<string, string | null>
-  /** Binds the bridge listener, when the harness has one. */
-  ready(): Promise<void>
+  /** Binds the bridge listener, when the harness has one, and reports a failed bind. */
+  ready(): Promise<string | undefined>
   /** Opens a script `gate` step: the marker the fake holds on. */
   open(gate: string): void
   drive(options: DriveOptions): Promise<LanguageModelV3StreamPart[]>
@@ -257,7 +259,11 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     ...(hostTools === undefined
       ? {}
       : {
-          bridge: { binary: options.bridgeBinary ?? process.execPath, script: BRIDGE_SCRIPT },
+          bridge: {
+            binary: options.bridgeBinary ?? process.execPath,
+            script: BRIDGE_SCRIPT,
+            ...(options.bridgeName === undefined ? {} : { name: options.bridgeName }),
+          },
         }),
     ...(options.permissionWatch === undefined ? {} : { permissionWatch: options.permissionWatch }),
     note: (event, data) => events.push(data === undefined ? { event } : { event, data }),

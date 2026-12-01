@@ -162,9 +162,17 @@ export default Plugin.define({
               },
             }),
       })
-      // The bridge listener binds before anything is registered, so an
-      // activation that cannot serve its host tools fails loudly here.
-      if (bridge !== undefined) yield* Effect.promise(() => sessions.ready())
+      // The listener binds before anything is registered. A bridge that cannot bind is a
+      // logged disable, exactly like a missing JavaScript runtime (§2.4): the provider
+      // keeps serving, and no session declares a server nothing is listening on.
+      let hostBridge = bridge !== undefined
+      if (bridge !== undefined) {
+        const failure = yield* Effect.promise(() => sessions.ready())
+        if (failure !== undefined) {
+          console.error(`[vibe-agent] hostTools.disabled ${failure}`)
+          hostBridge = false
+        }
+      }
       register(generation, sessions)
       // Registered here, before anything else can fail: an activation that dies
       // during the rest of setup must not leave its runtime in the router.
@@ -235,9 +243,10 @@ export default Plugin.define({
       // With the bridge up, a `permission.asked` for one of our bridged calls is
       // unattended by definition (a Vibe-hosted session has no OpenCode UI), so
       // it is rejected as soon as it is published and the park fails with the
-      // diagnostic (ARCHITECTURE §4.6). With the bridge off — the option off, or
-      // no runtime — nothing subscribes and no ask is ever touched.
-      if (bridge !== undefined) {
+      // diagnostic (ARCHITECTURE §4.6). With the bridge off — the option off, no
+      // runtime, or a listener that could not bind — nothing subscribes and no
+      // ask is ever touched.
+      if (hostBridge) {
         yield* Effect.forkScoped(
           ctx.event
             .subscribe({ types: ["permission.asked"] })

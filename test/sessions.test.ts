@@ -7,7 +7,7 @@
 
 import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { mkdtempSync, readFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { AGENT_HEADER, KIND_HEADER, ROUTE_HEADER, SESSION_HEADER, STORAGE_SESSION } from "../src/config.ts"
@@ -282,8 +282,11 @@ describe("A6 persistence", () => {
     await h.ready()
     // Inside the session directory the harness reports as `directory`, which is what
     // `instructionSources` compares against: `join(tmpdir(), "…")` would be a sibling of
-    // the harness cwd, so nothing would be stripped and the test would prove nothing.
+    // the harness cwd, so nothing would be stripped and the test would prove nothing. The
+    // block is dropped only where it is exactly the file's own content, so the file is
+    // written before the prompt is built.
     const agents = join(h.cwd, "AGENTS.md")
+    writeFileSync(agents, "UNIQUE-PROJECT-MARKER", "utf8")
     const system = `You are OpenCode.\n\nInstructions from: ${agents}\nUNIQUE-PROJECT-MARKER${
       `\n\nInstructions from: ${join(h.dir, "AGENTS.md")}\nUNIQUE-ABOVE-MARKER`
     }${`\n\nInstructions from: ${join(tmpdir(), "shared", "CLAUDE.md")}\nUNIQUE-CLAUDE-MARKER`}`

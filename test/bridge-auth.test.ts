@@ -42,20 +42,16 @@ function tokenOf(entry: McpServerEntry): string | undefined {
 /** One connection that records what it read, and whether the far end closed it. */
 function open(path: string) {
   const socket = connect(path)
-  let buffer = ""
-  const frames: string[] = []
   socket.setEncoding("utf8")
+  // Whole frames only: the plugin answers one line at a time, and the far end's close is
+  // what tells a refused connection from one that is merely slow.
+  let received = ""
   socket.on("data", (chunk) => {
-    buffer += chunk
-    let index
-    while ((index = buffer.indexOf("\n")) >= 0) {
-      frames.push(buffer.slice(0, index))
-      buffer = buffer.slice(index + 1)
-    }
+    received += chunk
   })
   socket.on("error", () => {})
   const closed = new Promise<void>((resolve) => socket.on("close", () => resolve()))
-  return { socket, lines: () => frames, closed }
+  return { socket, lines: () => received.split("\n").slice(0, -1), closed }
 }
 
 describe("the bridge token", () => {

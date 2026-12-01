@@ -15,6 +15,8 @@ import { createServer, type Server, type Socket } from "node:net"
 
 import { tmpdir } from "node:os"
 
+import { createInterface } from "node:readline"
+
 import { join } from "node:path"
 
 import { locateNode } from "../src/runtime/locate.ts"
@@ -48,16 +50,12 @@ const spawnBridge = async () => {
   let plugin: Socket | undefined
   const server: Server = createServer((socket: Socket) => {
     plugin = socket
-    let buffer = ""
-    socket.setEncoding("utf8")
-    socket.on("data", (chunk) => {
-      buffer += chunk
-      let index
-      while ((index = buffer.indexOf("\n")) >= 0) {
-        const line = buffer.slice(0, index).trim()
-        buffer = buffer.slice(index + 1)
-        if (line.length > 0) frames.push(line)
-      }
+    // One frame per line, as the plugin reads them; `readline` keeps the splitting out of
+    // this test, which is about what crosses the pipe, not how a buffer is cut.
+    const reader = createInterface({ input: socket })
+    reader.on("line", (line) => {
+      const frame = line.trim()
+      if (frame.length > 0) frames.push(frame)
     })
   })
   await new Promise<void>((resolve, reject) => {

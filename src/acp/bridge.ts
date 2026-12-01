@@ -18,9 +18,9 @@
 // that session back over the same pipe.
 
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
+import { mkdirSync, rmSync, unlinkSync } from "node:fs"
 import { createServer, type Server, type Socket } from "node:net"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
 
 import { BRIDGE_SERVER } from "../config.ts"
 
@@ -37,6 +37,40 @@ export interface BridgeOptions {
   readonly binary: string
   /** Absolute path of `bridge.mjs`. */
   readonly script: string
+  /** The endpoint's name; absent means a random one for this generation. */
+  readonly name?: string
+}
+
+/**
+ * The longest unix socket path this build writes: `sun_path` is 104 bytes with its NUL on
+ * macOS, the shortest platform it runs on, so a path may use 103.
+ */
+export const SOCKET_PATH_MAX = 103
+
+/** Where a socket goes when the platform's own temp directory is too deep for `sun_path`. */
+const SHORT_TEMP = "/tmp"
+
+/** Where one bridge listens, and the private directory the socket needs first. */
+export interface BridgeEndpoint {
+  readonly path: string
+  /** A directory that must exist, mode 0700, before the socket is bound and after it closes. */
+  readonly directory?: string
+}
+
+/**
+ * The endpoint for one generation (ARCHITECTURE §4.6). Windows takes a named pipe, which
+ * has no path limit. Elsewhere the socket goes under the platform's temp directory when the
+ * whole path fits `sun_path`, and otherwise under `/tmp` — always short enough — inside a
+ * directory only this user can enter, because `/tmp` itself is shared. The limit is in
+ * bytes: a non-ASCII temp directory is measured the way the kernel measures it.
+ */
+export function bridgeEndpoint(platform: NodeJS.Platform, temp: string, name: string): BridgeEndpoint {
+  if (platform === "win32") return { path: `\\\\.\\pipe\\vibe-agent-bridge-${name}` }
+  const trimmed = temp.endsWith("/") ? temp.slice(0, -1) : temp
+  const nested = `${trimmed}/vibe-agent-bridge-${name}.sock`
+  if (Buffer.byteLength(nested) <= SOCKET_PATH_MAX) return { path: nested }
+  const directory = `${SHORT_TEMP}/vibe-agent-${name}`
+  return { path: `${directory}/s.sock`, directory }
 }
 
 /** One `tools/call` the bridge parked. */
@@ -105,18 +139,23 @@ export class Bridge {
    */
   private readonly secret = randomBytes(32)
   /** The endpoint's own name, random per generation and independent of the secret. */
-  private readonly name = randomBytes(8).toString("hex")
+  private readonly name: string
+  /** Where this generation listens; fixed for the life of the instance. */
+  private readonly endpoint: BridgeEndpoint
 
   constructor(
     readonly options: BridgeOptions,
     private readonly handlers: BridgeHandlers,
-  ) {}
+  ) {
+    // Named in the constructor body: a field initializer would run before the parameter
+    // property `options` exists.
+    this.name = options.name ?? randomBytes(8).toString("hex")
+    this.endpoint = bridgeEndpoint(process.platform, tmpdir(), this.name)
+  }
 
   /** The pipe path: a named pipe on Windows, a unix socket elsewhere. */
   get path(): string {
-    return process.platform === "win32"
-      ? `\\\\.\\pipe\\vibe-agent-bridge-${this.name}`
-      : join(tmpdir(), `vibe-agent-bridge-${this.name}.sock`)
+    return this.endpoint.path
   }
 
   /**
@@ -164,16 +203,34 @@ export class Bridge {
   }
 
   /** Binds the listener; a failure rejects and fails activation loudly. */
+  /**
+   * Binds the listener. A failure rejects with the platform's own error, and the caller
+   * decides what a bridge it cannot have means (ARCHITECTURE §2.4): the transport itself
+   * has no way to serve host tools without an endpoint.
+   */
   start(): Promise<void> {
-    this.listening ??= new Promise<void>((resolve, reject) => {
+    this.listening ??= (async () => {
+      const directory = this.endpoint.directory
+      if (directory !== undefined) {
+        // Exclusive and private: an existing directory is somebody else's, and `/tmp` is
+        // shared. Either it is created 0700 here or the listen below never happens.
+        mkdirSync(directory, { mode: 0o700 })
+      }
       const server = createServer((socket) => this.accept(socket))
-      server.once("error", reject)
-      server.listen(this.path, () => {
-        server.removeListener("error", reject)
-        resolve()
-      })
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once("error", reject)
+          server.listen(this.path, () => {
+            server.removeListener("error", reject)
+            resolve()
+          })
+        })
+      } catch (error) {
+        discard(this.endpoint)
+        throw error
+      }
       this.server = server
-    })
+    })()
     return this.listening
   }
 
@@ -265,7 +322,7 @@ export class Bridge {
     socket.on("error", () => {})
   }
 
-  /** Closes every connection and the listener. */
+  /** Closes every connection and the listener, then removes what the socket left behind. */
   async stop(): Promise<void> {
     const sockets = [...this.sockets]
     this.sockets.clear()
@@ -278,7 +335,31 @@ export class Bridge {
     }
     const server = this.server
     this.server = undefined
-    if (server === undefined) return
+    if (server === undefined) {
+      discard(this.endpoint)
+      return
+    }
     await new Promise<void>((resolve) => server.close(() => resolve()))
+    discard(this.endpoint)
+  }
+}
+
+/**
+ * Removes the socket file and the private directory this bridge created. A crash leaves
+ * them behind — documented as a known limitation — but a clean stop does not. The socket
+ * file is the platform's to unlink; a named pipe disappears with its last handle.
+ */
+function discard(endpoint: BridgeEndpoint): void {
+  if (process.platform === "win32") return
+  try {
+    unlinkSync(endpoint.path)
+  } catch {
+    // Never bound, or already gone.
+  }
+  if (endpoint.directory === undefined) return
+  try {
+    rmSync(endpoint.directory, { recursive: true, force: true })
+  } catch {
+    // Already removed.
   }
 }

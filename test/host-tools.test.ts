@@ -12,6 +12,8 @@ import { describe, expect, test } from "bun:test"
 
 import { realpathSync } from "node:fs"
 
+import { createServer } from "node:net"
+
 import { tmpdir } from "node:os"
 
 import { join } from "node:path"
@@ -34,6 +36,7 @@ import {
   STORAGE_SESSION,
   TOOL_STEERS,
 } from "../src/config.ts"
+import { bridgeEndpoint } from "../src/acp/bridge.ts"
 import { bridgeBinaryOption } from "../src/plugin.ts"
 
 import { VibeLanguageModel } from "../src/model/language-model.ts"
@@ -383,6 +386,44 @@ describe("the bridge attach", () => {
     expect(bridgeToken(loadedServers![0])).not.toBe(token)
     expect((loadedServers![0]!.args ?? []).some((arg) => arg.startsWith("--token="))).toBe(false)
     await revived.dispose()
+  })
+
+  test("a listener that cannot bind is a logged disable, and the turn still runs", async () => {
+    // The endpoint is occupied by another listener, which is what a second OpenCode or a
+    // stale host would do. The bridge is a capability, not a precondition (§2.4): the
+    // reason is reported for the plugin to log, no session declares the server, and the
+    // provider keeps serving ordinary requests.
+    const name = "taken"
+    const path = bridgeEndpoint(process.platform, tmpdir(), name).path
+    const occupying = createServer(() => {})
+    // Settled either way: a listener that cannot take this path would leave the test
+    // hanging instead of failing on what it measured.
+    const bound = await new Promise<Error | undefined>((resolve) => {
+      occupying.once("error", resolve)
+      occupying.listen(path, () => resolve(undefined))
+    })
+    expect(bound).toBeUndefined()
+    try {
+      const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: ["subagent"], bridgeName: name })
+      const reason = await h.ready()
+      expect(reason).toBeDefined()
+      expect(reason).toContain("could not listen")
+      expect(reason).toContain(path)
+      const parts = await h.drive({ prompt: userPrompt("one") })
+      // Not one descriptor reached a session, so Vibe cannot call anything and no park can
+      // arrive: the declared servers across every `session/new` and `session/load` are empty.
+      const declared = h.entries("recv").flatMap((entry) => entry.mcpServers ?? [])
+      expect(declared).toEqual([])
+      expect(h.entries("mcp-spawn")).toHaveLength(0)
+      expect(h.entries("mcp-tools")).toHaveLength(0)
+      // The request itself is unaffected: the model answered and the stream ended normally.
+      expect(text(parts)).toContain("a")
+      expect(finish(parts)?.finishReason.unified).toBe("stop")
+      expect(h.prompts()).toHaveLength(1)
+      await h.dispose()
+    } finally {
+      await new Promise<void>((resolve) => occupying.close(() => resolve()))
+    }
   })
 
   test("the bridge advertises what the request carried, minus Vibe's native equivalents", async () => {

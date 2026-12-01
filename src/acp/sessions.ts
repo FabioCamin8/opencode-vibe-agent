@@ -566,8 +566,10 @@ export class Sessions {
    * The private host-tool bridge, only when `hostTools` is non-empty. It lives
    * here, on the generation's own registry, never module-global, so a reload
    * never inherits another generation's parks or pipe (ARCHITECTURE §4.6, §3.8).
+   * Cleared when the listener cannot bind: a bridge it cannot have is a disabled
+   * capability, and no session may declare a server nothing is listening on.
    */
-  private readonly bridge?: Bridge
+  private bridge?: Bridge
   /** Parked bridged calls, keyed `sessionID|rpcId`. */
   private readonly parks = new Map<string, Park>()
   private parkSeq = 0
@@ -601,9 +603,25 @@ export class Sessions {
     this.options.note?.(event, data)
   }
 
-  /** Binds the bridge listener; activation fails loudly when it cannot bind. */
-  ready(): Promise<void> {
-    return this.bridge ? this.bridge.start() : Promise.resolve()
+  /**
+   * Binds the bridge listener. One that cannot bind is a disabled capability, not a
+   * failed activation (ARCHITECTURE §2.4): the reason comes back for the caller to log,
+   * the bridge is closed, and nothing declares its server again.
+   */
+  async ready(): Promise<string | undefined> {
+    const bridge = this.bridge
+    if (bridge === undefined) return undefined
+    try {
+      await bridge.start()
+      return undefined
+    } catch (error) {
+      this.bridge = undefined
+      await bridge.stop()
+      return (
+        `the private host bridge could not listen on ${bridge.path} ` +
+        `(${error instanceof Error ? error.message : String(error)}), so host tools are off for this activation`
+      )
+    }
   }
 
   /**
