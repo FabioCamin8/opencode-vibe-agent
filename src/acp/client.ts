@@ -328,8 +328,23 @@ export interface PromptResponse {
 
 export interface ConfigOption {
   readonly id?: string
+  readonly name?: string
+  /** ACP's `thought_level`, `model`, `mode`, … (`@agentclientprotocol/sdk` v1 schema). */
+  readonly category?: string
   readonly currentValue?: unknown
   readonly options?: ReadonlyArray<{ readonly value?: string; readonly name?: string }>
+}
+
+/**
+ * The id the reasoning-level selector has in this snapshot (ARCHITECTURE §3.2). ACP
+ * names the category `thought_level`, and Vibe 3.2.0 advertises it under a `thinking`
+ * id (vibe/acp/utils.py:212-224); this build writes whatever id the snapshot actually
+ * holds, so a rename cannot silently drop the selector — and a level the session
+ * cannot write is refused by `verify`, never assumed.
+ */
+export function levelId(options: ReadonlyArray<ConfigOption>): string {
+  const found = options.find((candidate) => candidate.category === "thought_level")
+  return found?.id ?? "thinking"
 }
 
 /**

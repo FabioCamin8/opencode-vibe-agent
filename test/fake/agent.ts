@@ -286,6 +286,12 @@ interface Script {
   readonly inheritForeign?: { readonly model?: string; readonly thinking?: string }
   /** Answer a config write with no `configOptions`, so its effect is unverified. */
   readonly omitConfigOptions?: boolean
+  /**
+   * The id the level selector is advertised under. Vibe 3.2.0 keeps `thinking`; a test
+   * renames it to prove the client resolves the selector by its `thought_level`
+   * category rather than by that id (vibe/acp/utils.py:212-224).
+   */
+  readonly levelId?: string
   /** Advertise `promptCapabilities.image` on `initialize`; absent is text only. */
   readonly imageCapability?: boolean
   readonly turns?: ReadonlyArray<ReadonlyArray<Step>>
@@ -436,9 +442,10 @@ function configOptions(): unknown[] {
   if (thinking.length > 0) {
     options.push({
       type: "select",
-      id: "thinking",
+      id: script.levelId ?? "thinking",
       name: "Thinking",
-      category: "thinking",
+      // ACP's category for this selector; Vibe 3.2.0 sets it (vibe/acp/utils.py:219).
+      category: "thought_level",
       currentValue: currentThinking ?? thinking[0],
       options: thinking.map((level) => ({ value: level, name: level })),
     })
@@ -798,7 +805,8 @@ async function handle(line: string): Promise<void> {
         currentThinking = models.find((model) => model.id === value)?.thinking?.[0]
         wroteModel.add(sessionId)
       }
-      if (configId === "thinking") {
+      const levelId = script.levelId ?? "thinking"
+      if (configId === levelId) {
         currentThinking = value
         wroteThinking.add(sessionId)
       }
@@ -822,7 +830,7 @@ async function handle(line: string): Promise<void> {
       if (foreign?.model !== undefined && configId !== "model" && !wroteModel.has(sessionId)) {
         currentModel = foreign.model
         currentThinking = models.find((model) => model.id === currentModel)?.thinking?.[0]
-      } else if (foreign?.thinking !== undefined && configId !== "thinking" && !wroteThinking.has(sessionId)) {
+      } else if (foreign?.thinking !== undefined && configId !== levelId && !wroteThinking.has(sessionId)) {
         currentThinking = foreign.thinking
       }
       send({ id, result: script.omitConfigOptions === true ? {} : { configOptions: configOptions() } })

@@ -48,6 +48,12 @@ describe("A2 discovery", () => {
     expect(catalog.map((model) => model.id)).not.toContain("test-model")
   })
 
+  test("the levels are discovered through the selector's thought_level category", async () => {
+    const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id], levelId: "reasoning_effort" })
+    const { models: catalog } = await discover({ binary: process.execPath, args: f.args, env: process.env })
+    expect(catalog[0]!.thinking).toEqual(["off", "low", "high", "max"])
+  })
+
   test("a model's window comes from the catalogue passed in, and nothing is invented", async () => {
     const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
     const { models: catalog } = await discover({
