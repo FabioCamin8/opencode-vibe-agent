@@ -1,0 +1,15 @@
+{
+  "reporters": [
+    "ai"
+  ],
+  "format": [
+    "typescript"
+  ],
+  "ignore": [
+    "**/node_modules/**",
+    "**/dist/**",
+    "**/package-artifacts/**",
+    "**/*.d.ts"
+  ],
+  "absolute": false
+}
