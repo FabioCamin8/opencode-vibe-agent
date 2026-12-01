@@ -25,6 +25,7 @@ const node = locateNode({ env: process.env })
 const run = node === undefined ? test.skip : test
 
 /** The manifest the bridge must identify itself by. */
+// SAFETY: `package.json` is this package's own manifest, read for its version string.
 const manifest = JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8")) as { version: string }
 
 interface Reply {
@@ -158,6 +159,7 @@ describe("bridge.mjs under node", () => {
       // No handshake answer, no tools frame: the handshake grace is the only clock.
       bridge.send({ jsonrpc: "2.0", id: 2, method: "tools/list" })
       await waitFor(() => (bridge.reply(2) !== undefined ? true : undefined), 5000)
+      // SAFETY: a held `tools/list` is answered `{ tools: [] }` by the bridge itself.
       expect((bridge.reply(2)?.result as { tools?: unknown[] }).tools).toEqual([])
       // Vibe never re-lists, so an expired hold costs the whole session its tools: the
       // loss is never silent.
@@ -171,6 +173,7 @@ describe("bridge.mjs under node", () => {
     const bridge = await spawnBridge()
     try {
       await handshake(bridge)
+      // SAFETY: `initialize` answers a `serverInfo` object the bridge writes itself.
       const info = bridge.reply(1)?.result as { serverInfo?: { name?: string; version?: string } } | undefined
       expect(info?.serverInfo?.version).toBe(manifest.version)
     } finally {

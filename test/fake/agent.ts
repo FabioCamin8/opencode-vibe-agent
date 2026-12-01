@@ -191,6 +191,7 @@ function mcpSpawnAll(servers: unknown): void {
           clientInfo: { name: "fake-vibe", version: "0.0.0" },
         })
         mcpNotify(mcp, "notifications/initialized", {})
+        // SAFETY: the MCP `tools/list` answer is the `{ tools: [...] }` this server wrote.
         const tools = (await mcpRequest(mcp, "tools/list", {})) as
           | { tools?: ReadonlyArray<{ name?: string; description?: string; inputSchema?: unknown }> }
           | undefined

@@ -23,6 +23,7 @@ export function startupToast(
   options: unknown,
   locate: Parameters<typeof resolveRuntime>[0] = {},
 ): StartupToast | undefined {
+  // SAFETY: the TUI hands the plugin its own `options`; this reads one field of it.
   const raw = (options as { binary?: unknown } | undefined)?.binary
   const binary = typeof raw === "string" && raw.length > 0 ? raw : undefined
   const resolved = resolveRuntime({ ...locate, ...(binary === undefined ? {} : { binary }) })

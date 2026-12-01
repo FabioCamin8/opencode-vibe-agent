@@ -57,6 +57,8 @@ import {
   userPrompt,
   waitFor,
   type Harness,
+  type HarnessOptions,
+  type LiveTurn,
   type Settled,
 } from "./lib/harness.ts"
 
@@ -76,6 +78,17 @@ const DELEGATE_TURN = [
   { mcpCall: { tool: "subagent", input: SUBAGENT_INPUT } },
   { update: { id: "c1", status: "completed", text: "working in the background" } },
   { text: "delegated" },
+]
+
+/**
+ * The script preamble of a park that outlives its own request: announce the bridged call,
+ * admit it, then make the call without awaiting it — Vibe's own bridged call blocks its
+ * turn, and this provider hands the stream off instead.
+ */
+const BRIDGED_CALL = [
+  { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
+  { permission: { id: "c1" } },
+  { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
 ]
 
 /** A second, non-subagent tool, as an OpenCode MCP server or a plugin would add one. */
@@ -134,8 +147,25 @@ function parkInjected(h: Harness): number {
   return h.events.filter((entry) => entry.event === "park.injected").length
 }
 
+/**
+ * The names the bridge offered Vibe for one request, with the harness still open so a
+ * caller can look at its records. Every advertise scenario is this one request.
+ */
+async function advertised(
+  hostTools: readonly string[],
+  tools: LanguageModelV3CallOptions["tools"] = PASSED,
+): Promise<{ h: Harness; names: string[] }> {
+  const h = harness({ turns: [[{ text: "a" }]] }, { hostTools })
+  await h.ready()
+  await h.drive({ prompt: userPrompt("one"), tools })
+  // SAFETY: the fake logs `tools` as the names it was offered, so this is that array.
+  const names = await waitFor(() => h.entries("mcp-tools")[0]?.tools as string[] | undefined)
+  return { h, names }
+}
+
 /** Waits for the park to be injected into a live turn. */
 async function parked(turn: { parts: Array<{ type: string; toolCallId?: string }> }): Promise<string> {
+  // SAFETY: `injected` only matches a `tool-call`, the one part kind whose id is a string.
   await waitFor(() => (injected(turn) ? (injected(turn)!.toolCallId as string) : undefined))
   return injected(turn)!.toolCallId as string
 }
@@ -152,6 +182,35 @@ async function abandonedWith(h: Harness, reason: string): Promise<string> {
     h.events.find((event) => event.event === "park.abandoned" && String(event.data?.reason).includes(reason)),
   )
   return String(entry.data?.text ?? "")
+}
+
+/**
+ * The preamble every admission scenario repeats: ready, one live turn, its injected
+ * park. The harness is left open, so each test disposes of it in its own `finally`.
+ */
+async function parkedTurn(
+  script: unknown = { turns: [DELEGATE_TURN] },
+  options: HarnessOptions = { hostTools: ["subagent"] },
+): Promise<{ h: Harness; turn1: LiveTurn; toolCallId: string }> {
+  const h = harness(script, options)
+  await h.ready()
+  const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
+  const toolCallId = await parked(turn1)
+  return { h, turn1, toolCallId }
+}
+
+/** One `mcp-tools` entry: what the fake was offered, as it logged it. */
+interface ToolsEntry {
+  readonly tools?: string[]
+  readonly schemas?: Record<string, Record<string, unknown>>
+  readonly descriptions?: Record<string, string>
+}
+
+/** One `mcpServers` descriptor, as the fake logged the params it received. */
+interface ServerEntry {
+  readonly name?: string
+  readonly command?: string
+  readonly args?: string[]
 }
 
 /** The MCP result the fake logged for the bridged call, if any. */
@@ -272,11 +331,12 @@ describe("the bridge attach", () => {
     await h.ready()
     await h.drive({ prompt: userPrompt("one") })
     const created = h.entries("recv").find((entry) => entry.method === "session/new")
-    const servers = created?.mcpServers as ReadonlyArray<Record<string, unknown>>
+    // SAFETY: the fake logs the `mcpServers` it was sent, which are these descriptors.
+    const servers = created?.mcpServers as ServerEntry[] | undefined
     expect(servers).toHaveLength(1)
-    expect(servers[0]!.name).toBe(BRIDGE_SERVER)
-    expect(String(servers[0]!.command)).toBe(process.execPath)
-    const args = servers[0]!.args as string[]
+    expect(servers![0]!.name).toBe(BRIDGE_SERVER)
+    expect(String(servers![0]!.command)).toBe(process.execPath)
+    const args = servers![0]!.args ?? []
     expect(args[0]).toContain("bridge.mjs")
     expect(args.some((arg) => arg.startsWith("--token="))).toBe(true)
     expect(args.some((arg) => arg.startsWith("--socket="))).toBe(true)
@@ -292,30 +352,25 @@ describe("the bridge attach", () => {
     await revived.ready()
     await revived.drive({ prompt: conversation("one", "two") })
     const loaded = revived.entries("recv").find((entry) => entry.method === "session/load")
-    const loadedServers = loaded?.mcpServers as ReadonlyArray<Record<string, unknown>>
+    // SAFETY: as above, for the reload's own descriptor list.
+    const loadedServers = loaded?.mcpServers as ServerEntry[] | undefined
     expect(loadedServers).toHaveLength(1)
-    expect(loadedServers[0]!.name).toBe(BRIDGE_SERVER)
-    expect((loadedServers[0]!.args as string[]).some((arg) => arg.startsWith("--token="))).toBe(true)
+    expect(loadedServers![0]!.name).toBe(BRIDGE_SERVER)
+    expect((loadedServers![0]!.args ?? []).some((arg) => arg.startsWith("--token="))).toBe(true)
     await revived.dispose()
   })
 
   test("the bridge advertises what the request carried, minus Vibe's native equivalents", async () => {
-    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
-    await h.ready()
-    await h.drive({ prompt: userPrompt("one"), tools: PASSED })
-    const tools = await waitFor(() => h.entries("mcp-tools")[0]?.tools as string[] | undefined)
+    const { h, names } = await advertised([])
     // In the order the host passed them; `bash`, `read`, `task` and the provider tool never appear.
-    expect(tools).toEqual(["subagent", "todowrite"])
+    expect(names).toEqual(["subagent", "todowrite"])
     expect(h.events.some((event) => event.event === "tools.received")).toBe(true)
     await h.dispose()
   })
 
   test("an explicit allowlist narrows that set, and names the host does not pass never appear", async () => {
-    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: ["todowrite", "codesearch"] })
-    await h.ready()
-    await h.drive({ prompt: userPrompt("one"), tools: PASSED })
-    const tools = await waitFor(() => h.entries("mcp-tools")[0]?.tools as string[] | undefined)
-    expect(tools).toEqual(["todowrite"])
+    const { h, names } = await advertised(["todowrite", "codesearch"])
+    expect(names).toEqual(["todowrite"])
     await h.dispose()
   })
 
@@ -332,6 +387,7 @@ describe("the bridge attach", () => {
       ],
     })
     const described = await waitFor(
+      // SAFETY: the fake logs the descriptions it was handed, name → description.
       () => h.entries("mcp-tools")[0]?.descriptions as Record<string, string> | undefined,
     )
     // The closed mapping: exactly the three tools Vibe duplicates, nothing else.
@@ -367,16 +423,18 @@ describe("the bridge attach", () => {
       tools: [
         { type: "function" as const, name: "codesearch", description: "search", inputSchema: schema },
         // A host descriptor that carries no schema at all: MCP still requires one.
+        // SAFETY: a tool the host passes with no schema is the shape under test here.
         { type: "function" as const, name: "question", description: "ask" } as unknown as LanguageModelV3FunctionTool,
         // The same name twice: one entry, the first one wins.
         { type: "function" as const, name: "codesearch", description: "duplicate", inputSchema: schema },
       ],
     })
-    const listed = await waitFor(() => h.entries("mcp-tools")[0] as Record<string, unknown> | undefined)
+    // SAFETY: the entry the fake logged for `tools/list` is this shape.
+    const listed = await waitFor(() => h.entries("mcp-tools")[0] as ToolsEntry | undefined)
     expect(listed.tools).toEqual(["codesearch", "question"])
-    expect((listed.schemas as Record<string, unknown>).codesearch).toEqual(schema)
-    expect((listed.schemas as Record<string, unknown>).question).toEqual({ type: "object", properties: {} })
-    expect((listed.descriptions as Record<string, string>).codesearch).toBe("search")
+    expect(listed.schemas?.codesearch).toEqual(schema)
+    expect(listed.schemas?.question).toEqual({ type: "object", properties: {} })
+    expect(listed.descriptions?.codesearch).toBe("search")
     await h.dispose()
   })
 
@@ -423,10 +481,7 @@ describe("the bridge attach", () => {
 
 describe("a parked bridged call", () => {
   test("admission reads no policy, the call is injected without providerExecuted, and the in-turn continuation resolves it", async () => {
-    const h = harness({ turns: [DELEGATE_TURN] }, { hostTools: ["subagent"] })
-    await h.ready()
-    const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
-    const toolCallId = await parked(turn1)
+    const { h, turn1, toolCallId } = await parkedTurn()
     const call = toolCalls(turn1.parts).find((part) => part.toolCallId === toolCallId)!
     expect(call.providerExecuted).toBeUndefined()
     expect(call.toolName).toBe("subagent")
@@ -507,10 +562,7 @@ describe("a parked bridged call", () => {
   })
 
   test("an image in a tool result crosses as an MCP image block", async () => {
-    const h = harness({ turns: [DELEGATE_TURN] }, { hostTools: ["subagent"] })
-    await h.ready()
-    const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
-    const toolCallId = await parked(turn1)
+    const { h, turn1, toolCallId } = await parkedTurn()
     await h.settle({
       prompt: continuation("delegate this", toolCallId, {
         type: "content",
@@ -528,10 +580,7 @@ describe("a parked bridged call", () => {
   })
 
   test("an `image-data` block crosses as an MCP image block", async () => {
-    const h = harness({ turns: [DELEGATE_TURN] }, { hostTools: ["subagent"] })
-    await h.ready()
-    const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
-    const toolCallId = await parked(turn1)
+    const { h, turn1, toolCallId } = await parkedTurn()
     await h.settle({
       prompt: continuation("delegate this", toolCallId, {
         type: "content",
@@ -713,9 +762,7 @@ describe("a parked bridged call", () => {
       {
         turns: [
           [
-            { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
-            { permission: { id: "c1" } },
-            { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
+            ...BRIDGED_CALL,
             // The park must reach the plugin before the transport is closed, and only the
             // test can say when that is: a fixed hold here ends the turn first under load.
             { gate: "close-the-transport" },
@@ -1063,9 +1110,7 @@ describe("a parked bridged call", () => {
       {
         turns: [
           [
-            { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
-            { permission: { id: "c1" } },
-            { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
+            ...BRIDGED_CALL,
             { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
             // The turn ends when the test says so, after the refusal was read and the
             // continuation resolved the first park: a fixed hold races both.
@@ -1226,33 +1271,59 @@ describe("the provider stream hand-off", () => {
     }
   }
 
+  /** Registers this harness's runtime and opens one injecting request's stream. */
+  async function injecting(h: Harness, signal?: AbortSignal) {
+    register(h.dir, h.sessions)
+    const model = new VibeLanguageModel("test-model")
+    const head = headersFor(h)
+    const first = (
+      await model.doStream({
+        prompt: userPrompt("delegate this"),
+        tools: [...PASSED_TOOLS],
+        headers: head,
+        ...(signal === undefined ? {} : { abortSignal: signal }),
+      })
+    ).stream
+    return { model, head, first }
+  }
+
+  /**
+   * Reads one provider stream to its end and fails loudly when it never closes. The
+   * budget is only the guard that turns that hang into a failed assertion: the close
+   * itself is event-driven, and the turn cannot end while its park is outstanding.
+   */
+  async function closedAtOnce(stream: ReadableStream<LanguageModelV3StreamPart>) {
+    const closed = await Promise.race([
+      collect(stream).then((list) => ({ list, closed: true as const })),
+      new Promise<{ list: undefined; closed: false }>((resolve) =>
+        setTimeout(() => resolve({ list: undefined, closed: false }), 20_000),
+      ),
+    ])
+    expect(closed.closed).toBe(true)
+    return closed.list ?? []
+  }
+
+  /** The shape every hand-off closes with: the injected call, one `tool-calls` finish. */
+  function handOff(h: Harness, delivered: ReadonlyArray<LanguageModelV3StreamPart>) {
+    const call = toolCalls(delivered).find((part) => part.toolCallId.startsWith("host-"))
+    expect(call).toBeDefined()
+    expect(h.sessions.parkCount).toBe(1)
+    expect(finish(delivered)?.finishReason.unified).toBe("tool-calls")
+    return call!
+  }
+
   test("the injecting request's stream closes while the park is still injected; the continuation request finishes the turn", async () => {
     const h = harness({ turns: [DELEGATE_TURN] }, { hostTools: ["subagent"] })
     await h.ready()
     try {
-      register(h.dir, h.sessions)
-      const model = new VibeLanguageModel("test-model")
-      const head = headersFor(h)
-      const first = (
-        await model.doStream({ prompt: userPrompt("delegate this"), tools: [...PASSED_TOOLS], headers: head })
-      ).stream
-      // Red before the hand-off: the stream was welded to the whole ACP turn, so
-      // it cannot complete while the park is still injected — the turn waits on
-      // the park, the park on the continuation, the continuation on this very
-      // stream closing. The budget below is only the guard that turns that hang
-      // into a failed assertion; the close itself is event-driven, and the turn
-      // cannot end while the park is outstanding.
-      const closed = await Promise.race([
-        collect(first).then((list) => ({ list, closed: true as const })),
-        new Promise<{ list: undefined; closed: false }>((resolve) =>
-          setTimeout(() => resolve({ list: undefined, closed: false }), 20_000),
-        ),
-      ])
-      expect(closed.closed).toBe(true)
-      const firstParts = closed.list ?? []
+      const { model, head, first } = await injecting(h)
+      // Red before the hand-off: the stream was welded to the whole ACP turn, so it
+      // cannot complete while the park is still injected — the turn waits on the park,
+      // the park on the continuation, the continuation on this very stream closing.
+      const firstParts = await closedAtOnce(first)
       // The stream ended with the injected host call and a `tool-calls` finish
       // while the park is still injected: the turn keeps running, detached.
-      expect(h.sessions.parkCount).toBe(1)
+      handOff(h, firstParts)
       const call = toolCalls(firstParts).find((part) => part.toolCallId.startsWith("host-"))
       expect(call?.providerExecuted).toBeUndefined()
       expect(finish(firstParts)?.finishReason.unified).toBe("tool-calls")
@@ -1287,9 +1358,7 @@ describe("the provider stream hand-off", () => {
       {
         turns: [
           [
-            { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
-            { permission: { id: "c1" } },
-            { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
+            ...BRIDGED_CALL,
             // The park is injected and this request's stream closes; then the test lets
             // the turn end on its own with the park still outstanding: no continuation
             // is ever sent.
@@ -1302,17 +1371,9 @@ describe("the provider stream hand-off", () => {
     )
     await h.ready()
     try {
-      register(h.dir, h.sessions)
-      const model = new VibeLanguageModel("test-model")
-      const head = headersFor(h)
-      const first = (
-        await model.doStream({ prompt: userPrompt("delegate this"), tools: [...PASSED_TOOLS], headers: head })
-      ).stream
+      const { first } = await injecting(h)
       const delivered = await collect(first)
-      const call = toolCalls(delivered).find((part) => part.toolCallId.startsWith("host-"))
-      expect(call).toBeDefined()
-      expect(h.sessions.parkCount).toBe(1)
-      expect(finish(delivered)?.finishReason.unified).toBe("tool-calls")
+      handOff(h, delivered)
 
       // The detached turn ends with its park still injected. The park is failed
       // closed there — the bridge answers the waiting tools/call instead of
@@ -1359,25 +1420,12 @@ describe("the provider stream hand-off", () => {
     )
     await h.ready()
     try {
-      register(h.dir, h.sessions)
-      const model = new VibeLanguageModel("test-model")
-      const head = headersFor(h)
       const abort = new AbortController()
-      const first = (
-        await model.doStream({
-          prompt: userPrompt("delegate this"),
-          tools: [...PASSED_TOOLS],
-          headers: head,
-          abortSignal: abort.signal,
-        })
-      ).stream
+      const { model, head, first } = await injecting(h, abort.signal)
       // Returns only once the hand-off closed the stream, so the abort below is
       // strictly inside the window: closed stream, park injected, no rebind yet.
       const delivered = await collect(first)
-      const call = toolCalls(delivered).find((part) => part.toolCallId.startsWith("host-"))
-      expect(call).toBeDefined()
-      expect(h.sessions.parkCount).toBe(1)
-      expect(finish(delivered)?.finishReason.unified).toBe("tool-calls")
+      const call = handOff(h, delivered)
 
       // The cancel of the step that just ended. The stream it would have cancelled
       // is closed, so only the request's own signal can carry it — and it must

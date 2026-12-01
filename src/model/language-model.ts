@@ -62,6 +62,7 @@ export class VibeLanguageModel implements LanguageModelV3 {
   async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
     // A resolution failure still registers a model, so a user can select something and
     // read the fix in both surfaces (D8). Nothing is spawned: the answer is the command.
+    // SAFETY: `doStream` only refuses with a placeholder model id, which is a key here.
     const answer = PLACEHOLDER_TEXT[this.modelId as PlaceholderID]
     if (answer !== undefined) return { stream: placeholderAnswer(answer) }
     const abort = new AbortController()

@@ -421,6 +421,7 @@ describe("the placeholder a resolution failure registers", () => {
   test("a request to it answers with the command and stops, instead of failing", async () => {
     // No headers, no generation, no session: the placeholder check runs before routing,
     // which is why this cannot spawn anything even with a real runtime installed.
+    // SAFETY: this request never reaches a prompt render; the model id refuses first.
     const result = await new VibeLanguageModel(VIBE_NOT_INSTALLED).doStream({ prompt: [] } as never)
     const streamed: LanguageModelV3StreamPart[] = []
     await result.stream.pipeTo(
@@ -434,6 +435,7 @@ describe("the placeholder a resolution failure registers", () => {
       .join("")
     expect(text).toContain("uv tool install mistral-vibe")
     expect(text).toContain("VIBE_ACP_PATH")
+    // SAFETY: the placeholder answer is one text block and one finish, in that order.
     const finish = streamed.at(-1) as Extract<LanguageModelV3StreamPart, { type: "finish" }>
     expect(finish.type).toBe("finish")
     // Clean, not an error: `error` is what makes one surface show a failed step.
@@ -442,6 +444,7 @@ describe("the placeholder a resolution failure registers", () => {
 
   test("a real model id is untouched by the placeholder path", async () => {
     // No headers and no live generation: the ordinary refusal, not a placeholder answer.
+    // SAFETY: the answer comes from the placeholder table, before any prompt is rendered.
     const result = await new VibeLanguageModel("deepseek-v4-1-flash-1017").doStream({ prompt: [] } as never)
     const types: string[] = []
     await result.stream.pipeTo(new WritableStream({ write: (part) => void types.push(part.type) }))

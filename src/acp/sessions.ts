@@ -374,6 +374,7 @@ const MCP_TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/
 /** Whether a host-supplied schema is the object schema MCP can publish. */
 function objectSchema(schema: unknown): boolean {
   if (typeof schema !== "object" || schema === null || Array.isArray(schema)) return false
+  // SAFETY: the guard above established a non-null, non-array object to read `type` from.
   return (schema as { type?: unknown }).type === "object"
 }
 
