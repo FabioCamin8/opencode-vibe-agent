@@ -12,12 +12,10 @@
 // fails the request, and when the request had already failed its own error is what
 // propagates, with the cleanup attached as the cause.
 
-import { mkdtempSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
 import { AcpClient, levelId, type ConfigOption } from "./acp/client.ts"
 import type { Limits } from "./model/limits.ts"
 import type { SpawnSeam, Teardown } from "./runtime/process.ts"
+import { createScratch, message, rmWithRetry } from "./temp.ts"
 
 export interface CatalogModel {
   readonly id: string
@@ -72,8 +70,13 @@ export class DiscoveryRefused extends Error {
 }
 
 export async function discover(input: DiscoverInput): Promise<Discovery> {
-  const cwd = mkdtempSync(join(tmpdir(), "vibe-agent-discovery-"))
-  const discard = input.discard ?? ((path: string) => rmSync(path, { recursive: true, force: true }))
+  // The scratch area lives under one parent, and it is used only when it is provably
+  // this plugin's own (`./temp.ts`): a parent that is a link, a file or another user's is
+  // neither swept nor entered, and the directory becomes 0.1.1's plain one instead. The
+  // sweep is best effort either way and never withholds this catalogue.
+  const scratch = createScratch()
+  const cwd = scratch.dir
+  const discard = input.discard ?? rmWithRetry
   let failure: unknown
   let discovered: Discovery | undefined
   try {
@@ -96,24 +99,27 @@ export async function discover(input: DiscoverInput): Promise<Discovery> {
     // throw `EBUSY`, and withholding would turn that into no provider and no route.
     // The directory is left in place either way, so the catalogue is served and the
     // failure travels out as a warning instead.
+    const cleanup =
+      `vibe-agent: the discovery scratch directory could not be removed (${message(removal)}), ` +
+      "so it is left in place."
     if (failure === undefined && discovered !== undefined) {
-      return {
-        ...discovered,
-        warning:
-          `vibe-agent: the discovery scratch directory could not be removed (${describe(removal)}), ` +
-          "so it is left in place.",
-      }
+      return withWarning(discovered, oneLine(cleanup, scratch.note))
     }
-    throw withCleanup(
-      failure,
-      new DiscoveryRefused(
-        `vibe-agent: the discovery scratch directory could not be removed (${describe(removal)}), so it is left ` +
-          "in place.",
-      ),
-    )
+    throw withCleanup(failure, new DiscoveryRefused(cleanup))
   }
   if (failure !== undefined) throw failure
-  return discovered ?? { models: [], image: false }
+  return withWarning(discovered ?? { models: [], image: false }, scratch.note)
+}
+
+/** The one warning a caller logs, or none: a clean discovery reports nothing. */
+function withWarning(found: Discovery, warning: string | undefined): Discovery {
+  return warning === undefined ? found : { ...found, warning }
+}
+
+/** Two facts about the scratch area, as the single line the host logs. */
+function oneLine(...lines: Array<string | undefined>): string | undefined {
+  const kept = lines.filter((line): line is string => line !== undefined)
+  return kept.length === 0 ? undefined : kept.join(" ")
 }
 
 /**
@@ -217,7 +223,7 @@ async function closed(client: AcpClient): Promise<DiscoveryRefused | undefined> 
     teardown = await client.close()
   } catch (error) {
     return new DiscoveryRefused(
-      `vibe-agent: the discovery child could not be closed (${describe(error)}), so its tree is not proven gone. ` +
+      `vibe-agent: the discovery child could not be closed (${message(error)}), so its tree is not proven gone. ` +
         "The Job Object's kill-on-close remains in effect.",
     )
   }
@@ -228,10 +234,7 @@ async function closed(client: AcpClient): Promise<DiscoveryRefused | undefined> 
   )
 }
 
-function describe(error: unknown): string {
-  const value = error as { message?: unknown } | undefined
-  return typeof value?.message === "string" ? value.message : "unknown error"
-}
+
 
 /**
  * The strongest level a model advertises, which is what OpenCode's `Default`

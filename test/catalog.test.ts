@@ -5,9 +5,9 @@
 // thinking levels are what Vibe advertises, and no prompt is ever sent.
 
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { DiscoveryRefused, discover, type CatalogModel } from "../src/catalog.ts"
 import { ContainmentError, stopAll } from "../src/runtime/process.ts"
 import { AGENT } from "./lib/harness.ts"
@@ -198,6 +198,86 @@ describe("A2 discovery", () => {
     expect(String((error as Error).message)).toContain("stopped")
     expect(String((error as { cause?: unknown }).cause)).toContain("EBUSY")
     await stopAll()
+  })
+
+  describe("the discovery scratch area", () => {
+    test("the directory lives under one parent, and is removed again", async () => {
+      const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+      let created: string | undefined
+      const found = await discover({
+        binary: process.execPath,
+        args: f.args,
+        env: process.env,
+        discard: (path) => {
+          created = path
+          rmSync(path, { recursive: true, force: true })
+        },
+      })
+      expect(found.warning).toBeUndefined()
+      expect(created).toBeDefined()
+      // One parent for every discovery directory, so a sweep has exactly one place to
+      // look and nothing else in the temp directory is ever in reach.
+      expect(dirname(created!)).toBe(join(tmpdir(), "opencode-vibe-agent"))
+      expect(basename(created!)).toStartWith("discovery-")
+      expect(existsSync(created!)).toBe(false)
+    })
+
+    test("a directory an earlier host abandoned is swept, a fresh one is kept", async () => {
+      const parent = join(tmpdir(), "opencode-vibe-agent")
+      mkdirSync(parent, { recursive: true })
+      const past = new Date(Date.now() - 2 * 60 * 60 * 1000)
+      // What a host killed mid-refresh leaves: an empty directory past the horizon.
+      const abandoned = join(parent, "discovery-abandoned")
+      mkdirSync(abandoned)
+      utimesSync(abandoned, past, past)
+      // A refresh running right now is fresh, and must never be swept out from under it.
+      const running = join(parent, "discovery-running")
+      mkdirSync(running)
+      // The same age somewhere else is not discovery's to remove.
+      const elsewhere = join(tmpdir(), "vibe-not-a-discovery")
+      mkdirSync(elsewhere)
+      utimesSync(elsewhere, past, past)
+
+      try {
+        const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+        const found = await discover({ binary: process.execPath, args: f.args, env: process.env })
+        expect(found.models.length).toBe(MODELS.length)
+
+        expect(existsSync(abandoned)).toBe(false)
+        expect(existsSync(running)).toBe(true)
+        expect(existsSync(elsewhere)).toBe(true)
+      } finally {
+        rmSync(abandoned, { recursive: true, force: true })
+        rmSync(running, { recursive: true, force: true })
+        rmSync(elsewhere, { recursive: true, force: true })
+      }
+    })
+
+    test("a link at that parent costs no catalogue, and its target is untouched", async () => {
+      // A fixed path under the temp directory is the one thing something else can
+      // pre-create. On a shared `/tmp` a link there would otherwise aim the sweep at
+      // another user's tree; discovery refuses the parent and still discovers.
+      const parent = join(tmpdir(), "opencode-vibe-agent")
+      const target = join(tmpdir(), "vibe-link-target")
+      const project = join(target, "a-real-project")
+      mkdirSync(project, { recursive: true })
+      writeFileSync(join(project, "main.ts"), "export const x = 1", "utf8")
+      const past = new Date(Date.now() - 2 * 60 * 60 * 1000)
+      utimesSync(project, past, past)
+      rmSync(parent, { recursive: true, force: true })
+      symlinkSync(target, parent, process.platform === "win32" ? "junction" : "dir")
+
+      try {
+        const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+        const found = await discover({ binary: process.execPath, args: f.args, env: process.env })
+        expect(found.models.length).toBe(MODELS.length)
+        expect(found.warning).toContain("link")
+        expect(existsSync(join(project, "main.ts"))).toBe(true)
+      } finally {
+        rmSync(parent, { recursive: true, force: true })
+        rmSync(target, { recursive: true, force: true })
+      }
+    })
   })
 
   // Last in the file: an unprovable teardown deliberately keeps its registration,

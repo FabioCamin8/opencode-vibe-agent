@@ -21,6 +21,8 @@ import { locateNode } from "../src/runtime/locate.ts"
 
 import { BRIDGE_SCRIPT, waitFor } from "./lib/harness.ts"
 
+import { bridgeSocketPath, SOCKET_ID_LENGTH } from "./lib/run-roots.ts"
+
 const node = locateNode({ env: process.env })
 const run = node === undefined ? test.skip : test
 
@@ -35,10 +37,13 @@ interface Reply {
 
 /** One spawned `bridge.mjs` plus the fake plugin side of its pipe. */
 const spawnBridge = async () => {
+  // A unix socket path is capped by `sun_path` (104 bytes with its NUL on macOS), and this
+  // one sits under the run root: `./lib/run-roots.ts` keeps both names short, and
+  // `temp-root.test.ts` pins the bound.
   const socketPath =
     process.platform === "win32"
       ? `\\\\.\\pipe\\vibe-agent-bridge-test-${randomUUID()}`
-      : join(tmpdir(), `vibe-agent-bridge-test-${randomUUID()}.sock`)
+      : bridgeSocketPath(tmpdir(), randomUUID().slice(0, SOCKET_ID_LENGTH))
   const frames: string[] = []
   let plugin: Socket | undefined
   const server: Server = createServer((socket: Socket) => {

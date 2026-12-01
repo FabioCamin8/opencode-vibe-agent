@@ -25,7 +25,15 @@ function input(args: string[]): SpawnInput {
     binary: process.execPath,
     args,
     cwd: dir(),
-    env: { PATH: process.env.PATH ?? "", SYSTEMROOT: process.env.SYSTEMROOT ?? "" },
+    env: {
+      PATH: process.env.PATH ?? "",
+      SYSTEMROOT: process.env.SYSTEMROOT ?? "",
+      // Each child the suite starts inherits the run root, so nothing can write to the
+      // machine's own temp directory by accident; `childEnv` drops an unset name.
+      TMPDIR: process.env.TMPDIR,
+      TEMP: process.env.TEMP,
+      TMP: process.env.TMP,
+    },
   }
 }
 
