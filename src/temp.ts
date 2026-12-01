@@ -19,7 +19,7 @@ import { join } from "node:path"
 export const SCRATCH_PARENT = "opencode-vibe-agent"
 
 /** How old an abandoned scratch directory is before a sweep may remove it. */
-export const SCRATCH_TTL_MS = 60 * 60 * 1000
+export const SCRATCH_TTL_MS = 30 * 60 * 1000
 
 /** At most this many abandoned directories are swept in one activation. */
 export const SWEEP_LIMIT = 200

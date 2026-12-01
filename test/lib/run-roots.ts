@@ -20,7 +20,7 @@ import { rmWithRetry } from "../../src/temp.ts"
 export const RUN_ROOT_PARENT = "ova-tests"
 
 /** A root whose name carries no pid is swept only once it is this old. */
-export const RUN_ROOT_TTL_MS = 6 * 60 * 60 * 1000
+export const RUN_ROOT_TTL_MS = 30 * 60 * 1000
 
 /** At most this many abandoned roots are swept at one start. */
 export const RUN_ROOT_SWEEP_LIMIT = 20

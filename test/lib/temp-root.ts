@@ -20,7 +20,7 @@ import { join } from "node:path"
 import { RUN_ROOT_PARENT, runRootName, runRootSuffix, sweepRunRoots } from "./run-roots.ts"
 
 /** How long the janitor watches a run before leaving its root to the next run. */
-const JANITOR_CAP_MS = 6 * 60 * 60 * 1000
+const JANITOR_CAP_MS = 60 * 60 * 1000
 
 // A preload can be loaded again by a re-executed worker, and a second root would only
 // add a directory to clean: the first one stays this process's temp directory.
