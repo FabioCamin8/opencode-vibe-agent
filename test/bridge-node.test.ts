@@ -9,6 +9,8 @@ import { spawn } from "node:child_process"
 
 import { randomUUID } from "node:crypto"
 
+import { readFileSync } from "node:fs"
+
 import { createServer, type Server, type Socket } from "node:net"
 
 import { tmpdir } from "node:os"
@@ -21,6 +23,9 @@ import { BRIDGE_SCRIPT, waitFor } from "./lib/harness.ts"
 
 const node = locateNode({ env: process.env })
 const run = node === undefined ? test.skip : test
+
+/** The manifest the bridge must identify itself by. */
+const manifest = JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8")) as { version: string }
 
 interface Reply {
   result?: Record<string, unknown>
@@ -61,6 +66,11 @@ const spawnBridge = async () => {
   child.stdout!.on("data", (chunk) => {
     stdout += chunk
   })
+  let stderr = ""
+  child.stderr!.setEncoding("utf8")
+  child.stderr!.on("data", (chunk) => {
+    stderr += chunk
+  })
   const reply = (id: number): Reply | undefined => {
     const line = stdout.split("\n").find((candidate) => candidate.includes(`"id":${id}`))
     return line === undefined ? undefined : (JSON.parse(line) as Reply)
@@ -85,7 +95,7 @@ const spawnBridge = async () => {
     child.kill()
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
-  return { send, reply, frame, parkedCall, answer, dispose }
+  return { send, reply, frame, parkedCall, answer, dispose, log: () => ({ stdout, stderr }) }
 }
 
 type BridgeProc = Awaited<ReturnType<typeof spawnBridge>>
@@ -149,6 +159,20 @@ describe("bridge.mjs under node", () => {
       bridge.send({ jsonrpc: "2.0", id: 2, method: "tools/list" })
       await waitFor(() => (bridge.reply(2) !== undefined ? true : undefined), 5000)
       expect((bridge.reply(2)?.result as { tools?: unknown[] }).tools).toEqual([])
+      // Vibe never re-lists, so an expired hold costs the whole session its tools: the
+      // loss is never silent.
+      expect(bridge.log().stderr).toContain("tool list")
+    } finally {
+      await bridge.dispose()
+    }
+  })
+
+  run("reports the package's own version as its server identity", async () => {
+    const bridge = await spawnBridge()
+    try {
+      await handshake(bridge)
+      const info = bridge.reply(1)?.result as { serverInfo?: { name?: string; version?: string } } | undefined
+      expect(info?.serverInfo?.version).toBe(manifest.version)
     } finally {
       await bridge.dispose()
     }

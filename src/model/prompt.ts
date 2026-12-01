@@ -105,7 +105,7 @@ function block(role: string, lines: ReadonlyArray<string>): string {
  * image Vibe would reject is not offered as one (ARCHITECTURE §4.6).
  */
 export const ACP_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 /** Vibe counts image blocks per prompt, and this provider sends one prompt per turn. */
 export const MAX_IMAGES_PER_PROMPT = 8
 
@@ -116,12 +116,12 @@ export const MAX_IMAGES_PER_PROMPT = 8
  * decoder failure there has the same cost as a wrong media type here.
  */
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/
-function canonicalBase64(data: string): boolean {
+export function canonicalBase64(data: string): boolean {
   return data.length % 4 === 0 && BASE64.test(data)
 }
 
 /** The bytes a base64 payload decodes to, without decoding it. */
-function decodedBytes(data: string): number {
+export function decodedBytes(data: string): number {
   const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0
   return Math.floor((data.length * 3) / 4) - padding
 }

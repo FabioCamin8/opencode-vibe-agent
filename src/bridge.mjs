@@ -25,6 +25,7 @@
 //
 // Usage: node bridge.mjs --socket=<pipe> --token=<generation> --session=<opencodeSessionID>
 
+import fs from "node:fs"
 import net from "node:net"
 import process from "node:process"
 
@@ -39,6 +40,17 @@ function arg(name) {
 const SOCKET = arg("socket")
 const TOKEN = arg("token")
 const SESSION = arg("session")
+
+// The identity this server reports is the package it ships in: a release bump is the
+// only edit, so the wire can never claim a version the manifest does not.
+const VERSION = (() => {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"))
+    return typeof manifest.version === "string" ? manifest.version : "0.0.0"
+  } catch {
+    return "0.0.0"
+  }
+})()
 
 // ---- The plugin pipe -----------------------------------------------------------
 
@@ -66,6 +78,16 @@ const releaseLists = () => {
   clearTimeout(holdTimer)
   holdTimer = undefined
   for (const id of heldLists.splice(0)) answerList(id)
+}
+
+// An expired hold costs this Vibe session every tool, and Vibe never re-lists: one line on
+// stderr — which the host captures — is the only trace the loss would otherwise leave.
+const expireLists = () => {
+  if (heldLists.length === 0) return
+  process.stderr.write(
+    `bridge: the plugin sent no tool list within ${HOLD_MS} ms, so tools/list was answered empty and this session has no bridged tools\n`,
+  )
+  releaseLists()
 }
 
 const sendToPlugin = (frame) => {
@@ -174,7 +196,7 @@ async function handle(message) {
         result: {
           protocolVersion: typeof message.params?.protocolVersion === "string" ? message.params.protocolVersion : "2025-06-18",
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: "opencode-host-bridge", version: "0.1.1" },
+          serverInfo: { name: "opencode-host-bridge", version: VERSION },
         },
       })
     case "ping":
@@ -184,7 +206,7 @@ async function handle(message) {
       // short grace and then answered empty — Vibe never gets a list it did not ask for.
       if (tools !== null) return answerList(id)
       heldLists.push(id)
-      if (holdTimer === undefined) holdTimer = setTimeout(releaseLists, HOLD_MS)
+      if (holdTimer === undefined) holdTimer = setTimeout(expireLists, HOLD_MS)
       return
     case "tools/call": {
       const name = String(message.params?.name ?? "")

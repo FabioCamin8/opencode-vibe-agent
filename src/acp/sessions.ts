@@ -49,9 +49,12 @@ import {
 import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts"
 import {
   MAX_IMAGES_PER_PROMPT,
+  MAX_IMAGE_BYTES,
   NOTICE,
   ACP_IMAGE_TYPES,
+  canonicalBase64,
   content,
+  decodedBytes,
   followUp,
   seedEndsWith,
   transcript,
@@ -128,6 +131,10 @@ export interface SessionOptions {
    * The host tools to bridge into Vibe (ARCHITECTURE §4.6). Absent means off: no
    * bridge, no park, no hooks. An empty array means automatic — whatever the host
    * passes, minus `NATIVE_TOOL_NAMES` — and a non-empty array is an allowlist.
+   *
+   * Note this is the *opposite* of the `hostTools` plugin option, where `[]` is the off
+   * switch: the plugin never forwards that value, it resolves it to absent before this
+   * layer, so an empty array here can only mean automatic.
    */
   readonly hostTools?: readonly string[]
   /** How the private bridge is run; required when `hostTools` is set. */
@@ -349,12 +356,24 @@ interface Park {
 }
 
 /**
- * The input field that names a bridged tool's resource (ARCHITECTURE §4.6). Used only
- * for the unattended-ask diagnostic and for matching `permission.asked`; admission
- * itself reads no policy. `subagent` names the agent it was asked to run, every other
- * tool names itself.
+ * How a bridged tool's resource is read (ARCHITECTURE §4.6): the input field that names
+ * it, and what to report when that field is absent. Used only for the unattended-ask
+ * diagnostic and for matching `permission.asked`; admission itself reads no policy.
+ * `subagent` names the agent it was asked to run — `general`, OpenCode's plain child,
+ * when it named none — and every other tool names itself.
  */
-const RESOURCE_FIELDS: Readonly<Record<string, string>> = { subagent: "agent" }
+const RESOURCE_FIELDS: Readonly<Record<string, { readonly field: string; readonly fallback?: string }>> = {
+  subagent: { field: "agent", fallback: "general" },
+}
+
+/** MCP's own tool-name rule: what Vibe can announce back to the model. */
+const MCP_TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/
+
+/** Whether a host-supplied schema is the object schema MCP can publish. */
+function objectSchema(schema: unknown): boolean {
+  if (typeof schema !== "object" || schema === null || Array.isArray(schema)) return false
+  return (schema as { type?: unknown }).type === "object"
+}
 
 /** What one turn sends: the seed of a new session, or the inputs not yet delivered. */
 interface Plan {
@@ -543,6 +562,10 @@ export class Sessions {
   private readonly pendingWakes = new Map<string, Set<string>>()
   /** The tools the host offered each session, as the last request carried them. */
   private readonly tools = new Map<string, readonly BridgeTool[]>()
+  /** Sessions whose passed tools already carried no `subagent`, so it is said once. */
+  private readonly noDelegation = new Set<string>()
+  /** Host tools already reported as not advertisable, keyed `sessionID|name`. */
+  private readonly skipped = new Set<string>()
   private disposed = false
 
   constructor(private readonly options: SessionOptions) {
@@ -589,6 +612,16 @@ export class Sessions {
     if (this.bridge !== undefined && input.tools !== undefined) {
       this.tools.set(input.sessionID, input.tools)
       this.note("tools.received", { sessionID: input.sessionID, tools: input.tools.map((tool) => tool.name) })
+      // Delegation follows the host: a request that carries no `subagent` leaves this
+      // session with no delegation tool at all, so its absence is said out loud once
+      // instead of showing up as a capability that quietly disappeared.
+      if (!this.noDelegation.has(input.sessionID) && !input.tools.some((tool) => tool.name === "subagent")) {
+        this.noDelegation.add(input.sessionID)
+        this.note("tools.no-delegation", {
+          sessionID: input.sessionID,
+          tools: input.tools.map((tool) => tool.name),
+        })
+      }
     }
     // A request that carries the native result of a parked bridged call is a
     // continuation of the running turn: it resolves inside that turn and never
@@ -1622,7 +1655,7 @@ export class Sessions {
       // Vibe announces a call with its input before it asks; an update without an
       // input is not enough to publish a call whose arguments OpenCode must judge.
       if (tool === undefined || rawInput === undefined) return
-      call = { id, tool, rawInput, consumed: false, settled: false, bridged: this.isBridged(live.sessionID, tool) }
+      call = { id, tool, rawInput, consumed: false, settled: false, bridged: this.isBridged(tool) }
       live.calls.set(id, call)
       // A bridged call is not streamed: the park injects it as a host tool-call
       // and its result comes back through the continuation, not the stream.
@@ -1652,6 +1685,16 @@ export class Sessions {
     for (const tool of passed) {
       if (tool.name.length === 0 || seen.has(tool.name) || NATIVE_TOOL_NAMES.has(tool.name)) continue
       if (allow.length > 0 && !allow.includes(tool.name)) continue
+      // One unusable descriptor would otherwise cost the whole list, so it is skipped on
+      // its own — loudly, because the model simply never sees that tool.
+      if (!MCP_TOOL_NAME.test(tool.name)) {
+        this.skip(sessionID, tool.name, "its name is not an MCP tool name")
+        continue
+      }
+      if (tool.inputSchema !== undefined && !objectSchema(tool.inputSchema)) {
+        this.skip(sessionID, tool.name, "its inputSchema is not an object schema")
+        continue
+      }
       seen.add(tool.name)
       // A tool whose capability Vibe also has natively is steered in its own
       // description, because the model chooses between the two by what it reads here.
@@ -1672,6 +1715,14 @@ export class Sessions {
     return tools
   }
 
+  /** Says once per session why one host tool is not advertised. */
+  private skip(sessionID: string, name: string, reason: string): void {
+    const key = `${sessionID}|${name}`
+    if (this.skipped.has(key)) return
+    this.skipped.add(key)
+    this.note("tools.skipped", { sessionID, name, reason })
+  }
+
   /** Hands the bridge the set it advertises for this session, once it says hello. */
   private onBridgeHello(sessionID: string, transport: BridgeTransport): void {
     const tools = this.advertised(sessionID)
@@ -1679,13 +1730,16 @@ export class Sessions {
     transport.tools(tools)
   }
 
-  /** Whether an announced tool is one this session advertises. */
-  private isBridged(sessionID: string, tool: string): boolean {
+  /**
+   * Whether an announced tool belongs to the bridge. Every name under its prefix counts,
+   * never only the ones this request advertises: the bridge's list is frozen when the
+   * connection opens, so Vibe can still call a tool a later request no longer passes —
+   * and that stale call must be refused by `onBridgeCall`, not surface as a
+   * provider-executed native call the host would then run.
+   */
+  private isBridged(tool: string): boolean {
     if (this.bridge === undefined) return false
-    const prefix = this.bridge.prefix
-    if (!tool.startsWith(prefix)) return false
-    const name = tool.slice(prefix.length)
-    return this.advertised(sessionID).some((advertised) => advertised.name === name)
+    return tool.startsWith(this.bridge.prefix)
   }
 
   /** The finish of one turn: settle open calls as errors, then report per-turn usage. */
@@ -1849,8 +1903,8 @@ export class Sessions {
       this.note("park.refused", { sessionID, tool: call.tool, reason: "one outstanding park per turn" })
       return
     }
-    const field = RESOURCE_FIELDS[call.tool]
-    const resource = field === undefined ? undefined : valueOf(call.input, field)
+    const host = RESOURCE_FIELDS[call.tool]
+    const resource = host === undefined ? undefined : valueOf(call.input, host.field)
     const park: Park = {
       key: `${sessionID}|${call.rpcId}`,
       sessionID,
@@ -1860,7 +1914,7 @@ export class Sessions {
       // OpenCode's own action for a tool call is the tool's name; `subagent` is no
       // exception, and the resource is what it was asked to run when that is knowable.
       action: call.tool,
-      resources: [resource ?? call.tool],
+      resources: [resource ?? host?.fallback ?? call.tool],
       input: call.input,
       transport,
       state: "injected",
@@ -1932,8 +1986,11 @@ export class Sessions {
     const live = entry?.live
     if (!entry || !live || live.fenced.value) return
     const park = [...this.parks.values()].find(
-      (candidate) =>
-        candidate.sessionID === data.sessionID && candidate.state === "injected" && candidate.action === data.action,
+      // At most one park of this session is ever injected — `onBridgeCall` refuses a
+      // second — so this is the park the ask belongs to, whatever action it named.
+      // Matching on the action would miss every tool whose native action is not its own
+      // name and leave that ask to Vibe's 60 s cap instead of rejecting it.
+      (candidate) => candidate.sessionID === data.sessionID && candidate.state === "injected",
     )
     if (!park) return
     const resources = data.resources ?? park.resources
@@ -1959,9 +2016,9 @@ export class Sessions {
     }
     const diagnostic =
       `vibe-agent: OpenCode's policy asks for approval of the bridged tool \`${park.tool}\` ` +
-      `(action \`${park.action}\`, resources ${JSON.stringify(resources)}), but a Vibe-hosted session has no ` +
+      `(action \`${data.action}\`, resources ${JSON.stringify(resources)}), but a Vibe-hosted session has no ` +
       "OpenCode UI attached to answer it, so the pending request was rejected and nothing ran. Allow it in " +
-      `OpenCode's policy — for example {permissions:[{action:${JSON.stringify(park.action)},resource:${JSON.stringify(resources[0])},effect:"allow"}]} ` +
+      `OpenCode's policy — for example {permissions:[{action:${JSON.stringify(data.action)},resource:${JSON.stringify(resources[0])},effect:"allow"}]} ` +
       `in opencode.json — or run the ${park.tool} call from OpenCode directly.`
     this.onAbandon(park, "unattended permission ask", diagnostic)
   }
@@ -2410,7 +2467,7 @@ function lastToolMessage(
  * over the one the host just wrote. That flag is what becomes the MCP result's `isError`,
  * so a refusal stays distinguishable from a transport failure.
  */
-function toolResultOf(
+export function toolResultOf(
   prompt: LanguageModelV3Prompt,
   toolCallId: string,
 ): { readonly content: BridgeContent; readonly isError: boolean } | undefined {
@@ -2439,10 +2496,13 @@ function toolResultOf(
               continue
             }
             // The two base64 image shapes are the same bytes, so both cross as an image
-            // when Vibe's own decoder accepts the media type.
+            // when Vibe's own decoder accepts them — the very validators the prompt path
+            // applies: a media type it takes, canonical base64, and a bounded size.
             if (
               (block.type === "file-data" || block.type === "image-data") &&
-              ACP_IMAGE_TYPES.has(block.mediaType)
+              ACP_IMAGE_TYPES.has(block.mediaType) &&
+              canonicalBase64(block.data) &&
+              decodedBytes(block.data) <= MAX_IMAGE_BYTES
             ) {
               content.push({ type: "image", data: block.data, mimeType: block.mediaType })
               continue

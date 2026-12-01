@@ -185,7 +185,7 @@ function mcpSpawnAll(servers: unknown): void {
         })
         mcpNotify(mcp, "notifications/initialized", {})
         const tools = (await mcpRequest(mcp, "tools/list", {})) as
-          | { tools?: ReadonlyArray<{ name?: string; description?: string }> }
+          | { tools?: ReadonlyArray<{ name?: string; description?: string; inputSchema?: unknown }> }
           | undefined
         log({
           ev: "mcp-tools",
@@ -198,6 +198,9 @@ function mcpSpawnAll(servers: unknown): void {
               .filter((tool) => typeof tool.description === "string")
               .map((tool) => [String(tool.name), String(tool.description)]),
           ),
+          // The schema each tool was listed with: what the model calls it through, so a
+          // test can prove the host's own schema survived the crossing.
+          schemas: Object.fromEntries((tools?.tools ?? []).map((tool) => [String(tool.name), tool.inputSchema])),
         })
       } catch (error) {
         log({ ev: "mcp-error", name, error: String(error) })

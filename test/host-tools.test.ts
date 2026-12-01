@@ -18,6 +18,7 @@ import { join } from "node:path"
 
 import type {
   LanguageModelV3CallOptions,
+  LanguageModelV3FunctionTool,
   LanguageModelV3Prompt,
   LanguageModelV3StreamPart,
   LanguageModelV3ToolResultOutput,
@@ -36,6 +37,10 @@ import {
 import { bridgeBinaryOption } from "../src/plugin.ts"
 
 import { VibeLanguageModel } from "../src/model/language-model.ts"
+
+import { MAX_IMAGE_BYTES } from "../src/model/prompt.ts"
+
+import { toolResultOf } from "../src/acp/sessions.ts"
 
 import { register } from "../src/runtime/router.ts"
 
@@ -149,6 +154,29 @@ function mcpResult(
     content: Array<{ type?: string; text?: string; data?: string; mimeType?: string }>
     isError?: boolean
   }
+}
+
+/**
+ * The content blocks one tool-result output becomes, as the park replies with them. The
+ * blocking cases are asked here directly: the rule is a pure function of the output, and
+ * a byte-limit payload has no business travelling through a whole turn.
+ */
+function toolResultContent(block: Record<string, unknown>) {
+  const prompt: LanguageModelV3Prompt = [
+    { role: "user", content: [{ type: "text", text: "go" }] },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "host-1",
+          toolName: "shot",
+          output: { type: "content", value: [block] } as unknown as LanguageModelV3ToolResultOutput,
+        },
+      ],
+    },
+  ]
+  return toolResultOf(prompt, "host-1")?.content
 }
 
 function wakeBlock(round: string): string {
@@ -302,6 +330,81 @@ describe("the bridge attach", () => {
     expect(described.subagent).toBe(PASSED_TOOLS[0]!.description!)
     await h.dispose()
   })
+
+  test("a request whose tools carry no `subagent` says so once per session", async () => {
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { hostTools: [] })
+    await h.ready()
+    await h.drive({ prompt: userPrompt("one"), tools: [TODO_TOOL] })
+    await h.drive({ prompt: conversation("one", "two"), tools: [TODO_TOOL] })
+    // Delegation follows the host: without `subagent` in the passed set there is no
+    // delegation tool at all, and silence would leave that invisible.
+    const notes = h.events.filter((event) => event.event === "tools.no-delegation")
+    expect(notes).toHaveLength(1)
+    expect(notes[0]!.data).toEqual({ sessionID: "session-1", tools: ["todowrite"] })
+    await h.dispose()
+  })
+
+  test("each advertised tool keeps the host's schema, and one without a schema gets an empty object", async () => {
+    const schema = { type: "object", properties: { q: { type: "string" } }, required: ["q"] }
+    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
+    await h.ready()
+    await h.drive({
+      prompt: userPrompt("one"),
+      tools: [
+        { type: "function" as const, name: "codesearch", description: "search", inputSchema: schema },
+        // A host descriptor that carries no schema at all: MCP still requires one.
+        { type: "function" as const, name: "question", description: "ask" } as unknown as LanguageModelV3FunctionTool,
+        // The same name twice: one entry, the first one wins.
+        { type: "function" as const, name: "codesearch", description: "duplicate", inputSchema: schema },
+      ],
+    })
+    const listed = await waitFor(() => h.entries("mcp-tools")[0] as Record<string, unknown> | undefined)
+    expect(listed.tools).toEqual(["codesearch", "question"])
+    expect((listed.schemas as Record<string, unknown>).codesearch).toEqual(schema)
+    expect((listed.schemas as Record<string, unknown>).question).toEqual({ type: "object", properties: {} })
+    expect((listed.descriptions as Record<string, string>).codesearch).toBe("search")
+    await h.dispose()
+  })
+
+  test("a tools/call for a name the session does not advertise is a protocol error, not a park", async () => {
+    const h = harness(
+      { turns: [[{ text: "a" }], [{ mcpCall: { tool: "nope", input: {} } }, { text: "done" }]] },
+      { hostTools: [] },
+    )
+    await h.ready()
+    // A call that precedes the served list is parked and refused as a result; only a call
+    // after `tools/list` can be a protocol error, so the list is awaited first.
+    await h.drive({ prompt: userPrompt("one"), tools: PASSED })
+    await waitFor(() => (h.entries("mcp-tools").length > 0 ? true : undefined))
+    await h.drive({ prompt: conversation("one", "two"), tools: PASSED })
+    const error = await waitFor(() => h.entries("mcp-error")[0]?.error as string | undefined)
+    expect(error).toContain("unknown tool: nope")
+    // It never carried a call, so no result and no park exist for it.
+    expect(h.entries("mcp-result")).toHaveLength(0)
+    expect(h.sessions.parkCount).toBe(0)
+    await h.dispose()
+  })
+
+  test("a host descriptor that cannot be an MCP tool is skipped, and the rest are kept", async () => {
+    const tools = [
+      // OpenCode's own MCP naming: letters, digits and underscores, so it passes.
+      { type: "function" as const, name: "playwright_browser_screenshot", inputSchema: { type: "object" } },
+      // A dot is not in MCP's name alphabet, so Vibe could never call it back.
+      { type: "function" as const, name: "dot.name", inputSchema: { type: "object" } },
+      { type: "function" as const, name: "bad_schema", inputSchema: { type: "string" } },
+    ]
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { hostTools: [] })
+    await h.ready()
+    await h.drive({ prompt: userPrompt("one"), tools })
+    await h.drive({ prompt: conversation("one", "two"), tools })
+    const listed = await waitFor(() => h.entries("mcp-tools")[0]?.tools as string[] | undefined)
+    // One bad descriptor must not empty the list, and must not be advertised either.
+    expect(listed).toEqual(["playwright_browser_screenshot"])
+    const skipped = h.events.filter((event) => event.event === "tools.skipped")
+    expect(skipped.map((event) => event.data?.name)).toEqual(["dot.name", "bad_schema"])
+    expect(skipped.every((event) => typeof event.data?.reason === "string" && event.data.reason.length > 0)).toBe(true)
+    await h.dispose()
+  })
 })
 
 describe("a parked bridged call", () => {
@@ -407,6 +510,127 @@ describe("a parked bridged call", () => {
     const result = mcpResult(h)
     expect(result.content).toHaveLength(2)
     expect(result.content[1]).toEqual({ type: "image", data: "aGk=", mimeType: "image/png" })
+    await h.dispose()
+  })
+
+  test("an `image-data` block crosses as an MCP image block", async () => {
+    const h = harness({ turns: [DELEGATE_TURN] }, { hostTools: ["subagent"] })
+    await h.ready()
+    const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
+    const toolCallId = await parked(turn1)
+    await h.settle({
+      prompt: continuation("delegate this", toolCallId, {
+        type: "content",
+        value: [{ type: "image-data", data: "aGk=", mediaType: "image/webp" }],
+      }),
+    })
+    await turn1.done
+    // The other base64 image shape in the AI SDK's union is the same bytes: it crosses too.
+    expect(mcpResult(h).content[0]).toEqual({ type: "image", data: "aGk=", mimeType: "image/webp" })
+    await h.dispose()
+  })
+
+  test("a tool-result image the prompt path would refuse keeps the placeholder", () => {
+    // One quantum over the limit the prompt path enforces: Vibe would reject it there, and
+    // a bridged call must degrade to a placeholder rather than fail whole.
+    const oversized = "A".repeat(Math.ceil((MAX_IMAGE_BYTES + 3) / 3) * 4)
+    expect(toolResultContent({ type: "file-data", data: oversized, mediaType: "image/png" })).toEqual([
+      { type: "text", text: "[attachment: image/png]" },
+    ])
+    // 76-column wrapping is the common shape; Vibe's decoder refuses it, so it never
+    // crosses as an image block either.
+    expect(toolResultContent({ type: "file-data", data: "aGk=\naGk=", mediaType: "image/png" })).toEqual([
+      { type: "text", text: "[attachment: image/png]" },
+    ])
+    // A URL is never fetched: the placeholder says what it is.
+    expect(toolResultContent({ type: "image-url", url: "https://example.test/a.png" })).toEqual([
+      { type: "text", text: "[attachment: https://example.test/a.png]" },
+    ])
+  })
+
+  test("an ask that carries a different action than the tool still fails the park at once", async () => {
+    const h = harness(
+      {
+        turns: [
+          [
+            { call: { id: "c1", tool: BRIDGED_TODO, input: TODO_INPUT } },
+            { permission: { id: "c1" } },
+            { mcpCallAsync: { tool: "todowrite", input: TODO_INPUT } },
+            { afterMs: 300 },
+            { text: "done" },
+          ],
+        ],
+      },
+      { hostTools: [], cancelSettleMs: 300 },
+    )
+    await h.ready()
+    const turn1 = h.driveLive({ prompt: userPrompt("plan it"), tools: PASSED })
+    await parked(turn1)
+    // The park is matched by session and injected state, never by action: a tool whose
+    // native action differs from its name would otherwise wait out Vibe's MCP cap.
+    await h.sessions.permissionAsked({ sessionID: "session-1", action: "edit" })
+    await waitFor(() => (h.entries("mcp-result").length > 0 ? true : undefined))
+    const result = mcpResult(h)
+    expect(result.isError).toBe(true)
+    expect(result.content[0]!.text).toContain("todowrite")
+    // The ask's own action is what the diagnostic reports and suggests a policy for.
+    expect(result.content[0]!.text).toContain('action:"edit"')
+    await turn1.done
+    await h.dispose()
+  })
+
+  test("a subagent call that names no agent is reported under `general`", async () => {
+    const input = { description: "probe", prompt: "do the thing" }
+    const h = harness(
+      {
+        turns: [
+          [
+            { call: { id: "c1", tool: BRIDGED, input } },
+            { permission: { id: "c1" } },
+            { mcpCallAsync: { tool: "subagent", input } },
+            { afterMs: 300 },
+            { text: "done" },
+          ],
+        ],
+      },
+      { hostTools: ["subagent"], cancelSettleMs: 300 },
+    )
+    await h.ready()
+    const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
+    await parked(turn1)
+    await h.sessions.permissionAsked({ sessionID: "session-1", action: "subagent" })
+    await waitFor(() => (h.entries("mcp-result").length > 0 ? true : undefined))
+    // No agent named: the resource falls back to the one OpenCode uses for a plain child.
+    expect(mcpResult(h).content[0]!.text).toContain('resource:"general"')
+    await turn1.done
+    await h.dispose()
+  })
+
+  test("a stale call under the bridge prefix is refused, never streamed as a native call", async () => {
+    const stale = `mcp_${BRIDGE_SERVER.replaceAll(/[^A-Za-z0-9_]/g, "_")}.stale`
+    const h = harness(
+      {
+        turns: [
+          [
+            { call: { id: "c1", tool: stale, input: { x: 1 } } },
+            { permission: { id: "c1" } },
+            { text: "done" },
+          ],
+        ],
+      },
+      { hostTools: [] },
+    )
+    await h.ready()
+    // The bridge's list is frozen at connect, so this tool is still in Vibe's hands even
+    // though this request no longer passes it. Nothing may run, and it may not surface as
+    // a provider-executed native call either.
+    const parts = await h.drive({ prompt: userPrompt("one"), tools: PASSED })
+    expect(toolCalls(parts).filter((part) => part.toolName === stale)).toHaveLength(0)
+    expect(parts.some((part) => part.type === "tool-call" && part.providerExecuted === true)).toBe(false)
+    expect(parts.some((part) => part.type === "tool-result")).toBe(false)
+    expect(h.events.some((event) => event.event === "permission.refused")).toBe(true)
+    expect(finish(parts)?.finishReason.unified).toBe("stop")
+    expect(h.prompts()).toHaveLength(1)
     await h.dispose()
   })
 
