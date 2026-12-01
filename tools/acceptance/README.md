@@ -4,8 +4,7 @@
 `node_modules/` into a scratch run directory, drives a scenario, and prints a per-assertion verdict plus a JSON
 artifact under `<out>/<label>-<timestamp>/`. It never writes to the plugin worktree.
 
-Node builtins only — no install step. Read `docs/research/host-tools-bridge.md` first; it records what each flag was
-paid for.
+Node builtins only — no install step.
 
 ```bash
 node tools/acceptance/run-acceptance.mjs --target real --vibe-home real \
