@@ -43,7 +43,6 @@ import {
   type BridgeCall,
   type BridgeContent,
   type BridgeOptions,
-  type BridgeResult,
   type BridgeTool,
   type BridgeTransport,
 } from "./bridge.ts"
@@ -680,7 +679,7 @@ export class Sessions {
     await Promise.all(entries.map((entry) => (entry.live ? this.fence(entry.live, "dispose") : undefined)))
     await Promise.all(entries.map((entry) => this.retire(entry, "graceful")))
     this.entries.clear()
-    await Promise.allSettled([...this.pending])
+    await Promise.allSettled(this.pending)
     const results = await stopAll(this.owner).catch(() => undefined)
     for (const result of results?.values() ?? []) {
       if (!result.confirmed) this.note("teardown.unconfirmed", { note: result.note })
@@ -788,8 +787,9 @@ export class Sessions {
       calls: new Map(),
       fibers: new Set(),
       delivered: false,
-      ...(input.wakes === undefined || input.wakes.length === 0 ? {} : { wakes: input.wakes }),
     }
+    // A turn that carries no notification ids has no `wakes` at all, rather than an empty one.
+    if (input.wakes !== undefined && input.wakes.length > 0) live.wakes = input.wakes
     entry.live = live
     try {
       await this.start(entry, live, input, plan)
@@ -1318,11 +1318,11 @@ export class Sessions {
     if (this.disposed || this.closed.has(entry.sessionID)) throw new Refused("vibe-agent: the session is closed")
     const client = AcpClient.start({
       binary: launcher.binary,
-      ...(launcher.args ? { args: launcher.args } : {}),
+      args: launcher.args,
       cwd: entry.cwd,
       env: launcher.env,
       owner: this.owner,
-      ...(launcher.seam ? { seam: launcher.seam } : {}),
+      seam: launcher.seam,
       onUpdate: (notification) => this.update(entry, notification.sessionId, notification.update),
       onPermission: (request) => this.permission(entry, request),
     })

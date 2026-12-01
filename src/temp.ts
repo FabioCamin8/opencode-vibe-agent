@@ -123,6 +123,7 @@ function usable(parent: string): Verdict {
   try {
     entry = lstatSync(parent)
   } catch (error) {
+    // SAFETY: `lstatSync` reports its own failures as errno exceptions, so `code` is there.
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") return refuse(parent, `unreadable (${message(error)})`)
     // Created 0700 so no other account can plant an entry this sweep would look at.
     try {
@@ -202,6 +203,7 @@ function oneTry(path: string): void {
 
 /** The message of an unknown throwable, for a note that has to name it. */
 export function message(error: unknown): string {
+  // SAFETY: nothing about the shape is assumed; only a string `message` is read.
   const value = error as { message?: unknown } | undefined
   return typeof value?.message === "string" ? value.message : "unknown error"
 }

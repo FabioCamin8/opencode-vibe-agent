@@ -37,6 +37,19 @@ export interface CatalogModel {
   readonly vision?: boolean
 }
 
+/**
+ * A catalogue entry while it is being built. Its readers get `CatalogModel`, where every
+ * field is readonly; here the two optional answers are added after the fact, so an
+ * absent one stays absent instead of being written as `undefined`.
+ */
+interface CatalogEntry {
+  readonly id: string
+  readonly name: string
+  readonly thinking: string[]
+  context?: number
+  vision?: boolean
+}
+
 /** What one discovery child established: the models, and what a prompt may carry. */
 export interface Discovery {
   readonly models: ReadonlyArray<CatalogModel>
@@ -147,8 +160,8 @@ const OWNER = Symbol("vibe-agent.discovery")
 async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
   const client = AcpClient.start({
     binary: input.binary,
-    ...(input.args ? { args: input.args } : {}),
-    ...(input.seam ? { seam: input.seam } : {}),
+    args: input.args,
+    seam: input.seam,
     cwd,
     env: input.env,
     owner: OWNER,
@@ -186,13 +199,16 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
       const name = optionValueName(current, "model", id) ?? id
       const context = input.limits?.context(id)
       const vision = input.limits?.vision(id)
-      catalog.push({
+      // An absent window or image answer stays absent, so `context` is only there when
+      // the catalogue established it.
+      const entry: CatalogEntry = {
         id,
         name,
         thinking: selectValues(current, levelId(current)),
-        ...(context === undefined ? {} : { context }),
-        ...(vision === undefined ? {} : { vision }),
-      })
+      }
+      if (context !== undefined) entry.context = context
+      if (vision !== undefined) entry.vision = vision
+      catalog.push(entry)
     }
     // The catalogue leaves only through the close below: a `throw` in the `finally`
     // overrides this return, so an unproven teardown can never hand one back.

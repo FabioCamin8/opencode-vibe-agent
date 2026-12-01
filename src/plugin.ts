@@ -127,7 +127,7 @@ export default Plugin.define({
       const hostTools =
         bridge === undefined ? undefined : decision.mode === "allow" ? [...decision.tools] : []
       const sessions = new Sessions({
-        launcher: { binary, ...(args ? { args } : {}), env },
+        launcher: { binary, args, env },
         store,
         // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content)
         // on stderr, which OpenCode's server log captures.

@@ -26,7 +26,7 @@ export function startupToast(
   // SAFETY: the TUI hands the plugin its own `options`; this reads one field of it.
   const raw = (options as { binary?: unknown } | undefined)?.binary
   const binary = typeof raw === "string" && raw.length > 0 ? raw : undefined
-  const resolved = resolveRuntime({ ...locate, ...(binary === undefined ? {} : { binary }) })
+  const resolved = resolveRuntime(binary === undefined ? locate : { ...locate, binary })
   if (resolved.runtime !== undefined) return undefined
   return {
     title: "Vibe Agent",

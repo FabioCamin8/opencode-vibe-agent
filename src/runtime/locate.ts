@@ -200,5 +200,5 @@ export function resolveRuntime(
         "`binary` at a newer install.",
     }
   }
-  return { runtime: { binary, ...(version === undefined ? {} : { version }) } }
+  return { runtime: version === undefined ? { binary } : { binary, version } }
 }
