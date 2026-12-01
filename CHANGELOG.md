@@ -62,6 +62,11 @@ All notable changes to this project are documented here. The format follows
   injected after the first finish, a stream shape the host is not promised to consume; once the first park resolves, a
   later call in the same turn is parked and served normally.
 
+- Discovery scratch directories no longer pile up in the OS temp directory. They live under `opencode-vibe-agent/`,
+  and each activation sweeps entries older than 30 minutes. A parent that is a link or belongs to another user is
+  neither entered nor swept. The test suite runs inside one temp root that removes itself, including after a killed
+  run.
+
 ### Deferred to 0.3.0
 
 - The steer change: a message typed while a bridged call runs is delivered, but not folded into the running turn.
