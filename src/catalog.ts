@@ -15,7 +15,7 @@
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { AcpClient, type ConfigOption } from "./acp/client.ts"
+import { AcpClient, levelId, type ConfigOption } from "./acp/client.ts"
 import type { Limits } from "./model/limits.ts"
 import type { SpawnSeam, Teardown } from "./runtime/process.ts"
 
@@ -183,7 +183,7 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
       catalog.push({
         id,
         name,
-        thinking: selectValues(current, "thinking"),
+        thinking: selectValues(current, levelId(current)),
         ...(context === undefined ? {} : { context }),
         ...(vision === undefined ? {} : { vision }),
       })

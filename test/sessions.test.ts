@@ -1157,6 +1157,22 @@ describe("session control", () => {
     await h.dispose()
   })
 
+  test("the level selector is found by its thought_level category, not by its id", async () => {
+    // Vibe 3.2.0 advertises the selector with `category: "thought_level"`. A build that
+    // keys on the id alone writes an option Vibe does not have and refuses the turn.
+    const h = harness({
+      models: [{ id: "test-model", name: "Test", thinking: ["low", "high"] }],
+      levelId: "reasoning_effort",
+      turns: [[{ text: "a" }]],
+    })
+    await driveTurn(h.sessions, { prompt: userPrompt("one"), thinking: "high" })
+    expect(selections(h)).toEqual(["model:test-model", "reasoning_effort:high", "mode:ask"])
+    // Confirmed, not assumed: the turn ran only after Vibe echoed the value back.
+    expect(writes(h, "reasoning_effort")).toEqual(["high"])
+    expect(h.prompts()).toHaveLength(1)
+    await h.dispose()
+  })
+
   test("a matching thinking level is written for the model the session runs", async () => {
     const h = harness({
       models: [{ id: "test-model", name: "Test", thinking: ["low", "high"] }],

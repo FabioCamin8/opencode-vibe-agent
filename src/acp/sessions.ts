@@ -30,6 +30,7 @@ import { sanitize } from "../redact.ts"
 import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import {
   AcpClient,
+  levelId,
   type ConfigOption,
   type PermissionAnswer,
   type PermissionRequest,
@@ -1384,7 +1385,7 @@ export class Sessions {
           entry,
           live,
           current,
-          "thinking",
+          levelId(current),
           input.thinking,
           pinned?.model === input.model && pinned.thinking === input.thinking,
         )
@@ -1431,7 +1432,7 @@ export class Sessions {
       ["model", input.model],
       ["mode", parseMode(input.mode)],
     ]
-    if (input.thinking !== undefined) wanted.push(["thinking", input.thinking])
+    if (input.thinking !== undefined) wanted.push([levelId(options), input.thinking])
     for (const [configId, value] of wanted) {
       const effective = option(options, configId)?.currentValue
       if (effective === value) continue
@@ -1483,6 +1484,7 @@ export class Sessions {
           "so the request is refused rather than run on a setting the user did not choose.",
       )
     }
+    this.note("config.selected", { sessionID: entry.sessionID, configId, value })
     entry.options = next
     this.own(entry, configId, value, options, next)
     return next
@@ -1506,7 +1508,7 @@ export class Sessions {
       entry.pinned = { model: value }
       return
     }
-    if (configId !== "thinking") return
+    if (configId !== levelId(after)) return
     const active = option(after, "model")?.currentValue
     const previous = option(before, "model")?.currentValue
     entry.pinned =
