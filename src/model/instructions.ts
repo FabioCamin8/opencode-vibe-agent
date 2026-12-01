@@ -41,9 +41,25 @@ export function instructionSources(env: NodeJS.ProcessEnv, cwd?: string): Instru
   const configHome = env.XDG_CONFIG_HOME || join(home, ".config")
   return {
     cwd,
-    vibeHome: env.VIBE_HOME || join(home, ".vibe"),
+    vibeHome: resolveVibeHome(env.VIBE_HOME, cwd),
     opencodeConfig: join(configHome, "opencode"),
   }
+}
+
+/**
+ * Vibe's home, resolved the way Vibe resolves it: `Path(vibe_home).expanduser().resolve()`
+ * (vibe/utils/vibe_home.py:15-19). A leading `~` is this user's home, and a relative value
+ * is resolved against the process's own directory — the session directory, which is the cwd
+ * this plugin spawns the child in — not against whichever directory the plugin was started
+ * from. Comparing an unexpanded home would keep the user doc, the fail-safe direction, at
+ * the price of saying everything twice.
+ */
+function resolveVibeHome(raw: string | undefined, cwd: string): string {
+  if (raw === undefined || raw.length === 0) return join(homedir(), ".vibe")
+  const home = homedir()
+  const expanded =
+    raw === "~" ? home : raw.startsWith("~/") || raw.startsWith("~\\") ? join(home, raw.slice(2)) : raw
+  return resolve(cwd, expanded)
 }
 
 /** Whether `path` sits at or under `directory`, compared on absolute paths. */
@@ -112,8 +128,6 @@ export function stripLoadedInstructions(text: string, sources: InstructionSource
     }
     changed = true
     index = end
-    // One dropped block leaves one separator behind; drop exactly that one.
-    if (lines[index] === "") index += 1
   }
   return changed ? kept.join("\n").trim() : text
 }

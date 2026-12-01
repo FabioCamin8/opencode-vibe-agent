@@ -5,7 +5,7 @@
 
 import { describe, expect, test } from "bun:test"
 import { homedir, tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { instructionSources, stripLoadedInstructions } from "../src/model/instructions.ts"
 import { transcript } from "../src/model/prompt.ts"
@@ -107,6 +107,27 @@ describe("instruction de-duplication", () => {
     expect(stripped).toContain("FOLLOWED-BY-TEXT")
   })
 
+  test("a header-shaped line after a blank line still cuts, and the text behind it goes too", () => {
+    // The accepted cost of ruling 3. A header counts at line 0 or directly after an empty
+    // line, because that is the only shape OpenCode writes — which also means a kept block
+    // that quotes the format after a blank line cannot be told apart from a real block. The
+    // text after the quoted header is dropped with it. Both directions are wrong for
+    // somebody, and dropping instructions the model would have read is the side this
+    // chooses, once, here, so a later reader does not "fix" the range arithmetic.
+    const quoted = block(join(tmpdir(), "notes", "CLAUDE.md"), [
+      "When you write instruction files, use this shape:",
+      "",
+      `Instructions from: ${join(CWD, "AGENTS.md")}`,
+      "AFTER-THE-QUOTE",
+    ].join("\n"))
+    const text = system(quoted, block(join(tmpdir(), "shared", "AGENTS.md"), "NEIGHBOUR"))
+    const stripped = stripLoadedInstructions(text, SOURCES)
+    expect(stripped.startsWith("You are OpenCode, an agent.")).toBe(true)
+    expect(stripped).toContain("When you write instruction files, use this shape:")
+    expect(stripped).not.toContain("AFTER-THE-QUOTE")
+    expect(stripped).toContain("NEIGHBOUR")
+  })
+
   test("a system message that strips to nothing is not forwarded at all", () => {
     // Nothing but the block, so the strip leaves no text to forward.
     const prompt: LanguageModelV3Prompt = [
@@ -119,6 +140,28 @@ describe("instruction de-duplication", () => {
     expect(rendered.users).toHaveLength(1)
   })
 
+  test("a system message that was empty to begin with is forwarded, as 0.1.1 rendered it", () => {
+    // Nothing was stripped from these, so nothing may vanish: the drop is for the message
+    // that held nothing but the blocks Vibe already has, not for an empty one.
+    const empty: LanguageModelV3Prompt = [
+      { role: "system", content: "" },
+      { role: "user", content: [{ type: "text", text: "hello" }] },
+    ]
+    // Byte for byte what 0.1.1 rendered for it: the tag, an empty body, the tag.
+    const rendered = transcript(empty, SOURCES)
+    expect(rendered.seed).toContain("<opencode-system>\n\n</opencode-system>")
+    expect(rendered.users).toHaveLength(1)
+    // A whitespace-only message was forwarded before this change and still is.
+    const blank = transcript(
+      [
+        { role: "system", content: "   " },
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+      ],
+      SOURCES,
+    )
+    expect(blank.seed).toContain("<opencode-system>")
+  })
+
   test("without sources nothing is stripped, so the 0.1.1 render is unchanged", () => {
     const text = system(block(join(CWD, "AGENTS.md"), "PROJECT RULES"))
     const prompt: LanguageModelV3Prompt = [
@@ -128,11 +171,29 @@ describe("instruction de-duplication", () => {
     expect(transcript(prompt).seed).toContain("PROJECT RULES")
   })
 
+  test("a `~` or relative VIBE_HOME names the user doc Vibe resolves", () => {
+    // Vibe resolves its home with `Path(vibe_home).expanduser().resolve()`
+    // (vibe/utils/vibe_home.py:15-19): `~` is this user's home, and a relative value is
+    // resolved against the directory Vibe runs in, which is the session directory this
+    // plugin spawns the child in. Compared unexpanded, the user doc would be forwarded a
+    // second time — the fail-safe direction, at the cost of saying everything twice.
+    const tilde = instructionSources({ VIBE_HOME: "~/.vibe-other" }, CWD)!
+    expect(tilde.vibeHome).toBe(resolve(homedir(), ".vibe-other"))
+    expect(stripLoadedInstructions(block(join(tilde.vibeHome, "AGENTS.md"), "USER DOC"), tilde)).toBe("")
+    const relative = instructionSources({ VIBE_HOME: "local-vibe" }, CWD)!
+    expect(relative.vibeHome).toBe(resolve(CWD, "local-vibe"))
+    expect(stripLoadedInstructions(block(join(relative.vibeHome, "AGENTS.md"), "USER DOC"), relative)).toBe("")
+    // A bare `~` is the home itself, and an empty value is unset, as Vibe reads it.
+    expect(instructionSources({ VIBE_HOME: "~" }, CWD)!.vibeHome).toBe(resolve(homedir()))
+    expect(instructionSources({ VIBE_HOME: "" }, CWD)!.vibeHome).toBe(join(homedir(), ".vibe"))
+  })
+
   test("the sources are built from the child's own environment", () => {
-    const built = instructionSources({ VIBE_HOME: "C:/custom-vibe", XDG_CONFIG_HOME: "C:/xdg" }, CWD)
+    const custom = join(tmpdir(), "custom-vibe")
+    const built = instructionSources({ VIBE_HOME: custom, XDG_CONFIG_HOME: "C:/xdg" }, CWD)
     expect(built).toEqual({
       cwd: CWD,
-      vibeHome: "C:/custom-vibe",
+      vibeHome: custom,
       opencodeConfig: join("C:/xdg", "opencode"),
     })
     // No cwd is no session to compare against: nothing is stripped.

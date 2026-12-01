@@ -189,8 +189,10 @@ export function transcript(prompt: LanguageModelV3Prompt, sources?: InstructionS
     if (message.role === "system") {
       const text = typeof message.content === "string" ? message.content : textOf(message.content).join("\n")
       const forwarded = sources === undefined ? text : stripLoadedInstructions(text, sources)
-      // Everything Vibe already holds: there is nothing left to say.
-      if (forwarded.length === 0) continue
+      // Everything Vibe already holds: there is nothing left to say. A system message that
+      // was empty to begin with is still forwarded, exactly as 0.1.1 rendered it — nothing
+      // was stripped from it, so nothing about it is this module's to drop.
+      if (forwarded.length === 0 && text.length !== 0) continue
       blocks.push([SYSTEM_OPEN, forwarded, SYSTEM_CLOSE].join("\n"))
       continue
     }
