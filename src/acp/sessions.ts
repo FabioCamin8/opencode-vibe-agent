@@ -805,12 +805,24 @@ export class Sessions {
     const record = value as Record<string, unknown>
     if (typeof record.vibeSessionId !== "string" || record.vibeSessionId.length === 0) return
     if (isStringArray(record.wakes) && record.wakes.length > 0) entry.wakes = [...record.wakes]
+    // An id the row already commits was delivered, so it is never pending: the `context`
+    // hook publishes from the pending set alone, and a published-but-committed id makes
+    // the admission gate refuse every later request that still carries it. The
+    // subtraction also clears an id enqueued before this row was read — the hook runs
+    // before `turn()`, so an enqueue can fill the set ahead of this guard.
+    const committed = new Set(entry.wakes ?? [])
+    const enqueued = this.pendingWakes.get(entry.sessionID)
+    if (enqueued !== undefined) {
+      for (const id of committed) enqueued.delete(id)
+    }
     // Ids enqueued but not yet carried by any request (§3.9). Restored before the
     // in-flight branch, because a row can hold both: a wake that arrived while a
     // request was already in flight is still pending after that request settles.
     if (isStringArray(record.pending) && record.pending.length > 0) {
-      const set = this.pendingWakes.get(entry.sessionID) ?? new Set<string>()
-      for (const id of record.pending) set.add(id)
+      const set = enqueued ?? new Set<string>()
+      for (const id of record.pending) {
+        if (!committed.has(id)) set.add(id)
+      }
       this.pendingWakes.set(entry.sessionID, set)
     }
     if (isSeen(record.inflight)) {
@@ -1143,7 +1155,9 @@ export class Sessions {
       const delivering = seenOf(plan.keys)
       live.seen = delivering
       live.messages = entry.messages === undefined ? undefined : entry.messages + 1
-      // Exactly what `mark` writes, so the in-memory reading and the durable one agree.
+      // The in-flight marker exactly as `mark` writes it into the row, so the in-memory
+      // reading and the durable one agree. `pending` is not part of it: that set lives in
+      // `pendingWakes`, and `mark` writes the row's copy from there.
       live.marker = {
         inflight: {
           ...delivering,
@@ -2180,6 +2194,12 @@ export class Sessions {
       | undefined
     if (typeof record?.sessionID !== "string" || typeof record.inboxID !== "string") return
     if (record.item?.type !== "synthetic" || record.item.payload?.metadata?.source !== "subagent") return
+    // An id the ledger already commits was delivered: publishing it again would refuse
+    // every later request that still carries it (§3.9). Before `restore` has read the
+    // row this reading is empty; `restore` subtracts the row's committed ids from the
+    // set for that case.
+    const committed = this.entries.get(record.sessionID)?.wakes
+    if (committed !== undefined && committed.includes(record.inboxID)) return
     const set = this.pendingWakes.get(record.sessionID) ?? new Set<string>()
     set.add(record.inboxID)
     this.pendingWakes.set(record.sessionID, set)

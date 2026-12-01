@@ -1693,6 +1693,45 @@ describe("reconciling a stranded marker", () => {
     expect(other.prompts()).toEqual([])
     await other.dispose()
   })
+
+  test("a marker that carried a wake commits it on a proven recovery, and leaves nothing pending", async () => {
+    const storage = new MemoryStorage()
+    const users = transcript(conversation("one", "two")).users
+    const marked = conversation("one", "two")
+    // The row `mark` leaves when the host dies before the prompt was accepted: the id
+    // that request carried travels inside the marker, and is still pending because no
+    // acceptance has removed it yet.
+    storage.values.set(STORAGE_SESSION + "session-1", {
+      vibeSessionId: FIRST,
+      seen: seenOf(marked, 1),
+      messages: 1,
+      pending: ["msg_p"],
+      inflight: { ...seenOf(marked, 2), wakes: ["msg_p"], messages: 1 },
+    })
+    // The reopened session holds both user messages, so the marker's payload is proven.
+    const replayed = [
+      { accept: transcript(conversation("one")).seed, messageId: "u1" },
+      { accept: followUp(users.slice(1, 2)), messageId: "u2" },
+    ]
+    const h = harness({ load: { replay: replayed }, turns: [[{ text: "third" }]] }, { hostTools: [], storage })
+
+    const third = await h.settle({ prompt: conversation("one", "two", "three") })
+    expect(third.error).toBeUndefined()
+    expect(h.prompts()).toHaveLength(1)
+    // The recovered marker committed the id it carried, and the settled row says so in
+    // one place only: the ledger. Nothing is left pending.
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toEqual({
+      vibeSessionId: FIRST,
+      seen: { count: 3, hash: expect.any(String) },
+      messages: 3,
+      wakes: ["msg_p"],
+    })
+    // Committed for good: the same id offered again is refused, not delivered twice.
+    const again = await h.settle({ prompt: conversation("one", "two", "three", "again"), wakes: ["msg_p"] })
+    expect(String(again.error)).toContain("already delivered")
+    expect(h.prompts()).toHaveLength(1)
+    await h.dispose()
+  })
 })
 
 describe("generation routing", () => {
