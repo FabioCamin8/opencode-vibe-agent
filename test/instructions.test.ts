@@ -44,14 +44,38 @@ describe("instruction de-duplication", () => {
     expect(stripped.startsWith("You are OpenCode, an agent.")).toBe(true)
   })
 
-  test("the user doc, a nested file and one above the session cwd are all dropped", () => {
+  test("the user doc is dropped: the one AGENTS.md Vibe reads outside the tree", () => {
+    const text = system(block(join(SOURCES.vibeHome, "AGENTS.md"), "USER DOC"))
+    expect(stripLoadedInstructions(text, SOURCES)).toBe("You are OpenCode, an agent.")
+  })
+
+  test("an ancestor's AGENTS.md is kept, because Vibe reads one only when it is trusted", () => {
+    // Vibe walks from the project root up to `find_trust_root(root) or root`
+    // (_harness_manager.py:335-351): a parent file is read only when an explicitly trusted
+    // ancestor exists in Vibe's own trust store, which this plugin cannot see. Forwarding a
+    // duplicate costs tokens; dropping a file Vibe never read changes behaviour.
     const text = system(
-      block(join(SOURCES.vibeHome, "AGENTS.md"), "USER DOC"),
+      block(join(CWD, "AGENTS.md"), "PROJECT RULES"),
       block(join(tmpdir(), "vibe-project", "AGENTS.md"), "ABOVE CWD"),
-      block(join(CWD, "packages", "api", "AGENTS.md"), "NESTED"),
     )
     const stripped = stripLoadedInstructions(text, SOURCES)
-    expect(stripped).toBe("You are OpenCode, an agent.")
+    expect(stripped).not.toContain("PROJECT RULES")
+    expect(stripped).toContain("ABOVE CWD")
+  })
+
+  test("a subdirectory AGENTS.md is kept, because Vibe injects those on a read, not at start", () => {
+    const text = system(block(join(CWD, "packages", "api", "AGENTS.md"), "NESTED"))
+    expect(stripLoadedInstructions(text, SOURCES)).toBe(text)
+  })
+
+  test("another AGENTS.md under VIBE_HOME is kept: only the home's own file is the user doc", () => {
+    const text = system(
+      block(join(SOURCES.vibeHome, "skills", "AGENTS.md"), "VIBE SKILLS"),
+      block(join(SOURCES.vibeHome, "AGENTS.md"), "USER DOC"),
+    )
+    const stripped = stripLoadedInstructions(text, SOURCES)
+    expect(stripped).not.toContain("USER DOC")
+    expect(stripped).toContain("VIBE SKILLS")
   })
 
   test("a prompt with no header, or a header that is not an absolute path, is unchanged", () => {

@@ -1,24 +1,36 @@
-// Which of OpenCode's instruction files Vibe already holds (ARCHITECTURE §3.2).
+// Which of OpenCode's instruction files Vibe is certain to load (ARCHITECTURE §3.2).
 //
 // OpenCode renders each instruction file into the system prompt as an
-// `Instructions from: <path>` block; Vibe loads the same AGENTS.md files itself and
-// composes them into its own system prompt, so forwarding every block says everything
-// twice. Only the files Vibe loads are dropped. Anything this module does not
-// recognise is forwarded unchanged: a duplicate costs tokens, a wrongly dropped
-// instruction costs the model the rules it was given.
+// `Instructions from: <path>` block; Vibe loads AGENTS.md itself and composes it into its
+// own system prompt, so forwarding every block says everything twice. Only the files Vibe
+// is certain to have read are dropped, and there are exactly two:
+//
+//   - `<cwd>/AGENTS.md`, the session directory's own file;
+//   - `<VIBE_HOME>/AGENTS.md` (`VIBE_HOME`, else `~/.vibe`), the user doc.
+//
+// An ancestor of cwd is not certain. Vibe walks from the project root up to
+// `find_trust_root(root) or root` (vibe/core/config/harness_files/_harness_manager.py:
+// 335-351, vibe/core/trusted_folders.py:408), so a parent's file is read only when an
+// explicitly trusted ancestor exists in Vibe's own trust store — state this plugin cannot
+// see. A subdirectory's file is read too, but lazily, when the model reads a file beneath
+// it (vibe/app_server/_agents_md_hooks.py), not when the session starts. Both are forwarded
+// unchanged, and so is anything this module does not recognise: a relative path, a header
+// with no path, text with no header at all. A duplicate costs tokens; a wrongly dropped
+// instruction changes behaviour, so the doubt goes to the model.
 
 import { homedir } from "node:os"
 import { basename, isAbsolute, join, relative, resolve } from "node:path"
 
 const HEADER = "Instructions from: "
-const AGENTS = "agents.md"
+const AGENTS = "AGENTS.md"
+const WINDOWS = process.platform === "win32"
 
 export interface InstructionSources {
-  /** The session directory: Vibe loads the AGENTS.md files of this tree, and of its parents. */
+  /** The session directory: Vibe loads exactly `AGENTS.md` here, never above or below it. */
   readonly cwd: string
-  /** Vibe's own home (`VIBE_HOME`, else `~/.vibe`): it loads `<vibeHome>/AGENTS.md`. */
+  /** Vibe's own home (`VIBE_HOME`, else `~/.vibe`): it loads exactly `AGENTS.md` here. */
   readonly vibeHome: string
-  /** OpenCode's config home, whose `AGENTS.md` Vibe never loads. */
+  /** OpenCode's config home, whose `AGENTS.md` is never the user doc. */
   readonly opencodeConfig: string
 }
 
@@ -40,25 +52,27 @@ function within(directory: string, path: string): boolean {
   return step.length === 0 || (!step.startsWith("..") && !isAbsolute(step))
 }
 
-/** Whether `directory` sits under `path`'s directory: the trust root may be above cwd. */
-function above(path: string, directory: string): boolean {
-  const parent = resolve(path, "..")
-  return within(parent, directory)
+/**
+ * Whether `path` is exactly `directory`'s own `AGENTS.md`, compared the way its filesystem
+ * compares names: Windows resolves either spelling to the same file, POSIX does not.
+ */
+function ownAgents(directory: string, path: string): boolean {
+  const own = resolve(directory, AGENTS)
+  const other = resolve(path)
+  return WINDOWS ? own.toLowerCase() === other.toLowerCase() : own === other
 }
 
 /**
- * Whether Vibe 3.2.0 reads this file itself (vibe/core/config/harness_files/
- * _harness_manager.py:274-282,335-352 and vibe/app_server/_agents_md_hooks.py:79).
+ * Whether Vibe 3.2.0 is certain to read this file itself: the session directory's own
+ * `AGENTS.md`, and the user doc at `<VIBE_HOME>/AGENTS.md` (vibe/core/config/harness_files/
+ * _harness_manager.py:272-282, vibe/core/trusted_folders.py:408).
  */
 function loadedByVibe(path: string, sources: InstructionSources): boolean {
-  if (basename(path).toLowerCase() !== AGENTS) return false
-  // OpenCode's own config home is Vibe's never: it reads <VIBE_HOME>, not ~/.config.
+  if (basename(path).toLowerCase() !== AGENTS.toLowerCase()) return false
+  // OpenCode's own config home is Vibe's never: it reads <VIBE_HOME>, not ~/.config. Kept
+  // even when a session happens to run there, which is the fail-safe side of the trade.
   if (within(sources.opencodeConfig, path)) return false
-  return (
-    within(sources.cwd, path) ||
-    above(path, sources.cwd) ||
-    within(sources.vibeHome, path)
-  )
+  return ownAgents(sources.cwd, path) || ownAgents(sources.vibeHome, path)
 }
 
 /**
@@ -72,7 +86,7 @@ function startsBlock(lines: ReadonlyArray<string>, index: number): boolean {
 }
 
 /**
- * Drops the `Instructions from:` blocks whose file Vibe already holds. Returns the
+ * Drops the `Instructions from:` blocks whose file Vibe is certain to hold. Returns the
  * input unchanged when there is nothing to drop or the layout is not the one OpenCode
  * writes, so a caller can forward the result unconditionally.
  */

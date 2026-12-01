@@ -286,9 +286,10 @@ describe("A6 persistence", () => {
       ],
     })
     const sent = h.prompts()[0]!
-    // Both AGENTS.md files are Vibe's own — the session directory and the one above it.
+    // The session directory's own AGENTS.md is Vibe's, so it goes.
     expect(sent).not.toContain("UNIQUE-PROJECT-MARKER")
-    expect(sent).not.toContain("UNIQUE-ABOVE-MARKER")
+    // The one above it is not certainly Vibe's — that needs a trusted ancestor — so it stays.
+    expect(sent).toContain("UNIQUE-ABOVE-MARKER")
     // The CLAUDE.md is not, so it stays.
     expect(sent).toContain("UNIQUE-CLAUDE-MARKER")
     await h.dispose()
