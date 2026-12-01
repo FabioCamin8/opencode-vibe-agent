@@ -24,8 +24,6 @@ this file is wrong and should be fixed in the same commit.
 | `scripts/` | release tooling, never shipped in the package |
 | `tools/acceptance/` | opt-in live runs against a real OpenCode and Vibe |
 | `tools/oxlint/anti-slop/` | vendored Oxlint plugin; `UPSTREAM.md` records its provenance |
-| `docs/research/` | live-run measurements and what each one paid for |
-| `docs/superpowers/plans/` | the executable plan for the release in flight |
 
 How those parts are allowed to interact is in ARCHITECTURE.md. Read the relevant section before changing behaviour it
 describes, and cite it as `ARCHITECTURE §x.y` in comments the way the existing code does.
