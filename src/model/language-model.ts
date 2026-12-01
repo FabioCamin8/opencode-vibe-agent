@@ -20,6 +20,7 @@ import type {
 import {
   AGENT_HEADER,
   KIND_HEADER,
+  PLACEHOLDER_TEXT,
   PROVIDER_ID,
   ROUTE_HEADER,
   SESSION_HEADER,
@@ -27,6 +28,7 @@ import {
   WAKE_CHANNEL,
   parseKind,
   parseMode,
+  type PlaceholderID,
 } from "../config.ts"
 import type { BridgeTool } from "../acp/bridge.ts"
 import type { RunInput, Sessions } from "../acp/sessions.ts"
@@ -58,6 +60,10 @@ export class VibeLanguageModel implements LanguageModelV3 {
   }
 
   async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
+    // A resolution failure still registers a model, so a user can select something and
+    // read the fix in both surfaces (D8). Nothing is spawned: the answer is the command.
+    const answer = PLACEHOLDER_TEXT[this.modelId as PlaceholderID]
+    if (answer !== undefined) return { stream: placeholderAnswer(answer) }
     const abort = new AbortController()
     const signal = options.abortSignal ? AbortSignal.any([abort.signal, options.abortSignal]) : abort.signal
     const routed = route(options.headers ?? {})
@@ -175,6 +181,31 @@ function refused(message: string): ReadableStream<LanguageModelV3StreamPart> {
     start: (start) => {
       start.enqueue({ type: "error", error: new Error(message) })
       start.enqueue(finishQuietly())
+      start.close()
+    },
+  })
+}
+
+/**
+ * The answer a placeholder model streams (D8): one text block and a clean `stop`, so the
+ * host renders it as the assistant's reply in the TUI and the GUI alike. Deliberately not
+ * `refused()`: an `error` part fails the step, and a failure shows no sentence to copy.
+ */
+function placeholderAnswer(text: string): ReadableStream<LanguageModelV3StreamPart> {
+  return new ReadableStream<LanguageModelV3StreamPart>({
+    start: (start) => {
+      start.enqueue({ type: "stream-start", warnings: [] })
+      start.enqueue({ type: "text-start", id: "placeholder" })
+      start.enqueue({ type: "text-delta", id: "placeholder", delta: text })
+      start.enqueue({ type: "text-end", id: "placeholder" })
+      start.enqueue({
+        type: "finish",
+        finishReason: { unified: "stop", raw: "stop" },
+        usage: {
+          inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+          outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+        },
+      })
       start.close()
     },
   })
