@@ -107,6 +107,17 @@ Four, each named with its mitigation in `docs/ARCHITECTURE.md` §6: the `context
 them are exercised end to end by the live runs above; the other two are the ones to watch if a host upgrade breaks
 wakes.
 
+## The wake arrives on a turn boundary, not inside one
+
+A wake is a new framed prompt for the same Vibe session, so it cannot land while the delegating turn is still
+open. Observed live on 2026-12-01, first run where the child was itself a Vibe agent: the parent called the bridged
+`subagent`, the child (agent `general`, `vibe-agent/deepseek-v4-1-flash-1017`) ran four `bash` calls and answered
+`(a) D:\worktrees\…\t3-fd46c5dc… (b) feat/host-tool-bridge (c) 2`, the child's `turn.ended` was `fenced:false`, and
+`wake.enqueued` fired — but the parent had blocked in an in-process wait for the result, so its turn never ended and
+the wake stayed queued. A model that waits inside the turn cannot be woken by the host; only ending the turn lets the
+wake in. That is the design (§3.9), not a defect, but it is the failure mode to expect when a parent agent is told to
+sit and wait.
+
 ## Open product questions
 
 1. The steer compromise: a continuation that also carries a promoted user message resolves the park and sends that
