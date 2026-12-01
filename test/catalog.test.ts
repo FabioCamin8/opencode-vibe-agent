@@ -8,7 +8,7 @@ import { describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
-import { DiscoveryRefused, discover, type CatalogModel } from "../src/catalog.ts"
+import { DiscoveryRefused, discover } from "../src/catalog.ts"
 import { ContainmentError, stopAll } from "../src/runtime/process.ts"
 import { AGENT } from "./lib/harness.ts"
 
