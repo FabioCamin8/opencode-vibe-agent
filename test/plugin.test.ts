@@ -24,6 +24,7 @@ import {
   modelRequest,
   sessionDirectory,
   vetRetry,
+  wireBridge,
   type ModelRequestEvent,
 } from "../src/plugin.ts"
 import { VibeLanguageModel, providerOptions } from "../src/model/language-model.ts"
@@ -363,5 +364,33 @@ describe("a failed discovery reports itself", () => {
 
   test("a value that is not an error is still reported", () => {
     expect(discoveryFailureLine("the child refused", false)).toContain("the child refused")
+  })
+})
+
+describe("the host-tool wiring", () => {
+  const SCRIPT = "C:/plugin/src/bridge.mjs"
+
+  test("a default-on option with no runtime disables the bridge and logs it", () => {
+    const wiring = wireBridge({ mode: "default" }, undefined, SCRIPT, "gen-1")
+    expect(wiring.bridge).toBeUndefined()
+    expect(wiring.disabled).toContain("hostTools.disabled")
+  })
+
+  test("the default attaches the bridge with the generation token", () => {
+    const wiring = wireBridge({ mode: "default" }, "C:/node/node.exe", SCRIPT, "gen-1")
+    expect(wiring.disabled).toBeUndefined()
+    expect(wiring.bridge).toEqual({ binary: "C:/node/node.exe", script: SCRIPT, token: "gen-1" })
+  })
+
+  test("off attaches nothing even when a runtime exists", () => {
+    const wiring = wireBridge({ mode: "off" }, "C:/node/node.exe", SCRIPT, "gen-1")
+    expect(wiring.bridge).toBeUndefined()
+    expect(wiring.disabled).toBeUndefined()
+  })
+
+  test("an explicit allowlist with no runtime is also only a disable", () => {
+    const wiring = wireBridge({ mode: "allow", tools: ["todowrite"] }, undefined, SCRIPT, "gen-1")
+    expect(wiring.bridge).toBeUndefined()
+    expect(wiring.disabled).toContain("hostTools.disabled")
   })
 })

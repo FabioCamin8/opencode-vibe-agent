@@ -18,8 +18,8 @@ import { join } from "node:path"
 
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart, LanguageModelV3ToolResultOutput } from "@ai-sdk/provider"
 
-import { AGENT_HEADER, BRIDGE_SERVER, KIND_HEADER, ROUTE_HEADER, SESSION_HEADER, STORAGE_SESSION } from "../src/config.ts"
-import { bridgeBinaryOption, hostToolsOption } from "../src/plugin.ts"
+import { AGENT_HEADER, BRIDGE_SERVER, decideHostTools, KIND_HEADER, ROUTE_HEADER, SESSION_HEADER, STORAGE_SESSION } from "../src/config.ts"
+import { bridgeBinaryOption } from "../src/plugin.ts"
 
 import { VibeLanguageModel } from "../src/model/language-model.ts"
 
@@ -110,15 +110,27 @@ function wakeBlock(round: string): string {
 }
 
 describe("the hostTools option", () => {
-  test("absent, null or empty is off; unknown names fail loudly at activation", () => {
-    expect(hostToolsOption(undefined)).toBeUndefined()
-    expect(hostToolsOption(null)).toBeUndefined()
-    expect(hostToolsOption([])).toBeUndefined()
-    expect(hostToolsOption(["subagent"])).toEqual(["subagent"])
-    expect(hostToolsOption(["subagent", "subagent"])).toEqual(["subagent"])
-    expect(() => hostToolsOption(["shell"])).toThrow(/unknown `hostTools`.*"shell"/)
-    expect(() => hostToolsOption("subagent")).toThrow(/must be an array/)
-    expect(() => hostToolsOption([42])).toThrow(/non-empty string/)
+  test("absent is the default, null and an empty array are off", () => {
+    expect(decideHostTools(undefined)).toEqual({ mode: "default" })
+    expect(decideHostTools(null)).toEqual({ mode: "off" })
+    expect(decideHostTools([])).toEqual({ mode: "off" })
+  })
+
+  test("an explicit array is a deduped allowlist", () => {
+    expect(decideHostTools(["subagent"])).toEqual({ mode: "allow", tools: ["subagent"] })
+    expect(decideHostTools(["subagent", "subagent"])).toEqual({ mode: "allow", tools: ["subagent"] })
+    expect(decideHostTools(["todowrite"])).toEqual({ mode: "allow", tools: ["todowrite"] })
+  })
+
+  test("a native duplicate can never be bridged, so naming one fails activation", () => {
+    expect(() => decideHostTools(["bash"])).toThrow(/never bridged/)
+    expect(() => decideHostTools(["subagent", "task"])).toThrow(/never bridged/)
+  })
+
+  test("a value that is not an array is refused", () => {
+    expect(() => decideHostTools("subagent")).toThrow(/must be an array/)
+    expect(() => decideHostTools([""])).toThrow(/non-empty string/)
+    expect(() => decideHostTools([7])).toThrow(/non-empty string/)
   })
 })
 

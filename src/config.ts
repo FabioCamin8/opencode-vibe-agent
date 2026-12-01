@@ -82,16 +82,73 @@ export const STORAGE_CATALOG = "models"
 export const STORAGE_SESSION = "session/"
 
 /**
- * The OpenCode native tools this build can bridge into a Vibe-hosted session
- * (ARCHITECTURE §4.6). The list is closed: a `hostTools` entry that is not in it
- * fails activation loudly instead of being silently dropped, because a typo
- * would otherwise narrow the exposure without anybody noticing. `subagent` is
- * the only entry whose native execution is guaranteed to return inside Vibe's
- * fixed 60 s MCP call bound: it delegates and returns immediately, so the
- * background child's result arrives later as a wake, not inside the call.
+ * The tool set the `hostTools` default mode serves (ARCHITECTURE §4.6): what 0.1.1
+ * shipped, and what a defaulted option stays equal to until the advertised set comes
+ * from the host instead. `subagent` is the only entry whose native execution is
+ * guaranteed to return inside Vibe's fixed 60 s MCP call bound: it delegates and
+ * returns immediately, so the background child's result arrives later as a wake, not
+ * inside the call.
  */
 export const HOST_TOOLS = ["subagent"] as const
 export type HostTool = (typeof HOST_TOOLS)[number]
+
+/**
+ * OpenCode tools Vibe already has a native equivalent for, so bridging them would
+ * only give the model two ways to do one thing. Closed on purpose: this is the one
+ * list that decides what can never be advertised, and OpenCode's `task` is in it
+ * because delegation is exposed as the bridged `subagent` instead.
+ */
+export const NATIVE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "bash",
+  "read",
+  "write",
+  "edit",
+  "patch",
+  "multiedit",
+  "apply_patch",
+  "grep",
+  "glob",
+  "list",
+  "webfetch",
+  "websearch",
+  "task",
+])
+
+/**
+ * What a `hostTools` option means (ARCHITECTURE §4.6): absent is the default, which
+ * is on; `null` and `[]` are the explicit off switch; an array is an allowlist. A
+ * name that Vibe already has natively can never be bridged, so naming one is a
+ * configuration error and fails activation — a narrowing typo cannot be detected any
+ * more now that the tool set comes from the host, and that is documented.
+ */
+export type HostToolsDecision =
+  | { readonly mode: "default" }
+  | { readonly mode: "off" }
+  | { readonly mode: "allow"; readonly tools: readonly string[] }
+
+export function decideHostTools(value: unknown): HostToolsDecision {
+  if (value === undefined) return { mode: "default" }
+  if (value === null) return { mode: "off" }
+  if (!Array.isArray(value)) {
+    throw new Error("vibe-agent: the `hostTools` plugin option must be an array of host tool names")
+  }
+  const tools: string[] = []
+  for (const entry of value) {
+    if (typeof entry !== "string" || entry.length === 0) {
+      throw new Error(`vibe-agent: every entry of \`hostTools\` must be a non-empty string, got ${JSON.stringify(entry)}`)
+    }
+    if (!tools.includes(entry)) tools.push(entry)
+  }
+  if (tools.length === 0) return { mode: "off" }
+  const native = tools.filter((tool) => NATIVE_TOOL_NAMES.has(tool))
+  if (native.length > 0) {
+    throw new Error(
+      `vibe-agent: ${native.map((tool) => JSON.stringify(tool)).join(", ")} in \`hostTools\` is never bridged: ` +
+        "Vibe already has a native tool for it, and the delegation tool you may mean is `subagent`",
+    )
+  }
+  return { mode: "allow", tools }
+}
 
 /**
  * The name of the private stdio MCP server that exposes the allowlisted host
