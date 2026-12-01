@@ -55,10 +55,12 @@
 //                                  // an error carrying that code (default -32000)
 //   { "spawnDescendant": "pid-file" }  // start a grandchild that outlives this one
 //   { "exit": 1 }                   // die now, as a crashed runtime does
+//   { "gate": "turn-may-end" }      // hold here until the test writes that marker
+//                                     // under the state directory, then continue
 //   { "afterMs": 20 } | { "stop": "cancelled" }
 
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { isAbsolute, join } from "node:path"
 
 /** One `session/request_permission` the script asks for. */
 interface Ask {
@@ -141,7 +143,7 @@ function mcpSpawnAll(servers: unknown): void {
     }
     const mcp: McpChild = { name, child, stdin, waiting: new Map(), nextId: 1, buffer: "" }
     mcps.set(name, mcp)
-    log({ ev: "mcp-spawn", name, command, args })
+    log({ ev: "mcp-spawn", name, command, args, pid: child.pid })
     void (async () => {
       try {
         const decoder = new TextDecoder()
@@ -175,7 +177,12 @@ function mcpSpawnAll(servers: unknown): void {
         // The server died; its pending calls time out.
       }
     })()
-    void child.stderr.pipeTo(new WritableStream({ write: () => {} })).catch(() => {})
+    void (async () => {
+      const decoder = new TextDecoder()
+      for await (const chunk of child.stderr) {
+        appendFileSync(join(stateDir, `mcp-${name}.stderr.log`), decoder.decode(chunk, { stream: true }))
+      }
+    })().catch(() => {})
     void (async () => {
       try {
         await mcpRequest(mcp, "initialize", {
@@ -256,6 +263,12 @@ interface Step {
   readonly failCode?: number
   /** Start a grandchild that outlives this process, writing its pid there. */
   readonly spawnDescendant?: string
+  /**
+   * Hold the script here until the test writes that marker, resolved against the
+   * state directory. A turn must not end on a guess at how long a loaded machine
+   * needs to reach the state the next step depends on.
+   */
+  readonly gate?: string
   /** Exit with this code now, as a crashed runtime does. */
   readonly exit?: number
   readonly afterMs?: number
@@ -504,6 +517,19 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
       // The rest of the step still runs, so a script's own `afterMs` is the window
       // in which the grandchild is observably alive: a fixed sleep here would be
       // one more guess at a timing the filesystem already answered.
+    }
+    if (step.gate !== undefined) {
+      // The next step happens when the test writes the marker, not after a guess at
+      // how long a loaded machine needs to reach it. A fixed `afterMs` here races the
+      // test's own `waitFor`: the turn ends before the park it waits for exists, and
+      // the bridged call arrives at a turn that is already over.
+      const gate = isAbsolute(step.gate) ? step.gate : join(stateDir, step.gate)
+      if (!(await waitForFile(gate, 10_000))) {
+        log({ ev: "gate-timeout", gate: step.gate })
+        return "cancelled"
+      }
+      log({ ev: "gate-open", gate: step.gate })
+      continue
     }
     if (step.exit !== undefined) {
       log({ ev: "exit", code: step.exit })

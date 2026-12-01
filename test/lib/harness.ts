@@ -179,6 +179,8 @@ export interface Harness {
   childEnv(): Record<string, string | null>
   /** Binds the bridge listener, when the harness has one. */
   ready(): Promise<void>
+  /** Opens a script `gate` step: the marker the fake holds on. */
+  open(gate: string): void
   drive(options: DriveOptions): Promise<LanguageModelV3StreamPart[]>
   /** Runs one turn and returns the parts it emitted, even when the turn throws. */
   settle(options: DriveOptions): Promise<Settled>
@@ -295,6 +297,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
       return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Record<string, string | null>) : {}
     },
     ready: () => sessions.ready(),
+    open: (gate) => writeFileSync(join(dir, gate), "open", "utf8"),
     drive: async (drive) => driveTurn(sessions, { ...drive, directory: drive.directory ?? cwd }),
     settle: (drive) => settleTurn(sessions, { ...drive, directory: drive.directory ?? cwd }),
     driveLive: (drive) => {

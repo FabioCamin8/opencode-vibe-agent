@@ -140,6 +140,20 @@ async function parked(turn: { parts: Array<{ type: string; toolCallId?: string }
   return injected(turn)!.toolCallId as string
 }
 
+/**
+ * The diagnostic the plugin sent for the park it abandoned for `reason`, read from
+ * its own decision record. The child cannot be the witness here: §3.5 terminates the
+ * whole job as soon as a fence does not settle cleanly, and the bridge is a job
+ * member, so the MCP reply a failed park carries is cut off before the bridge can
+ * hand it back. The decision itself is recorded before any of that runs.
+ */
+async function abandonedWith(h: Harness, reason: string): Promise<string> {
+  const entry = await waitFor(() =>
+    h.events.find((event) => event.event === "park.abandoned" && String(event.data?.reason).includes(reason)),
+  )
+  return String(entry.data?.text ?? "")
+}
+
 /** The MCP result the fake logged for the bridged call, if any. */
 function mcpResult(
   h: Harness,
@@ -556,7 +570,10 @@ describe("a parked bridged call", () => {
             { call: { id: "c1", tool: BRIDGED_TODO, input: TODO_INPUT } },
             { permission: { id: "c1" } },
             { mcpCallAsync: { tool: "todowrite", input: TODO_INPUT } },
-            { afterMs: 300 },
+            // The turn stays open until the ask has been raised: a fixed wait here
+            // would end it first on a loaded machine, and the bridged call would
+            // reach a turn that is already over.
+            { gate: "after-the-ask" },
             { text: "done" },
           ],
         ],
@@ -564,19 +581,22 @@ describe("a parked bridged call", () => {
       { hostTools: [], cancelSettleMs: 300 },
     )
     await h.ready()
-    const turn1 = h.driveLive({ prompt: userPrompt("plan it"), tools: PASSED })
-    await parked(turn1)
-    // The park is matched by session and injected state, never by action: a tool whose
-    // native action differs from its name would otherwise wait out Vibe's MCP cap.
-    await h.sessions.permissionAsked({ sessionID: "session-1", action: "edit" })
-    await waitFor(() => (h.entries("mcp-result").length > 0 ? true : undefined))
-    const result = mcpResult(h)
-    expect(result.isError).toBe(true)
-    expect(result.content[0]!.text).toContain("todowrite")
-    // The ask's own action is what the diagnostic reports and suggests a policy for.
-    expect(result.content[0]!.text).toContain('action:"edit"')
-    await turn1.done
-    await h.dispose()
+    try {
+      const turn1 = h.driveLive({ prompt: userPrompt("plan it"), tools: PASSED })
+      await parked(turn1)
+      // The park is matched by session and injected state, never by action: a tool whose
+      // native action differs from its name would otherwise wait out Vibe's MCP cap.
+      await h.sessions.permissionAsked({ sessionID: "session-1", action: "edit" })
+      const diagnostic = await abandonedWith(h, "unattended permission ask")
+      expect(diagnostic).toContain("todowrite")
+      // The ask's own action is what the diagnostic reports and suggests a policy for.
+      expect(diagnostic).toContain('action:"edit"')
+      expect(h.sessions.parkCount).toBe(0)
+      h.open("after-the-ask")
+      await turn1.done
+    } finally {
+      await h.dispose()
+    }
   })
 
   test("a subagent call that names no agent is reported under `general`", async () => {
@@ -588,7 +608,8 @@ describe("a parked bridged call", () => {
             { call: { id: "c1", tool: BRIDGED, input } },
             { permission: { id: "c1" } },
             { mcpCallAsync: { tool: "subagent", input } },
-            { afterMs: 300 },
+            // As above: the turn must outlive the ask, not the machine's load.
+            { gate: "after-the-ask" },
             { text: "done" },
           ],
         ],
@@ -596,14 +617,18 @@ describe("a parked bridged call", () => {
       { hostTools: ["subagent"], cancelSettleMs: 300 },
     )
     await h.ready()
-    const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
-    await parked(turn1)
-    await h.sessions.permissionAsked({ sessionID: "session-1", action: "subagent" })
-    await waitFor(() => (h.entries("mcp-result").length > 0 ? true : undefined))
-    // No agent named: the resource falls back to the one OpenCode uses for a plain child.
-    expect(mcpResult(h).content[0]!.text).toContain('resource:"general"')
-    await turn1.done
-    await h.dispose()
+    try {
+      const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
+      await parked(turn1)
+      await h.sessions.permissionAsked({ sessionID: "session-1", action: "subagent" })
+      // No agent named: the resource falls back to the one OpenCode uses for a plain child.
+      expect(await abandonedWith(h, "unattended permission ask")).toContain('resource:"general"')
+      expect(h.sessions.parkCount).toBe(0)
+      h.open("after-the-ask")
+      await turn1.done
+    } finally {
+      await h.dispose()
+    }
   })
 
   test("a stale call under the bridge prefix is refused, never streamed as a native call", async () => {
@@ -671,16 +696,14 @@ describe("a parked bridged call", () => {
     await parked(turn1)
     abort.abort()
     const settled: Settled = await turn1.done
-    await waitFor(() => (h.entries("mcp-result").length > 0 ? true : undefined))
-    const result = mcpResult(h)
-    expect(result.isError).toBe(true)
-    expect(result.content[0]!.text).toContain("abandoned")
-    expect(
-      h.events.some((entry) => entry.event === "park.abandoned" && String(entry.data?.reason).includes("aborted")),
-    ).toBe(true)
-    // The step was aborted: Vibe got its session/cancel. The stream's one finish
-    // is the park's `tool-calls` — the step had already ended there for the host.
-    expect(h.entries("cancel")).toHaveLength(1)
+    // The step was aborted: the request's own signal reached the fence, and the park
+    // failed closed there. Vibe's `session/cancel` notice is deliberately not asserted:
+    // it is best effort, and §3.5 terminates the job in this very window — the bridge is
+    // a member — so the child can die before it reads what it was told.
+    expect(await abandonedWith(h, "fenced: aborted")).toContain("abandoned")
+    expect(h.sessions.parkCount).toBe(0)
+    // The stream's one finish is the park's `tool-calls` — the step had already ended
+    // there for the host.
     expect(finish(settled.parts)?.finishReason.unified).toBe("tool-calls")
     await h.dispose()
   })
@@ -693,8 +716,9 @@ describe("a parked bridged call", () => {
             { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
             { permission: { id: "c1" } },
             { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
-            // Let the park reach the plugin before the transport is closed.
-            { afterMs: 500 },
+            // The park must reach the plugin before the transport is closed, and only the
+            // test can say when that is: a fixed hold here ends the turn first under load.
+            { gate: "close-the-transport" },
             { mcpKill: true },
             { afterMs: 200 },
             { text: "done" },
@@ -706,6 +730,9 @@ describe("a parked bridged call", () => {
     await h.ready()
     const turn1 = h.driveLive({ prompt: userPrompt("go") })
     const toolCallId = await parked(turn1)
+    h.open("close-the-transport")
+    // The script really was held on the marker, so the close below happens after the park.
+    await waitFor(() => (h.entries("gate-open").length > 0 ? true : undefined))
     await waitFor(() => (h.entries("mcp-kill").length > 0 ? true : undefined))
     await waitFor(() =>
       h.events.some((entry) => entry.event === "park.abandoned" && entry.data?.reason === "client_disconnect")
@@ -739,10 +766,7 @@ describe("a parked bridged call", () => {
     await parked(turn1)
     // The native tool's assert published a pending ask; it is unattended.
     await h.sessions.permissionAsked({ sessionID: "session-1", action: "subagent", resources: ["general"] })
-    await waitFor(() => (h.entries("mcp-result").length > 0 ? true : undefined))
-    const result = mcpResult(h)
-    expect(result.isError).toBe(true)
-    const diagnostic = result.content[0]!.text
+    const diagnostic = await abandonedWith(h, "unattended permission ask")
     expect(diagnostic).toContain("subagent")
     expect(diagnostic).toContain('action:"subagent"')
     expect(diagnostic).toContain('resource:"general"')
@@ -1043,7 +1067,9 @@ describe("a parked bridged call", () => {
             { permission: { id: "c1" } },
             { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
             { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
-            { afterMs: 1_000 },
+            // The turn ends when the test says so, after the refusal was read and the
+            // continuation resolved the first park: a fixed hold races both.
+            { gate: "end-the-turn" },
             { text: "done" },
           ],
         ],
@@ -1063,10 +1089,16 @@ describe("a parked bridged call", () => {
     expect(refused.content[0]!.text).toContain("already parked")
     expect(h.sessions.parkCount).toBe(1)
     // The first park still resolves normally on its continuation.
-    await h.settle({
+    const settling = h.settle({
       prompt: continuation("go", toolCallId, { type: "text", value: "child ses_9 is working" }),
     })
+    await waitFor(() => (h.sessions.parkCount === 0 ? true : undefined))
+    h.open("end-the-turn")
+    await settling
     await turn1.done
+    // The continuation's result has to cross the bridge and the child's log after the turn
+    // ends, so it is waited for, not assumed: one result is the refusal, two the delivery.
+    await waitFor(() => (h.entries("mcp-result").length > 1 ? true : undefined))
     expect(mcpResult(h, 1).content[0]!.text).toContain("ses_9")
     expect(h.sessions.parkCount).toBe(0)
     await h.dispose()
@@ -1207,11 +1239,13 @@ describe("the provider stream hand-off", () => {
       // Red before the hand-off: the stream was welded to the whole ACP turn, so
       // it cannot complete while the park is still injected — the turn waits on
       // the park, the park on the continuation, the continuation on this very
-      // stream closing.
+      // stream closing. The budget below is only the guard that turns that hang
+      // into a failed assertion; the close itself is event-driven, and the turn
+      // cannot end while the park is outstanding.
       const closed = await Promise.race([
         collect(first).then((list) => ({ list, closed: true as const })),
         new Promise<{ list: undefined; closed: false }>((resolve) =>
-          setTimeout(() => resolve({ list: undefined, closed: false }), 5_000),
+          setTimeout(() => resolve({ list: undefined, closed: false }), 20_000),
         ),
       ])
       expect(closed.closed).toBe(true)
@@ -1256,9 +1290,10 @@ describe("the provider stream hand-off", () => {
             { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
             { permission: { id: "c1" } },
             { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
-            // The window in which the park is injected, then the turn ends on its
-            // own with the park still outstanding: no continuation is ever sent.
-            { afterMs: 400 },
+            // The park is injected and this request's stream closes; then the test lets
+            // the turn end on its own with the park still outstanding: no continuation
+            // is ever sent.
+            { gate: "end-the-turn" },
             { text: "a tail no open stream can carry" },
           ],
         ],
@@ -1282,6 +1317,7 @@ describe("the provider stream hand-off", () => {
       // The detached turn ends with its park still injected. The park is failed
       // closed there — the bridge answers the waiting tools/call instead of
       // leaving it to Vibe's MCP bound — and leaves the registry.
+      h.open("end-the-turn")
       await waitFor(() => (h.entries("mcp-result").length > 0 ? true : undefined))
       const abandoned = mcpResult(h)
       expect(abandoned.isError).toBe(true)
@@ -1347,15 +1383,11 @@ describe("the provider stream hand-off", () => {
       // is closed, so only the request's own signal can carry it — and it must
       // still reach the detached turn, or the park outlives every way to answer it.
       abort.abort()
-      await waitFor(() => (h.entries("mcp-result").length > 0 ? true : undefined))
-      const abandoned = mcpResult(h)
-      expect(abandoned.isError).toBe(true)
-      expect(abandoned.content[0]!.text).toContain("abandoned")
-      expect(
-        h.events.some((entry) => entry.event === "park.abandoned" && String(entry.data?.reason).includes("aborted")),
-      ).toBe(true)
+      // The abort reached the detached turn and failed its park closed there. Vibe's
+      // notice is best effort and §3.5 terminates the job in this window, so whether the
+      // child read it is not observable — the plugin's own record is what is pinned.
+      expect(await abandonedWith(h, "fenced: aborted")).toContain("abandoned")
       expect(h.sessions.parkCount).toBe(0)
-      expect(h.entries("cancel")).toHaveLength(1)
 
       // The close the cancel provoked, and the turn's own end, never touched the
       // already-closed stream.
@@ -1373,8 +1405,11 @@ describe("the provider stream hand-off", () => {
       ).stream
       const lateParts = await collect(late)
       expect(finish(lateParts)?.finishReason.raw).toBe("abandoned")
+      // Discarded, and no prompt for it: a replayed result would have sent one. Whether
+      // Vibe got the first answer at all is not observable — §3.5 killed it — and a second
+      // one is impossible from the bridge's side, which drops a park on its first answer.
+      expect(h.events.some((entry) => entry.event === "park.late_result")).toBe(true)
       expect(h.prompts()).toHaveLength(1)
-      expect(h.entries("mcp-result")).toHaveLength(1)
     } finally {
       await h.dispose()
     }

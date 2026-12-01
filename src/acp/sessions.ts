@@ -1963,7 +1963,7 @@ export class Sessions {
       isError: true,
       content: [{ type: "text", text: message }],
     })
-    this.note("park.abandoned", { sessionID: park.sessionID, toolCallId: park.toolCallId, reason })
+    this.note("park.abandoned", { sessionID: park.sessionID, toolCallId: park.toolCallId, reason, text: message })
     const entry = this.entries.get(park.sessionID)
     if (entry?.live && !entry.live.fenced.value) void this.fence(entry.live, `bridged call abandoned (${reason})`)
   }
