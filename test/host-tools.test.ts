@@ -148,7 +148,7 @@ describe("the bridgeBinary option", () => {
   })
 })
 
-describe("hostTools absent is byte-identical to 0.1.1", () => {
+describe("hostTools off ([] or null) is byte-identical to 0.1.1", () => {
   test("no bridge is attached, the ask keeps the generic relay, and wakes are ignored", async () => {
     const h = harness({
       turns: [

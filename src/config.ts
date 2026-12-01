@@ -93,10 +93,17 @@ export const HOST_TOOLS = ["subagent"] as const
 export type HostTool = (typeof HOST_TOOLS)[number]
 
 /**
- * OpenCode tools Vibe already has a native equivalent for, so bridging them would
- * only give the model two ways to do one thing. Closed on purpose: this is the one
- * list that decides what can never be advertised, and OpenCode's `task` is in it
- * because delegation is exposed as the bridged `subagent` instead.
+ * OpenCode tools whose capability Vibe already covers with its own built-ins, so
+ * bridging them would only give the model two ways to do one thing: `bash` (Vibe's
+ * shell tools), `read`/`write`/`edit` and `patch`/`multiedit`/`apply_patch`
+ * (`read_file`, `write_file`, `edit`), `grep`/`glob`/`list` (`grep` and the shell —
+ * Vibe has no separate glob or list tool), `webfetch`/`websearch` (`web_fetch`,
+ * `web_search`). Closed on purpose: this is the one list that decides what can never
+ * be advertised, and OpenCode's `task` is in it because delegation is exposed as the
+ * bridged `subagent` instead. `todowrite`, `question` and `skill` are deliberately
+ * absent although Vibe has `todo`, `ask_user_question` and `skill`: OpenCode's
+ * versions render in OpenCode's UI and read OpenCode's skill folders, so they are
+ * advertised and the model is steered toward them.
  */
 export const NATIVE_TOOL_NAMES: ReadonlySet<string> = new Set([
   "bash",
