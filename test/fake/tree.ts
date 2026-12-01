@@ -10,6 +10,9 @@ const child = Bun.spawn([process.execPath, join(import.meta.dir, "hang.ts"), gra
   stdout: "ignore",
   stderr: "ignore",
   stdin: "ignore",
+  // The suite's own environment, so a grandchild that needs a temp directory lands in the
+  // run root: `Bun.spawn` otherwise starts it from Bun's startup snapshot.
+  env: process.env,
 })
 writeFileSync(pidFile ?? "", String(process.pid), "utf8")
 void child

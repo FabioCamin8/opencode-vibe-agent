@@ -7,22 +7,17 @@
 // The removal at the end is a detached janitor (`./temp-root-janitor.ts`): under
 // `bun test` Bun runs no `process.on("exit")` listener (verified) and a preload's
 // top-level `afterAll` fires on registration, so nothing in this process can remove the
-// root when the run ends. A root whose run was killed outright is swept here, at the
-// start of the next run, by pid liveness.
+// root when the run ends. The janitor covers a run that ends normally and one killed by
+// anything outside its own process tree; a run whose own parent kills it can take the
+// janitor with it, and that root is swept at the start of the next run instead.
 //
-// Nothing outside `<os temp>/opencode-vibe-agent-tests/` is ever touched.
+// Nothing outside `<os temp>/ova-tests/` is ever touched.
 
 import { spawn } from "node:child_process"
-import { mkdirSync, mkdtempSync, readdirSync, statSync } from "node:fs"
+import { mkdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { rmWithRetry } from "../../src/temp.ts"
-
-/** The one parent a run's root lives under. */
-const PARENT = "opencode-vibe-agent-tests"
-
-/** A name that carries no pid is swept only once it is this old. */
-const UNKNOWN_PID_TTL_MS = 6 * 60 * 60 * 1000
+import { RUN_ROOT_PARENT, runRootName, runRootSuffix, sweepRunRoots } from "./run-roots.ts"
 
 /** How long the janitor watches a run before leaving its root to the next run. */
 const JANITOR_CAP_MS = 6 * 60 * 60 * 1000
@@ -31,51 +26,26 @@ const JANITOR_CAP_MS = 6 * 60 * 60 * 1000
 // add a directory to clean: the first one stays this process's temp directory.
 const scope = globalThis as typeof globalThis & { vibeAgentTestTempRoot?: string }
 
-/** A process that still exists is a run that may still need its root. */
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return (error as { code?: string }).code === "EPERM"
-  }
-}
-
-/**
- * Removes the roots an earlier run left behind.
- *
- * A root named after a live pid belongs to a run that is going right now and is never a
- * candidate — that is what makes concurrent runs safe. A name that carries no pid can
- * only be judged by age, and is kept while it is recent for the same reason.
- */
-function sweep(parent: string): void {
-  let names: string[]
-  try {
-    names = readdirSync(parent)
-  } catch {
-    return
-  }
-  const horizon = Date.now() - UNKNOWN_PID_TTL_MS
-  for (const name of names) {
-    const path = join(parent, name)
+/** A root name nobody holds yet: `mkdirSync` is atomic, so a collision is simply retried. */
+function makeRoot(parent: string): string {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const path = join(parent, runRootName(process.pid, runRootSuffix()))
     try {
-      const entry = statSync(path)
-      if (!entry.isDirectory()) continue
-      const pid = Number(/^(\d+)-/.exec(name)?.[1])
-      const stale = Number.isInteger(pid) ? !alive(pid) : entry.mtimeMs < horizon
-      if (stale) rmWithRetry(path)
-    } catch {
-      // Gone already, or not removable yet: the next run sweeps it.
+      mkdirSync(path)
+      return path
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
     }
   }
+  throw new Error(`a run root could not be created under ${parent}`)
 }
 
 function install(): void {
   // The inherited temp directory, read before the redirect below moves it.
-  const parent = join(tmpdir(), PARENT)
+  const parent = join(tmpdir(), RUN_ROOT_PARENT)
   mkdirSync(parent, { recursive: true })
-  sweep(parent)
-  const root = mkdtempSync(join(parent, `${process.pid}-`))
+  sweepRunRoots(parent)
+  const root = makeRoot(parent)
   const janitor = join(import.meta.dir, "temp-root-janitor.ts")
   // Started before the environment moves: the janitor owes no temp directory of its own.
   // Its cwd is the parent rather than the caller's: an inherited cwd would keep that

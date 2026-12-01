@@ -483,6 +483,9 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
         stdout: "ignore",
         stderr: "ignore",
         stdin: "ignore",
+        // The suite's own environment, so a grandchild that needs a temp directory lands
+        // in the run root: `Bun.spawn` otherwise starts it from Bun's startup snapshot.
+        env: process.env,
       })
       // Wait for the pid the grandchild writes instead of for a guess at how long
       // its cold start takes. This process must not exit, and let the containment
