@@ -5,7 +5,9 @@
 // admitted since the last delivered one. The first prompt of a Vibe session
 // carries the OpenCode system/role instructions as well, and the one fallback —
 // a request that no longer extends the delivered messages — renders the whole
-// visible conversation as plain text instead (the seed below).
+// visible conversation as plain text instead (the seed below). The project and
+// user `AGENTS.md` files Vibe loads itself are removed from that system message,
+// because Vibe composes them into its own prompt (`instructions.ts`).
 //
 // Nothing is ever sent as a tool RPC; an earlier tool result is text like any
 // other. The render is deterministic per message, which is what the lineage
@@ -13,6 +15,7 @@
 
 import { createHash } from "node:crypto"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
+import { stripLoadedInstructions, type InstructionSources } from "./instructions.ts"
 
 const SYSTEM_OPEN = "<opencode-system>"
 const SYSTEM_CLOSE = "</opencode-system>"
@@ -174,7 +177,7 @@ function keyOf(text: string, images: ReadonlyArray<ImageBlock>): string {
  * Renders the whole visible prompt. Roles become tags even for a single message,
  * so the shape of a one-message request is the shape of every later turn.
  */
-export function transcript(prompt: LanguageModelV3Prompt): Rendered {
+export function transcript(prompt: LanguageModelV3Prompt, sources?: InstructionSources): Rendered {
   const blocks: string[] = []
   const users: string[] = []
   const userImages: Array<ReadonlyArray<ImageBlock>> = []
@@ -182,7 +185,10 @@ export function transcript(prompt: LanguageModelV3Prompt): Rendered {
   for (const message of prompt) {
     if (message.role === "system") {
       const text = typeof message.content === "string" ? message.content : textOf(message.content).join("\n")
-      blocks.push([SYSTEM_OPEN, text, SYSTEM_CLOSE].join("\n"))
+      const forwarded = sources === undefined ? text : stripLoadedInstructions(text, sources)
+      // Everything Vibe already holds: there is nothing left to say.
+      if (forwarded.length === 0) continue
+      blocks.push([SYSTEM_OPEN, forwarded, SYSTEM_CLOSE].join("\n"))
       continue
     }
     const lines = textOf(message.content)

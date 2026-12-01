@@ -269,6 +269,31 @@ describe("A6 persistence", () => {
     await h.dispose()
   })
 
+  test("Vibe receives one copy of the project instructions, not two", async () => {
+    const h = harness({ turns: [[{ text: "a" }]] })
+    await h.ready()
+    // Inside the session directory the harness reports as `directory`, which is what
+    // `instructionSources` compares against: `join(tmpdir(), "…")` would be a sibling of
+    // the harness cwd, so nothing would be stripped and the test would prove nothing.
+    const agents = join(h.cwd, "AGENTS.md")
+    const system = `You are OpenCode.\n\nInstructions from: ${agents}\nUNIQUE-PROJECT-MARKER${
+      `\n\nInstructions from: ${join(h.dir, "AGENTS.md")}\nUNIQUE-ABOVE-MARKER`
+    }${`\n\nInstructions from: ${join(tmpdir(), "shared", "CLAUDE.md")}\nUNIQUE-CLAUDE-MARKER`}`
+    await driveTurn(h.sessions, {
+      prompt: [
+        { role: "system", content: system },
+        { role: "user", content: [{ type: "text", text: "one" }] },
+      ],
+    })
+    const sent = h.prompts()[0]!
+    // Both AGENTS.md files are Vibe's own — the session directory and the one above it.
+    expect(sent).not.toContain("UNIQUE-PROJECT-MARKER")
+    expect(sent).not.toContain("UNIQUE-ABOVE-MARKER")
+    // The CLAUDE.md is not, so it stays.
+    expect(sent).toContain("UNIQUE-CLAUDE-MARKER")
+    await h.dispose()
+  })
+
   test("after a plugin restart session/load resumes with no replay and correct usage", async () => {
     const storage = new MemoryStorage()
     seeded(storage, userPrompt("one"))
