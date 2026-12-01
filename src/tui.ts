@@ -31,7 +31,7 @@ export function startupToast(
     title: "Vibe Agent",
     message:
       `${resolved.error}\n\n` +
-      "The Vibe provider is still registered, with one model that repeats this sentence in a session.",
+      "The Vibe provider stays registered with one placeholder model; select it in a session for the full steps.",
   }
 }
 
