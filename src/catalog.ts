@@ -12,12 +12,12 @@
 // fails the request, and when the request had already failed its own error is what
 // propagates, with the cleanup attached as the cause.
 
-import { mkdtempSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { mkdirSync, mkdtempSync } from "node:fs"
 import { join } from "node:path"
 import { AcpClient, type ConfigOption } from "./acp/client.ts"
 import type { Limits } from "./model/limits.ts"
 import type { SpawnSeam, Teardown } from "./runtime/process.ts"
+import { rmWithRetry, scratchParent, sweepScratch } from "./temp.ts"
 
 export interface CatalogModel {
   readonly id: string
@@ -72,8 +72,14 @@ export class DiscoveryRefused extends Error {
 }
 
 export async function discover(input: DiscoverInput): Promise<Discovery> {
-  const cwd = mkdtempSync(join(tmpdir(), "vibe-agent-discovery-"))
-  const discard = input.discard ?? ((path: string) => rmSync(path, { recursive: true, force: true }))
+  // Every scratch directory lives under one parent (`./temp.ts`), and what an earlier
+  // host abandoned there is swept before this one adds to it. The sweep is best effort
+  // and reports what it left; it never withholds this catalogue.
+  const parent = scratchParent()
+  mkdirSync(parent, { recursive: true })
+  const swept = sweepScratch(parent)
+  const cwd = mkdtempSync(join(parent, "discovery-"))
+  const discard = input.discard ?? rmWithRetry
   let failure: unknown
   let discovered: Discovery | undefined
   try {
@@ -96,24 +102,21 @@ export async function discover(input: DiscoverInput): Promise<Discovery> {
     // throw `EBUSY`, and withholding would turn that into no provider and no route.
     // The directory is left in place either way, so the catalogue is served and the
     // failure travels out as a warning instead.
+    const cleanup =
+      `vibe-agent: the discovery scratch directory could not be removed (${describe(removal)}), ` +
+      "so it is left in place."
     if (failure === undefined && discovered !== undefined) {
-      return {
-        ...discovered,
-        warning:
-          `vibe-agent: the discovery scratch directory could not be removed (${describe(removal)}), ` +
-          "so it is left in place.",
-      }
+      return withWarning(discovered, swept.note === undefined ? cleanup : `${cleanup} ${swept.note}`)
     }
-    throw withCleanup(
-      failure,
-      new DiscoveryRefused(
-        `vibe-agent: the discovery scratch directory could not be removed (${describe(removal)}), so it is left ` +
-          "in place.",
-      ),
-    )
+    throw withCleanup(failure, new DiscoveryRefused(cleanup))
   }
   if (failure !== undefined) throw failure
-  return discovered ?? { models: [], image: false }
+  return withWarning(discovered ?? { models: [], image: false }, swept.note)
+}
+
+/** The one warning a caller logs, or none: a clean discovery reports nothing. */
+function withWarning(found: Discovery, warning: string | undefined): Discovery {
+  return warning === undefined ? found : { ...found, warning }
 }
 
 /**
