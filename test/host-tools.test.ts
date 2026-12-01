@@ -1229,6 +1229,121 @@ describe("the wake ledger", () => {
     expect(row.wakes).toEqual(["msg_in"])
     await h.dispose()
   })
+
+  test("an enqueued notification that no request carried survives a reload", async () => {
+    const storage = new MemoryStorage()
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { hostTools: [], storage })
+    await h.ready()
+    // A first turn, so a session row exists at all.
+    await h.drive({ prompt: userPrompt("hello") })
+    // The child's result lands between two requests, which is the case a reload loses.
+    h.sessions.inboxEnqueued({
+      sessionID: "session-1",
+      inboxID: "msg_after",
+      item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
+    })
+    // An ordinary turn, carrying no wake, still writes the row.
+    await h.drive({ prompt: conversation("hello", "two") })
+    const row = storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[]; pending?: string[] }
+    // Neither delivered nor committed: it must not look unread from Vibe's side…
+    expect(row.wakes).toBeUndefined()
+    // …but it must be on disk, or the reload has nothing to restore.
+    expect(row.pending).toEqual(["msg_after"])
+    await h.dispose()
+
+    const revived = harness({ turns: [[{ text: "resumed" }], [{ text: "woken" }]] }, { hostTools: [], storage })
+    await revived.ready()
+    // Nothing is loaded yet: `restore()` is called from `turn()`, and the `context`
+    // hook that reads `wakeIdsFor` runs before the request reaches `turn()` — so the
+    // first request after a reload cannot publish a restored id.
+    expect(revived.sessions.wakeIdsFor("session-1", ["msg_after"])).toEqual([])
+    // One ordinary request loads the row. It extends the delivered history, so it
+    // continues the same Vibe session instead of reseeding it.
+    await revived.drive({ prompt: conversation("hello", "two", "resume") })
+    // Now the pending set is in memory, so the context hook can publish the id.
+    expect(revived.sessions.wakeIdsFor("session-1", ["msg_after", "msg_other"])).toEqual(["msg_after"])
+    // And it is delivered rather than refused as already committed.
+    await revived.drive({ prompt: conversation("hello", "two", "resume", wakeBlock("late")), wakes: ["msg_after"] })
+    expect(revived.prompts()).toHaveLength(2)
+    const after = storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[]; pending?: string[] }
+    expect(after.wakes).toEqual(["msg_after"])
+    expect(after.pending ?? []).toEqual([])
+    await revived.dispose()
+  })
+
+  test("a delivered id leaves the pending set on acceptance, and stays out of it afterwards", async () => {
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { hostTools: [] })
+    await h.ready()
+    h.sessions.inboxEnqueued({
+      sessionID: "session-1",
+      inboxID: "msg_one",
+      item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
+    })
+    expect(h.sessions.wakeIdsFor("session-1", ["msg_one"])).toEqual(["msg_one"])
+    await h.drive({ prompt: userPrompt(wakeBlock("one")), wakes: ["msg_one"] })
+    expect(h.sessions.wakeIdsFor("session-1", ["msg_one"])).toEqual([])
+    const row = h.storage.values.get(STORAGE_SESSION + "session-1") as { pending?: string[] }
+    expect(row.pending ?? []).toEqual([])
+    await h.dispose()
+  })
+
+  test("an id the row already commits is never restored as pending, so the session is not wedged", async () => {
+    const storage = new MemoryStorage()
+    const h = harness({ turns: [[{ text: "wake" }]] }, { hostTools: [], storage })
+    await h.ready()
+    await h.drive({ prompt: userPrompt(wakeBlock("done")), wakes: ["msg_x"] })
+    // The row a stale writer would leave: the id is committed, and still listed as never
+    // carried. Only the ledger decides; the pending list cannot contradict it.
+    const delivered = storage.values.get(STORAGE_SESSION + "session-1") as Record<string, unknown>
+    expect(delivered.wakes).toEqual(["msg_x"])
+    storage.values.set(STORAGE_SESSION + "session-1", { ...delivered, pending: ["msg_x"] })
+    await h.dispose()
+
+    const revived = harness({ turns: [[{ text: "resumed" }], [{ text: "next" }]] }, { hostTools: [], storage })
+    await revived.ready()
+    // One ordinary turn loads the row.
+    await revived.drive({ prompt: conversation(wakeBlock("done"), "next") })
+    // A delivered id is not undelivered, so the `context` hook must publish nothing: an
+    // id in both sets is refused by the admission gate on every request that carries it.
+    expect(revived.sessions.wakeIdsFor("session-1", ["msg_x"])).toEqual([])
+    // With nothing published, the next request goes through instead of being refused.
+    const following = await revived.settle({ prompt: conversation(wakeBlock("done"), "next", "again") })
+    expect(following.error).toBeUndefined()
+    expect(revived.prompts()).toHaveLength(2)
+    await revived.dispose()
+  })
+
+  test("an id the ledger already commits is never enqueued again, in memory or in the row", async () => {
+    const storage = new MemoryStorage()
+    const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] }, { hostTools: [], storage })
+    await h.ready()
+    await h.drive({ prompt: userPrompt(wakeBlock("dup")), wakes: ["msg_dup"] })
+    // The same notification id arrives again after it was delivered.
+    h.sessions.inboxEnqueued({
+      sessionID: "session-1",
+      inboxID: "msg_dup",
+      item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
+    })
+    // Delivered already, so it cannot also be pending.
+    expect(h.sessions.wakeIdsFor("session-1", ["msg_dup"])).toEqual([])
+    // An ordinary turn carries that reading into the row.
+    await h.drive({ prompt: conversation(wakeBlock("dup"), "two") })
+    const row = storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[]; pending?: string[] }
+    expect(row.wakes).toEqual(["msg_dup"])
+    expect(row.pending ?? []).toEqual([])
+    await h.dispose()
+
+    const revived = harness({ turns: [[{ text: "resumed" }], [{ text: "next" }]] }, { hostTools: [], storage })
+    await revived.ready()
+    await revived.drive({ prompt: conversation(wakeBlock("dup"), "two", "resume") })
+    // Nothing was restored as pending, and the session accepts the next request instead
+    // of refusing it as an already-delivered notification.
+    expect(revived.sessions.wakeIdsFor("session-1", ["msg_dup"])).toEqual([])
+    const next = await revived.settle({ prompt: conversation(wakeBlock("dup"), "two", "resume", "again") })
+    expect(next.error).toBeUndefined()
+    expect(revived.prompts()).toHaveLength(2)
+    await revived.dispose()
+  })
 })
 
 /** The two-message continuation for the second-round deny test. */

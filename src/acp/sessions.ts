@@ -806,6 +806,26 @@ export class Sessions {
     const record = value as Record<string, unknown>
     if (typeof record.vibeSessionId !== "string" || record.vibeSessionId.length === 0) return
     if (isStringArray(record.wakes) && record.wakes.length > 0) entry.wakes = [...record.wakes]
+    // An id the row already commits was delivered, so it is never pending: the `context`
+    // hook publishes from the pending set alone, and a published-but-committed id makes
+    // the admission gate refuse every later request that still carries it. The
+    // subtraction also clears an id enqueued before this row was read — the hook runs
+    // before `turn()`, so an enqueue can fill the set ahead of this guard.
+    const committed = new Set(entry.wakes ?? [])
+    const enqueued = this.pendingWakes.get(entry.sessionID)
+    if (enqueued !== undefined) {
+      for (const id of committed) enqueued.delete(id)
+    }
+    // Ids enqueued but not yet carried by any request (§3.9). Restored before the
+    // in-flight branch, because a row can hold both: a wake that arrived while a
+    // request was already in flight is still pending after that request settles.
+    if (isStringArray(record.pending) && record.pending.length > 0) {
+      const set = enqueued ?? new Set<string>()
+      for (const id of record.pending) {
+        if (!committed.has(id)) set.add(id)
+      }
+      this.pendingWakes.set(entry.sessionID, set)
+    }
     if (isSeen(record.inflight)) {
       // The host died — or the write that closes the turn failed and so did its
       // invalidation — between Vibe accepting these messages and the count being
@@ -847,6 +867,16 @@ export class Sessions {
   }
 
   /**
+   * The notification ids no request has carried yet, as a row carries them (§3.9).
+   * Written by every row writer, so a reload between the enqueue and the next request
+   * can still publish the id; an id leaves this set only where an accepted prompt
+   * commits it (`commitWakes`, `confirm`).
+   */
+  private pendingRow(sessionID: string): readonly string[] {
+    return [...(this.pendingWakes.get(sessionID) ?? [])]
+  }
+
+  /**
    * Records the delivered count as soon as Vibe shows it took the prompt (§3.1): its
    * first notification that can only follow an accepted prompt is that evidence, so a
    * host that dies later leaves a resumable row instead of a marker nothing can settle.
@@ -865,12 +895,14 @@ export class Sessions {
     if (live.messages !== undefined) entry.messages = live.messages
     this.commitWakes(entry, live)
     entry.unverified = undefined
+    const pending = this.pendingRow(entry.sessionID)
     live.ack = this.options.store
       .set(STORAGE_SESSION + entry.sessionID, {
         vibeSessionId,
         seen,
         ...(live.messages === undefined ? {} : { messages: live.messages }),
         ...(entry.wakes === undefined ? {} : { wakes: [...entry.wakes] }),
+        ...(pending.length === 0 ? {} : { pending: [...pending] }),
       } as never)
       .catch(() => {})
   }
@@ -968,11 +1000,13 @@ export class Sessions {
   private async mark(entry: Entry, delivering: Seen, wakes?: readonly string[]): Promise<void> {
     if (entry.vibeSessionId === undefined) return
     const key = STORAGE_SESSION + entry.sessionID
+    const pending = this.pendingRow(entry.sessionID)
     const row: Record<string, unknown> = {
       ...(entry.vibeSessionId === undefined ? {} : { vibeSessionId: entry.vibeSessionId }),
       ...(entry.seen === undefined ? {} : { seen: entry.seen }),
       ...(entry.messages === undefined ? {} : { messages: entry.messages }),
       ...(entry.wakes === undefined ? {} : { wakes: [...entry.wakes] }),
+      ...(pending.length === 0 ? {} : { pending: [...pending] }),
       // The count this request started from: recovery needs it to tell this request
       // apart from an earlier one that carried the same text. The notification ids
       // the request carries travel inside the marker, so a proven recovery commits
@@ -1003,6 +1037,7 @@ export class Sessions {
   private async unmark(entry: Entry): Promise<void> {
     if (entry.vibeSessionId === undefined) return
     const key = STORAGE_SESSION + entry.sessionID
+    const pending = this.pendingRow(entry.sessionID)
     try {
       // The Vibe session exists whatever the request did, so its id stays: only the
       // counts go back to what they were, and a session that has delivered nothing
@@ -1012,6 +1047,7 @@ export class Sessions {
         ...(entry.seen === undefined ? {} : { seen: entry.seen }),
         ...(entry.messages === undefined ? {} : { messages: entry.messages }),
         ...(entry.wakes === undefined ? {} : { wakes: [...entry.wakes] }),
+        ...(pending.length === 0 ? {} : { pending: [...pending] }),
       } as never)
     } catch {
       // The marker stays, and the session stays refused.
@@ -1034,12 +1070,14 @@ export class Sessions {
     entry.unverified = undefined
     if (messages !== undefined) entry.messages = messages
     const key = STORAGE_SESSION + entry.sessionID
+    const pending = this.pendingRow(entry.sessionID)
     try {
       await this.options.store.set(key, {
         vibeSessionId: entry.vibeSessionId,
         seen,
         ...(messages === undefined ? {} : { messages }),
         ...(entry.wakes === undefined ? {} : { wakes: [...entry.wakes] }),
+        ...(pending.length === 0 ? {} : { pending: [...pending] }),
       } as never)
       return undefined
     } catch (error) {
@@ -1118,7 +1156,9 @@ export class Sessions {
       const delivering = seenOf(plan.keys)
       live.seen = delivering
       live.messages = entry.messages === undefined ? undefined : entry.messages + 1
-      // Exactly what `mark` writes, so the in-memory reading and the durable one agree.
+      // The in-flight marker exactly as `mark` writes it into the row, so the in-memory
+      // reading and the durable one agree. `pending` is not part of it: that set lives in
+      // `pendingWakes`, and `mark` writes the row's copy from there.
       live.marker = {
         inflight: {
           ...delivering,
@@ -2155,6 +2195,12 @@ export class Sessions {
       | undefined
     if (typeof record?.sessionID !== "string" || typeof record.inboxID !== "string") return
     if (record.item?.type !== "synthetic" || record.item.payload?.metadata?.source !== "subagent") return
+    // An id the ledger already commits was delivered: publishing it again would refuse
+    // every later request that still carries it (§3.9). Before `restore` has read the
+    // row this reading is empty; `restore` subtracts the row's committed ids from the
+    // set for that case.
+    const committed = this.entries.get(record.sessionID)?.wakes
+    if (committed !== undefined && committed.includes(record.inboxID)) return
     const set = this.pendingWakes.get(record.sessionID) ?? new Set<string>()
     set.add(record.inboxID)
     this.pendingWakes.set(record.sessionID, set)
