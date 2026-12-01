@@ -52,6 +52,18 @@ function seenOf(prompt: LanguageModelV3Prompt, count: number) {
   return { count, hash: createHash("sha256").update(JSON.stringify(users.slice(0, count))).digest("hex") }
 }
 
+/**
+ * The reopen the marker-recovery cases share: the seed, then the second message as the
+ * follow-up prompt that carried it. Two user messages for one accepted before.
+ */
+function replayedPair() {
+  const users = transcript(conversation("one", "two")).users
+  return [
+    { accept: transcript(conversation("one")).seed, messageId: "u1" },
+    { accept: followUp(users.slice(1, 2)), messageId: "u2" },
+  ]
+}
+
 /** A fixture's written pid, or `undefined` while it has not written one yet. */
 function readText(path: string): string | undefined {
   try {
@@ -134,7 +146,6 @@ describe("delivery accounting", () => {
 
   test("a recovery that cannot be recorded does not run the request", async () => {
     const storage = new MemoryStorage()
-    const users = transcript(conversation("one", "two")).users
     // A marker the reopened session can prove: the seed, then the follow-up it describes.
     storage.values.set(STORAGE_SESSION + "session-1", {
       vibeSessionId: FIRST,
@@ -142,10 +153,7 @@ describe("delivery accounting", () => {
       messages: 1,
       inflight: { ...seenOf(conversation("one", "two"), 2), messages: 1 },
     })
-    const replayed = [
-      { accept: transcript(conversation("one")).seed, messageId: "u1" },
-      { accept: followUp(users.slice(1, 2)), messageId: "u2" },
-    ]
+    const replayed = replayedPair()
     const h = harness({ load: { replay: replayed }, turns: [[{ text: "third" }]] }, { storage })
 
     // The recovery is proven but cannot be written: nothing may be sent on it. Every
@@ -1573,13 +1581,7 @@ describe("reconciling a stranded marker", () => {
     const storage = new MemoryStorage()
     // The session was seeded, so one user message was accepted before the marker.
     stranded(storage, 1, 2, 1)
-    // The reopened session replays what it holds: the seed, then the second message
-    // as the follow-up prompt that carried it. Two messages for one accepted before.
-    const users = transcript(conversation("one", "two")).users
-    const replayed = [
-      { accept: transcript(conversation("one")).seed, messageId: "u1" },
-      { accept: followUp(users.slice(1, 2)), messageId: "u2" },
-    ]
+    const replayed = replayedPair()
     const h = harness({ load: { replay: replayed }, turns: [[{ text: "third" }]] }, { storage })
 
     const third = await h.settle({ prompt: conversation("one", "two", "three") })
@@ -1696,7 +1698,6 @@ describe("reconciling a stranded marker", () => {
 
   test("a marker that carried a wake commits it on a proven recovery, and leaves nothing pending", async () => {
     const storage = new MemoryStorage()
-    const users = transcript(conversation("one", "two")).users
     const marked = conversation("one", "two")
     // The row `mark` leaves when the host dies before the prompt was accepted: the id
     // that request carried travels inside the marker, and is still pending because no
@@ -1709,10 +1710,7 @@ describe("reconciling a stranded marker", () => {
       inflight: { ...seenOf(marked, 2), wakes: ["msg_p"], messages: 1 },
     })
     // The reopened session holds both user messages, so the marker's payload is proven.
-    const replayed = [
-      { accept: transcript(conversation("one")).seed, messageId: "u1" },
-      { accept: followUp(users.slice(1, 2)), messageId: "u2" },
-    ]
+    const replayed = replayedPair()
     const h = harness({ load: { replay: replayed }, turns: [[{ text: "third" }]] }, { hostTools: [], storage })
 
     const third = await h.settle({ prompt: conversation("one", "two", "three") })

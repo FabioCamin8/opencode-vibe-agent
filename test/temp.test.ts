@@ -69,6 +69,22 @@ function linkTo(target: string, path: string): void {
   symlinkSync(target, path, WINDOWS ? "junction" : "dir")
 }
 
+/**
+ * A temp directory of this test's own whose managed parent is a link to another tree,
+ * with a real project inside that tree old enough for a sweep. Both cases that plant
+ * this are about the link: the parent is refused, and what it points at is untouched.
+ */
+function linkedParent(base: string) {
+  const temp = join(base, "temp")
+  const victim = join(base, "victim")
+  mkdirSync(temp)
+  mkdirSync(victim)
+  const project = abandoned(join(victim, "a-real-project"))
+  writeFileSync(join(project, "main.ts"), "export const x = 1\n", "utf8")
+  linkTo(victim, join(temp, SCRATCH_PARENT))
+  return { temp, project }
+}
+
 describe("the discovery scratch parent", () => {
   test("it is one directory under the temp directory", () => {
     expect(scratchParent()).toBe(join(tmpdir(), SCRATCH_PARENT))
@@ -94,15 +110,8 @@ describe("the discovery scratch parent", () => {
 describe("a scratch parent that is not provably ours", () => {
   test("a link at the parent path is refused, and its target is never swept", () => {
     const base = own()
-    const temp = join(base, "temp")
-    const victim = join(base, "victim")
-    mkdirSync(temp)
-    mkdirSync(victim)
     try {
-      // A real project, older than the horizon, inside what the link points at.
-      const project = abandoned(join(victim, "a-real-project"))
-      writeFileSync(join(project, "main.ts"), "export const x = 1\n", "utf8")
-      linkTo(victim, join(temp, SCRATCH_PARENT))
+      const { temp, project } = linkedParent(base)
 
       const scratch = createScratch(temp)
 
@@ -282,14 +291,8 @@ describe("sweeping an abandoned scratch directory", () => {
 describe("the parent the plugin resolves for itself", () => {
   test("a link at that exact path is refused, and discovery keeps its directory", () => {
     const base = own()
-    const temp = join(base, "temp")
-    const victim = join(base, "victim")
-    mkdirSync(temp)
-    mkdirSync(victim)
     try {
-      const project = abandoned(join(victim, "a-real-project"))
-      writeFileSync(join(project, "main.ts"), "export const x = 1\n", "utf8")
-      linkTo(victim, join(temp, SCRATCH_PARENT))
+      const { temp, project } = linkedParent(base)
       const probe = join(base, "probe.ts")
       writeFileSync(
         probe,

@@ -33,6 +33,17 @@ function log(stateDir: string): Array<Record<string, unknown>> {
     .map((line) => JSON.parse(line) as Record<string, unknown>)
 }
 
+/**
+ * Discovery over a fresh scripted fixture, with the first advertised model
+ * preselected. The scratch-area cases differ in what they plant around the parent;
+ * the run itself is the same one every case here makes.
+ */
+async function discovered() {
+  const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+  const found = await discover({ binary: process.execPath, args: f.args, env: process.env })
+  return { stateDir: f.stateDir, found }
+}
+
 describe("A2 discovery", () => {
   test("it reports the ids, names and thinking levels Vibe advertises", async () => {
     const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
@@ -239,8 +250,7 @@ describe("A2 discovery", () => {
       utimesSync(elsewhere, past, past)
 
       try {
-        const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
-        const found = await discover({ binary: process.execPath, args: f.args, env: process.env })
+        const { found } = await discovered()
         expect(found.models.length).toBe(MODELS.length)
 
         expect(existsSync(abandoned)).toBe(false)
@@ -268,8 +278,7 @@ describe("A2 discovery", () => {
       symlinkSync(target, parent, process.platform === "win32" ? "junction" : "dir")
 
       try {
-        const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
-        const found = await discover({ binary: process.execPath, args: f.args, env: process.env })
+        const { found } = await discovered()
         expect(found.models.length).toBe(MODELS.length)
         expect(found.warning).toContain("link")
         expect(existsSync(join(project, "main.ts"))).toBe(true)

@@ -256,6 +256,17 @@ function wakeBlock(round: string): string {
   return `<background-result kind="subagent" sessionID="ses_child" state="completed" description="probe">${round}</background-result>`
 }
 
+/**
+ * A restarted host: a second harness over the same storage, host tools off, with its
+ * first turn already waiting. What the first host left in the session row is loaded by
+ * the first turn this one drives, which is what the ledger cases are about.
+ */
+async function restarted(storage: MemoryStorage): Promise<Harness> {
+  const revived = harness({ turns: [[{ text: "resumed" }], [{ text: "next" }]] }, { hostTools: [], storage })
+  await revived.ready()
+  return revived
+}
+
 describe("the hostTools option", () => {
   test("absent is the default, null and an empty array are off", () => {
     expect(decideHostTools(undefined)).toEqual({ mode: "default" })
@@ -1299,8 +1310,7 @@ describe("the wake ledger", () => {
     storage.values.set(STORAGE_SESSION + "session-1", { ...delivered, pending: ["msg_x"] })
     await h.dispose()
 
-    const revived = harness({ turns: [[{ text: "resumed" }], [{ text: "next" }]] }, { hostTools: [], storage })
-    await revived.ready()
+    const revived = await restarted(storage)
     // One ordinary turn loads the row.
     await revived.drive({ prompt: conversation(wakeBlock("done"), "next") })
     // A delivered id is not undelivered, so the `context` hook must publish nothing: an
@@ -1333,8 +1343,7 @@ describe("the wake ledger", () => {
     expect(row.pending ?? []).toEqual([])
     await h.dispose()
 
-    const revived = harness({ turns: [[{ text: "resumed" }], [{ text: "next" }]] }, { hostTools: [], storage })
-    await revived.ready()
+    const revived = await restarted(storage)
     await revived.drive({ prompt: conversation(wakeBlock("dup"), "two", "resume") })
     // Nothing was restored as pending, and the session accepts the next request instead
     // of refusing it as an already-delivered notification.
