@@ -76,8 +76,8 @@ restart. The provider appears as **Vibe Agent** (`vibe-agent`).
 When `binary` is unset the plugin looks, in order, at `VIBE_ACP_PATH`, the absolute entries of `PATH`, and the `uv`
 tool directory: `~/.local/bin`, then `UV_TOOL_BIN_DIR`, then `UV_TOOL_DIR/mistral-vibe`. Another application's private
 runtime directory is never searched — a managed copy is that application's to upgrade, and this plugin needs a runtime
-it can trust to be current. The `binary` option still points at one. A candidate is accepted only when it is an
-absolute path to an existing file and `realpath` resolves it to one; a relative `PATH` entry is skipped, so nothing
+it can trust to be current. The `binary` option still points at a managed copy. A candidate is accepted only when it is
+an absolute path to an existing file and `realpath` resolves it to one; a relative `PATH` entry is skipped, so nothing
 resolves against the current working directory. That is the whole check: the executable is followed to its target and
 no ownership, mode or provenance test is made, and a `PATH` entry is trusted the way any CLI trusts it. The resolved
 path and the version it reports are logged once per activation
@@ -93,11 +93,12 @@ tool — an MCP server's, a plugin's, `todowrite`, `skill` — inside its own lo
 `subagent`'s background result reaches the session as a wake. The list is fixed when the Vibe session opens, because
 Vibe asks a server for its tools once and never again: a tool that appears later arrives with the next session — a
 plugin reload, or a new OpenCode session. An explicit array narrows the list to the names you give, and naming one of
-Vibe's own fails activation. A name the host does not pass is inert, and the set is no longer enumerable at
-activation, so a typo narrows instead of failing. Two descriptors are skipped rather than costing the session: a name
-outside MCP's `^[A-Za-z0-9_-]{1,64}$`, and an `inputSchema` that is not an object schema, each logged once per session
-as `tools.skipped` with the reason. `todowrite`, `question` and `skill` are advertised with one leading sentence that
-points the model at the host's version, because those render in OpenCode's interface and read OpenCode's skill folders.
+Vibe's own fails activation. A name the host does not pass is inert: the advertised set is whatever the host sends, so
+it cannot be enumerated at activation, and a typo narrows instead of failing. Two descriptors are skipped rather than
+costing the session: a name outside MCP's `^[A-Za-z0-9_-]{1,64}$`, and an `inputSchema` that is not an object schema,
+each logged once per session as `tools.skipped` with the reason. `todowrite`, `question` and `skill` are advertised with
+one leading sentence that points the model at the host's version, because those render in OpenCode's interface and read
+OpenCode's skill folders.
 A request that passes no `subagent` leaves the session with no delegation tool at all, which is said once as
 `tools.no-delegation`. Because a Vibe-hosted session has no OpenCode prompt attached, a policy `ask` for a bridged tool
 is rejected immediately with a diagnostic that names the tool and the OpenCode permission rule to allow (for example
