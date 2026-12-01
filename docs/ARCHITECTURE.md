@@ -95,9 +95,14 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   Vibe keeps the history, so the provider-side prefix cache is reused. The forwarded instructions omit the
   `Instructions from: <path>` blocks for the two `AGENTS.md` files Vibe is certain to load itself — the session
   directory's own, and `VIBE_HOME`'s — because OpenCode renders each instruction file into that prompt and Vibe reads
-  the same files itself. A parent directory's `AGENTS.md` and a subdirectory's still travel: Vibe reads a parent's only
-  through its own trust store, and a subdirectory's only when the model opens a file beneath it. `CLAUDE.md`,
-  OpenCode's own config `AGENTS.md` and any block this build does not recognise travel unchanged.
+  the same files itself. A block has no delimiter of its own — OpenCode joins the parts of that system message with a
+  blank line and puts the date, the environment and the selected agent's instructions after the last file block — so
+  its extent is the header followed by exactly what the file holds now, compared with line endings and a leading
+  byte-order mark treated as equal because the read path in between may normalise them. Anything else at that
+  position is content the plugin cannot vouch for, and it travels unchanged. A parent directory's `AGENTS.md` and a
+  subdirectory's still travel: Vibe reads a parent's only through its own trust store, and a subdirectory's only when
+  the model opens a file beneath it. `CLAUDE.md`, OpenCode's own config `AGENTS.md` and any block this build does not
+  recognise travel unchanged.
 - Attached images are prompt content, not filenames. `initialize` records
   `agentCapabilities.promptCapabilities.image`; the model advertises `input: ["text", "image"]` only when it is true, and
   a prompt carries the image blocks of exactly the messages it delivers, beside their rendered text. The text render

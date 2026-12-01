@@ -44,7 +44,10 @@ All notable changes to this project are documented here. The format follows
   `Instructions from: <path>` blocks, and Vibe loads the same files itself. Only the blocks Vibe loads — `AGENTS.md` in
   `VIBE_HOME`, and `AGENTS.md` at the session directory — are dropped now; an `AGENTS.md` in a parent or
   subdirectory, `CLAUDE.md`, OpenCode's own `~/.config/opencode/AGENTS.md` and anything outside the tree still travel,
-  and a layout this build does not recognise is forwarded unchanged.
+  and a layout this build does not recognise is forwarded unchanged. A block is removed only where the text is the
+  header followed by exactly what that file holds now, so the date, the environment and the selected agent's
+  instructions OpenCode appends after the last file block all reach Vibe; a render whose content does not match is
+  forwarded untouched.
 - A background notification enqueued between two requests no longer disappears on a reload: the pending notification
   id set is persisted in the session row by every writer, and an id leaves it only where an accepted prompt commits it.
   A restored id is published from the second request after the reload, because the row is read while the first one is
