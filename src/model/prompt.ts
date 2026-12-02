@@ -179,8 +179,18 @@ function keyOf(text: string, images: ReadonlyArray<ImageBlock>): string {
 /**
  * Renders the whole visible prompt. Roles become tags even for a single message,
  * so the shape of a one-message request is the shape of every later turn.
+ *
+ * `note` is the plugin's own sentence, opened in the system block ahead of whatever
+ * OpenCode forwarded (`bridgeNote`). It is not an instruction file, so it survives the
+ * strip: a system message that carried nothing but files Vibe already has still tells
+ * the model how to reach OpenCode's tools. It never reaches a user block, so the
+ * lineage keys are the same with or without it.
  */
-export function transcript(prompt: LanguageModelV3Prompt, sources?: InstructionSources): Rendered {
+export function transcript(
+  prompt: LanguageModelV3Prompt,
+  sources?: InstructionSources,
+  note?: string,
+): Rendered {
   const blocks: string[] = []
   const users: string[] = []
   const userImages: Array<ReadonlyArray<ImageBlock>> = []
@@ -189,11 +199,12 @@ export function transcript(prompt: LanguageModelV3Prompt, sources?: InstructionS
     if (message.role === "system") {
       const text = typeof message.content === "string" ? message.content : textOf(message.content).join("\n")
       const forwarded = sources === undefined ? text : stripLoadedInstructions(text, sources)
+      const body = note === undefined ? forwarded : forwarded.length === 0 ? note : `${note}\n${forwarded}`
       // Everything Vibe already holds: there is nothing left to say. A system message that
       // was empty to begin with is still forwarded, exactly as 0.1.1 rendered it — nothing
       // was stripped from it, so nothing about it is this module's to drop.
-      if (forwarded.length === 0 && text.length !== 0) continue
-      blocks.push([SYSTEM_OPEN, forwarded, SYSTEM_CLOSE].join("\n"))
+      if (body.length === 0 && text.length !== 0) continue
+      blocks.push([SYSTEM_OPEN, body, SYSTEM_CLOSE].join("\n"))
       continue
     }
     const lines = textOf(message.content)

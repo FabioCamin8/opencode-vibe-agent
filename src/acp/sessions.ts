@@ -22,6 +22,7 @@ import {
   STORAGE_SESSION,
   TOOL_STEERS,
   UTILITY_SETTING,
+  bridgeNote,
   parseMode,
   type ApprovalMode,
   type SessionKind,
@@ -591,6 +592,12 @@ export class Sessions {
   private readonly noDelegation = new Set<string>()
   /** Host tools already reported as not advertisable, keyed `sessionID|name`. */
   private readonly skipped = new Set<string>()
+  /**
+   * The skill this activation registered on the host's registry, if it did (§4.6). Only
+   * the seed's bridge note reads it: the note names the skill, so it may name it only
+   * when `skill` can serve it.
+   */
+  private skill?: string
   private disposed = false
 
   constructor(private readonly options: SessionOptions) {
@@ -628,6 +635,24 @@ export class Sessions {
         `(${error instanceof Error ? error.message : String(error)}), so host tools are off for this activation`
       )
     }
+  }
+
+  /**
+   * Records the skill this activation registered, so the next seed's bridge note can name
+   * it (§4.6). Called between activation and the first turn; a session that starts before
+   * it still gets the note, naming the bridge and no skill.
+   */
+  skillRegistered(id: string): void {
+    this.skill = id
+  }
+
+  /**
+   * What a new session's system block opens with: the bridge note, or nothing while the
+   * bridge is off — with no bridge there is nothing to reach, and a sentence naming tools
+   * the session does not have is worse than none (§4.6).
+   */
+  private seedNote(): string | undefined {
+    return this.bridge === undefined ? undefined : bridgeNote(this.skill)
   }
 
   /**
@@ -790,7 +815,7 @@ export class Sessions {
     const plan: Plan = {
       seedSession,
       restart,
-      seed: () => transcript(input.prompt, sources(entry.trust)).seed,
+      seed: () => transcript(input.prompt, sources(entry.trust), this.seedNote()).seed,
       all: visible.users,
       images: visible.userImages,
       keys: visible.keys,

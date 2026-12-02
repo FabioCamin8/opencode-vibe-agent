@@ -46,6 +46,7 @@ import { discover, strongest, type CatalogModel } from "./catalog.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { readLimits } from "./model/limits.ts"
 import { sanitize } from "./redact.ts"
+import { bundledSkill, registerSkill } from "./skill.ts"
 import {
   canonicalPath,
   locateNode,
@@ -168,6 +169,25 @@ export default Plugin.define({
         if (failure !== undefined) {
           console.error(`[vibe-agent] hostTools.disabled ${failure}`)
           hostBridge = false
+        }
+      }
+      // The skill this package ships (§4.6): registered on the host's own registry, so
+      // every session this activation hosts can load it with `skill`, and disposed when
+      // the activation is. A host whose skill domain has no `transform`, or a package
+      // that lost the file, is one logged line and nothing else (§2.4).
+      const bundled = bundledSkill()
+      if ("failure" in bundled) {
+        console.error(`[vibe-agent] skill.disabled ${bundled.failure}`)
+      } else {
+        const registration = yield* registerSkill(ctx.skill, bundled.skill)
+        if (registration === undefined) {
+          console.error("[vibe-agent] skill.disabled the host's skill registry publishes no `transform`")
+        } else {
+          yield* Effect.addFinalizer(() => registration.dispose)
+          // The seed's bridge note names this skill, so the sessions know it is servable
+          // before the first turn renders one (§4.6).
+          sessions.skillRegistered(bundled.skill.id)
+          console.error(`[vibe-agent] skill.registered ${bundled.skill.id}`)
         }
       }
       register(generation, sessions)

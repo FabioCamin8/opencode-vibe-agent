@@ -130,25 +130,41 @@ export const NATIVE_TOOL_NAMES: ReadonlySet<string> = new Set([
 ])
 
 /**
- * The leading sentence prefixed to the advertised description of a host tool, so the
- * model reads it before the host's own words, for either of two reasons: a capability
- * Vibe also has natively, where the host's version is the one to pick — OpenCode's
- * `todowrite`, `question` and `skill` render in the user's interface and read OpenCode's
- * own skill folders, while Vibe's `todo`, `ask_user_question` and `skill` act on none of
- * that — or, for `subagent`, a background child whose result the model cannot see inside
- * its own turn: OpenCode runs the child in the background and its result arrives as a
- * new message only after the turn ends, so the model must not wait or poll for it (live,
- * it parked on its native `self.wait` for up to 5 minutes). Closed on purpose — a name
- * absent here is advertised with the host's description untouched.
+ * The leading sentence prefixed to the advertised description of a host tool, so the model
+ * reads it before the host's own words, for either of two reasons: a capability Vibe also
+ * has natively, where the host's version is the one to pick — OpenCode's `todowrite`,
+ * `question` and `skill` render in the user's interface and read OpenCode's own skill
+ * folders, while Vibe's `todo`, `ask_user_question` and `skill` act on none of that — or,
+ * for `subagent`, a background child whose result the model cannot see inside its own turn:
+ * OpenCode runs the child in the background and its result arrives as a new message only
+ * after the turn ends, so the model must not wait or poll for it (live, it parked on its
+ * native `self.wait` for up to 5 minutes).
+ *
+ * `subagent` keeps one decision path: pass a model the user names exactly and call at once,
+ * and look an id up only in the failure that says it is unavailable. Live, "when an id is
+ * unclear ... look it up" sent a parent hunting for a `models` tool although every id it
+ * needed was in the prompt. `models` is a CodeMode tool (`tool/plugin/opencode.ts:234`),
+ * reachable only as `tools.opencode.models` inside `execute`; an unknown id fails with
+ * `Model "<provider>/<id>" is not available.` (`tool/plugin/subagent.ts:88`).
+ *
+ * Closed on purpose — a name absent here is advertised with the host's description
+ * untouched.
  */
 export const TOOL_STEERS: Readonly<Record<string, string>> = {
   todowrite: "Use this instead of your built-in `todo` tool: it is shown in the user's OpenCode interface.",
   question:
     "Use this instead of your built-in `ask_user_question` tool: it is shown in the user's OpenCode interface.",
-  skill: "Use this instead of your built-in `skill` tool: it reads the user's OpenCode skills.",
+  skill:
+    "Use this instead of your built-in `skill` tool: it reads OpenCode's own registry, including every skill listed " +
+    "in these instructions, so a skill your own list does not carry still loads here.",
   subagent:
     "The child runs in the background and its result arrives as a new message only after this turn ends. " +
-    "Do not wait or poll for it, including with your own wait tool: finish your remaining steps and end the turn.",
+    "Do not wait or poll for it, including with your own wait tool: finish your remaining steps and end the turn. " +
+    "Put a model the user names in `model` exactly as written (`provider/model` or `provider/model#variant`) and " +
+    "call at once; leave `model` out when the user names none. A wrong id fails with " +
+    '`Model "<provider>/<id>" is not available.` and starts nothing; only then look the id up inside `execute` ' +
+    "with `await tools.opencode.models({ provider, query })`. `agent` takes a subagent, such as OpenCode's " +
+    "built-in `general` or `explore`; a primary agent fails.",
 }
 
 /**
@@ -193,6 +209,25 @@ export function decideHostTools(value: unknown): HostToolsDecision {
  * sanitised, so this name fixes the wire prefix the permission relay matches.
  */
 export const BRIDGE_SERVER = "opencode-host"
+
+/**
+ * The sentence a new Vibe session's `<opencode-system>` block opens with, while the bridge
+ * is on (ARCHITECTURE §4.6): the one place the model reads an id it has not been given as a
+ * tool. Live, a parent found `vibe-agent-host-tools` in that block's `<available_skills>`,
+ * decided its own list did not carry it, never called the bridged `skill` tool, and then
+ * went looking for a `models` tool — because nothing said the ids there load here. The
+ * skill is named only when it registered: a pointer to a skill that would not load is
+ * worse than none.
+ *
+ * The prefix is derived from the server name, so a renamed bridge cannot leave the note
+ * naming tools that do not exist.
+ */
+export function bridgeNote(skill?: string): string {
+  const prefix = `mcp_${BRIDGE_SERVER.replaceAll(/[^A-Za-z0-9_]/g, "_")}`
+  const head = `Tools and skills named in this block are OpenCode's. Call them through your ${prefix} tools: load a skill listed here with ${prefix}.skill`
+  if (skill === undefined) return `${head}.`
+  return `${head}, and read the ${skill} skill first when you need to delegate, ask the user, or track todos.`
+}
 
 /**
  * The provider-option key the `context` hook uses to carry the background

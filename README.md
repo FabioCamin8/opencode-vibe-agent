@@ -101,7 +101,13 @@ each logged once per session as `tools.skipped` with the reason. `todowrite`, `q
 one leading sentence that points the model at the host's version, because those render in OpenCode's interface and read
 OpenCode's skill folders. `subagent` is advertised with one saying its child runs in the background and its result
 arrives as a new message only after the turn ends, so the model must not wait or poll for it, including with its own
-wait tool, but finish its remaining steps and end the turn.
+wait tool, but finish its remaining steps and end the turn. The same steer says what the call takes: `model` is
+`provider/model` or `provider/model#variant`, written exactly as the user gave it and called at once, or left out so the
+child runs on the agent's own model; `agent` takes a subagent, because a primary agent fails. Only the refusal
+`Model "<provider>/<id>" is not available.` earns a lookup, and it runs `tools.opencode.models` inside `execute`, since
+OpenCode publishes `models` as a CodeMode tool that no request carries by name. A session's first prompt opens its
+`<opencode-system>` block with one sentence saying so: the tools and skills OpenCode names there load through these
+`mcp_opencode_host` tools, and the bundled skill is named when this activation registered it.
 A request that passes no `subagent` leaves the session with no delegation tool at all, which is said once as
 `tools.no-delegation`. A policy `ask` is not a usable way to approve a bridged tool: the ask is raised while the host
 executes a call the plugin already parked, so it lands on a step whose stream has ended, and the parked MCP call has
@@ -113,6 +119,16 @@ from OpenCode directly. Denials come back as tool errors, never as silent failur
 bridge and only the bridge: no bridge process, no MCP server declared in a session, no host-tool hooks, nothing
 exposed. Everything else 0.2.0 changed still holds — the AGENTS.md de-duplication, the 3.2.0 runtime floor with its
 placeholder model, and the `thought_level` reasoning-level lookup.
+
+### The bundled skill
+
+The package ships one skill, `skills/vibe-agent-host-tools/SKILL.md`, and registers it on OpenCode's own skill registry
+when the plugin activates: the `skill` tool serves it beside the user's own skills, OpenCode lists it in its skill
+guidance, and it goes when the plugin is disposed. Nothing is written into a skill folder, so no machine needs write
+access to one. It is a map of the tools this bridge offers — which tool to reach for, how to delegate with `subagent`
+on a named model, and how to look a model id up through `execute` after a refusal — and it is written to stand on its
+own in a primary session, in a child session and in a setup with no other plugin installed. A host whose skill registry publishes no
+`transform` registers nothing, logs `skill.disabled` once, and keeps serving.
 
 ### The startup notice
 

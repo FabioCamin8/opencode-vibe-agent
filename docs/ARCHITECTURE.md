@@ -309,7 +309,18 @@ not an object schema. `todowrite`, `question` and `skill` are advertised with on
 pointing the model at the host's version, because those render in OpenCode's interface and read OpenCode's skill
 folders, so they stay bridged although Vibe has a tool by each name; `subagent` is advertised with one saying its child
 runs in the background and its result arrives as a new message only after the turn ends, so the model must not wait or
-poll for it, including with its own wait tool, but finish its remaining steps and end the turn.
+poll for it, including with its own wait tool, but finish its remaining steps and end the turn. That steer also states
+what the call takes, because the host's own schema sends the model looking for a `models` tool this request cannot
+carry: `model` is `provider/model` or `provider/model#variant`, passed as given or omitted; `agent` must be a subagent,
+and a primary agent is refused with `Agent <name> cannot run as a subagent` (`tool/plugin/subagent.ts:130`); and a model
+the user names is passed as written and called at once, with `tools.opencode.models` inside `execute` only as the retry
+that refusal earns. That last route is the only way in: OpenCode publishes `models` as a CodeMode tool (`options: {
+namespace: "opencode", codemode: true }`, `tool/plugin/opencode.ts:234-238`), so it never travels as a tool of its own,
+and a guessed id earns the host's own `Model "<provider>/<id>" is not available.` (`tool/plugin/subagent.ts:88`).
+A session's first prompt opens its `<opencode-system>` block with one sentence saying that the tools and skills OpenCode
+names there load through these `mcp_opencode_host` tools, and naming the bundled skill when this activation registered
+it: the block is where the model first reads a skill id, so a note that arrives only in a tool description arrives
+after the model has already decided the skill does not exist.
 
 With the bridge on, each session's `session/new`/`session/load` declares one private stdio MCP server
 (`opencode-host`): a small bridge script spawned *by Vibe* that parks each call over a per-generation pipe to the
@@ -372,6 +383,13 @@ evidence that the parked call is the one being asked about. There is no parked-c
 fixed 60 s MCP bound is the only clock. Abandonment (transport close,
 cancel, step abort, turn end, dispose) fails the park closed with an `isError` result and discards any late native
 result — a tool that may have executed is never replayed. The child's later result arrives as a wake (§3.9).
+
+The bridge also ships its own map. `skills/vibe-agent-host-tools/SKILL.md` is registered on OpenCode's skill domain
+with `ctx.skill.transform` when the plugin activates and disposed with it, so `skill` serves it beside the user's own
+skills, the host lists it in the skill guidance it renders (`skill/instructions.ts`), and nothing is written into a
+skill folder. The entry is the frontmatter split off the body, the pairing the host's own scanner makes
+(`config/plugin/skill-file.ts`): the id is the directory name and `path` is the file. A domain that publishes no
+`transform` registers nothing, logs `skill.disabled` once, and leaves the bridge working (§2.4).
 
 ## 5. Credentials and billing
 
