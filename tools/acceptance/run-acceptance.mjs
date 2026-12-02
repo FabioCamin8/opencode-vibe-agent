@@ -1,14 +1,13 @@
 #!/usr/bin/env node
 // Acceptance rig for the opt-in host-tool bridge (disposable research code, Windows).
 //
-// One entry point. Two modes:
-//   mode 1  the two-round deferred-wake acceptance scenario against any plugin build that
-//           follows the POC contract (env surface POC_*, file mailbox, plugin.log/acp-frames
-//           under <POC_BRIDGE_ROOT>/logs/<POC_BRIDGE_RUN>).
-//   mode 2  the same scenario as a compatibility smoke against a DIFFERENT vibe-acp binary:
-//           it locates a 3.1.5 build (packaged binary, or the mistral_vibe 3.1.5 wheel in the
-//           two known search roots, materialized into a cached venv) and FAILS with that fact
-//           when none exists. It never silently falls back to 3.1.4.
+// One entry point, one scenario: the two-round deferred-wake acceptance case against any
+// plugin build that follows the POC contract (env surface POC_*, file mailbox,
+// plugin.log/acp-frames under <POC_BRIDGE_ROOT>/logs/<POC_BRIDGE_RUN>).
+//
+// The mode that materialized a 3.1.5 vibe-acp from a cached python venv is retired: 0.2.0
+// requires vibe-acp 3.2.0 or newer, so a 3.1.5 compatibility smoke tests a runtime this
+// release refuses. Pass --vibe-acp to choose the binary; nothing here downloads or builds one.
 //
 // No live model ever runs: the child provider is the plugin's scripted one, the rig's stub MCP
 // client stands in for Vibe's model choosing the subagent tool, and the real vibe-acp session
@@ -28,13 +27,12 @@
 //
 // Usage:
 //   node run-acceptance.mjs --plugin-dir <dir> --bridge <bridge.mjs> --model <providerID/modelID> \
-//        --label <name> --out <dir> [--mode 1|2] [--vibe-acp <exe>] [--port <n>] [--opencode <exe>]
+//        --label <name> --out <dir> [--vibe-acp <exe>] [--port <n>] [--opencode <exe>]
 //   node run-acceptance.mjs --target real --plugin-root <dir-with-src+node_modules> \
 //        --label <name> --out <dir> [--vibe-acp <exe>] [--fake-agent <agent.ts>] [--bun <bun.exe>]
 //        [--model <providerID/modelID>] [--port <n>] [--opencode <exe>] [--bridge-binary <node.exe>]
 //
-// Exit codes: 0 all checks pass; 1 at least one check failed; 2 rig/infrastructure error;
-//             3 mode 2 found no 3.1.5 build.
+// Exit codes: 0 all checks pass; 1 at least one check failed; 2 rig/infrastructure error.
 
 import { spawn, spawnSync } from "node:child_process"
 import fs from "node:fs"
@@ -49,7 +47,7 @@ const ts = () => new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)
 // ---- args ------------------------------------------------------------------------------------
 
 function parseArgs(argv) {
-  const args = { mode: "1", target: "poc" }
+  const args = { target: "poc" }
   for (let i = 0; i < argv.length; i += 1) {
     const key = argv[i]
     const next = () => {
@@ -68,7 +66,6 @@ function parseArgs(argv) {
       case "--model": args.model = next(); break
       case "--label": args.label = next(); break
       case "--out": args.out = next(); break
-      case "--mode": args.mode = next(); break
       case "--vibe-acp": args.vibeAcp = next(); break
       // slice 3: `real` runs the real Vibe profile (the live path); `isolated` (default) keeps
       // the dead-endpoint VIBE_HOME that makes every wake turn fail locally.
@@ -98,7 +95,6 @@ function parseArgs(argv) {
       : ["pluginDir", "bridge", "model", "label", "out"].filter((k) => !args[k])
   if (missing.length) throw new Error(`missing required arguments: ${missing.map((k) => "--" + k.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase())).join(", ")}`)
   if (args.target === "poc") {
-    if (args.mode !== "1" && args.mode !== "2") throw new Error(`--mode must be 1 or 2, got ${args.mode}`)
     if (!args.model.includes("/")) throw new Error(`--model must be providerID/modelID, got "${args.model}"`)
   } else if (args.model !== undefined && !args.model.includes("/")) {
     throw new Error(`--model must be providerID/modelID, got "${args.model}"`)
@@ -116,28 +112,19 @@ const rigTrace = (event, data = {}) => {
 }
 const writeJson = (file, value) => fs.writeFileSync(file, JSON.stringify(value, null, 2) + "\n")
 
-// ---- mode 2: locate a 3.1.5 vibe-acp ----------------------------------------------------------
-
-const SEARCH_ROOTS = ["C:/Users/User/AppData/Local/Temp/mv", "C:/Users/User/.t3/tools/mistral-vibe"]
-
-function findRecursively(root, predicate, depth = 4) {
-  const found = []
-  const walk = (dir, d) => {
-    let entries
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true })
-    } catch {
-      return
-    }
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name)
-      if (predicate(full, entry)) found.push(full)
-      if (entry.isDirectory() && d > 0) walk(full, d - 1)
-    }
+/** `provider/model[#variant]` -> what the session model endpoint takes. */
+function splitModel(spec) {
+  const [ref, ...variantParts] = String(spec).split("#")
+  const slash = ref.indexOf("/")
+  if (slash < 1) throw new Error(`model must be providerID/modelID[#variant], got "${spec}"`)
+  return {
+    providerID: ref.slice(0, slash),
+    id: ref.slice(slash + 1),
+    ...(variantParts.length === 0 ? {} : { variant: variantParts.join("#") }),
   }
-  walk(root, depth)
-  return found
 }
+
+// ---- the runtime in use ----------------------------------------------------------------------
 
 function probeVersion(exe) {
   try {
@@ -146,78 +133,6 @@ function probeVersion(exe) {
   } catch (error) {
     return `probe-failed: ${String(error?.message ?? error)}`
   }
-}
-
-/** Materializes a runnable vibe-acp.exe from a 3.1.5 wheel into a cached venv. */
-function materializeFromWheel(wheelFile, cacheRoot) {
-  const stat = fs.statSync(wheelFile)
-  const fingerprint = `${path.basename(wheelFile)}-${Math.floor(stat.mtimeMs)}`
-  const venv = path.join(cacheRoot, `vibe315-${fingerprint.replace(/[^a-zA-Z0-9._-]/g, "_")}`)
-  const exe = path.join(venv, "Scripts", "vibe-acp.exe")
-  const log = []
-  if (fs.existsSync(exe) && probeVersion(exe).includes("3.1.5")) return { exe, log: [`reused cache ${WIN(exe)}`], cached: true }
-  fs.mkdirSync(venv, { recursive: true })
-  const pythons = ["C:/Program Files/Python312/python.exe", "python", "py"]
-  let created = false
-  for (const python of pythons) {
-    const base = python.endsWith(".exe") ? [python] : [python]
-    const run = spawnSync(base[0], ["-m", "venv", venv], { encoding: "utf8", timeout: 180000, windowsHide: true })
-    if (run.status === 0) { created = true; log.push(`venv created with ${python}`); break }
-    log.push(`venv failed with ${python}: ${String(run.stderr ?? run.error ?? run.status).slice(0, 200)}`)
-  }
-  if (!created) return { exe: null, log, error: "could not create a python venv for the 3.1.5 wheel" }
-  const vpy = path.join(venv, "Scripts", "python.exe")
-  const install = spawnSync(vpy, ["-m", "pip", "install", "--quiet", WIN(wheelFile)], { encoding: "utf8", timeout: 600000, windowsHide: true })
-  log.push(`pip install exit=${install.status}`)
-  if (install.status !== 0) return { exe: null, log, error: `pip install failed: ${String(install.stderr ?? "").slice(0, 400)}` }
-  if (!fs.existsSync(exe)) return { exe: null, log, error: "pip install succeeded but vibe-acp.exe was not created" }
-  const version = probeVersion(exe)
-  log.push(`version probe: ${version}`)
-  if (!version.includes("3.1.5")) return { exe: null, log, error: `materialized vibe-acp reports "${version}", not 3.1.5` }
-  return { exe, log, cached: false }
-}
-
-function locate315(cacheRoot) {
-  const report = { roots: SEARCH_ROOTS, steps: [] }
-  // (a) packaged tool installs like .t3/tools/mistral-vibe/3.1.5/windows-x86_64/vibe-acp.exe
-  const t3 = path.join("C:/Users/User/.t3/tools/mistral-vibe")
-  const versionDirs = findRecursively(t3, (full, entry) => entry.isDirectory() && /^3\.1\.5/.test(entry.name), 1)
-  for (const dir of versionDirs) {
-    const exes = findRecursively(dir, (full, entry) => entry.isFile() && /^vibe-acp\.exe$/i.test(entry.name), 3)
-    for (const exe of exes) {
-      const version = probeVersion(exe)
-      report.steps.push(`packaged binary ${WIN(exe)} -> "${version}"`)
-      if (version.includes("3.1.5")) return { exe, report }
-    }
-  }
-  // (b) any vibe-acp.exe dropped in the mv research root
-  const exes = findRecursively(SEARCH_ROOTS[0], (full, entry) => entry.isFile() && /^vibe-acp.*\.exe$/i.test(entry.name), 5)
-  for (const exe of exes) {
-    const version = probeVersion(exe)
-    report.steps.push(`loose binary ${WIN(exe)} -> "${version}"`)
-    if (version.includes("3.1.5")) return { exe, report }
-  }
-  // (c) the 3.1.5 wheel (a .whl file or its extracted dist-info)
-  const wheels = findRecursively(SEARCH_ROOTS[0], (full, entry) => entry.isFile() && /^mistral_vibe-3\.1\.5.*\.whl$/i.test(entry.name), 3)
-  let wheelFile = wheels[0]
-  if (!wheelFile) {
-    const distInfo = findRecursively(SEARCH_ROOTS[0], (full, entry) => entry.isDirectory() && /^mistral_vibe-3\.1\.5\.dist-info$/i.test(entry.name), 4)
-    if (distInfo.length) {
-      // the wheel file sits beside the extraction root (Temp/mv) by convention; fall back to a sibling search
-      const root = path.dirname(path.dirname(distInfo[0]))
-      wheelFile = findRecursively(path.dirname(root), (full, entry) => entry.isFile() && /^mistral_vibe-3\.1\.5.*\.whl$/i.test(entry.name), 2)[0]
-    }
-  }
-  if (wheelFile) {
-    report.steps.push(`3.1.5 wheel found at ${WIN(wheelFile)}; materializing a runnable vibe-acp from it`)
-    const done = materializeFromWheel(wheelFile, cacheRoot)
-    report.steps.push(...done.log.map((line) => `materialize: ${line}`))
-    if (done.exe) return { exe: done.exe, report, materialized: true }
-    report.error = done.error
-    return { exe: null, report, wheelFile: WIN(wheelFile), error: `a 3.1.5 wheel exists (${WIN(wheelFile)}) but no runnable vibe-acp could be materialized: ${done.error}` }
-  }
-  report.error = "no 3.1.5 build found: no 3.1.5 tool install, no loose vibe-acp.exe, and no mistral_vibe 3.1.5 wheel under the search roots"
-  return { exe: null, report }
 }
 
 // ---- port picking ----------------------------------------------------------------------------
@@ -577,7 +492,47 @@ function pipeReOffer(round1Prompt, parentSessionId, timeoutMs = 20000) {
   })
 }
 
-/** Parses `[vibe-agent] <event> {json}` diagnostics out of the opencode serve log. */
+/**
+ * A package that imports the plugin copy and tees `[vibe-agent]` notes into a file.
+ *
+ * `opencode serve` does not forward a plugin's console output to the server's stderr or to
+ * opencode.log (measured on 2.4.3), so a run that only captured the server's streams lost
+ * every diagnostic the plugin writes. Only console output is teed; the plugin's own code is
+ * the copy, untouched.
+ */
+function writePluginTap(tapDir, pluginEntry) {
+  fs.mkdirSync(path.join(tapDir, "src"), { recursive: true })
+  writeJson(path.join(tapDir, "package.json"), {
+    name: "vibe-agent-stderr-tap",
+    private: true,
+    type: "module",
+    exports: { ".": "./src/wrapper.ts" },
+  })
+  fs.writeFileSync(
+    path.join(tapDir, "src", "wrapper.ts"),
+    [
+      'import fs from "node:fs"',
+      "",
+      "const target = process.env.VIBE_AGENT_STDERR_LOG",
+      "if (target) {",
+      "  const write = (text: string) => {",
+      '    try { fs.appendFileSync(target, text + "\\n") } catch { /* the log is evidence, never a failure */ }',
+      "  }",
+      "  const original = console.error.bind(console)",
+      "  console.error = ((...args: unknown[]) => {",
+      '    write(args.map((value) => (typeof value === "string" ? value : String(value))).join(" "))',
+      "    original(...args)",
+      "  }) as typeof console.error",
+      "}",
+      "",
+      `const plugin = await import(${JSON.stringify(new URL(`file:///${WIN(pluginEntry)}`).href)})`,
+      "export default plugin.default",
+      "",
+    ].join("\n"),
+  )
+}
+
+/** Parses `[vibe-agent] <event> {json}` diagnostics out of a log the tap wrote. */
 function parsePluginNotes(serveLogPath) {
   let text = ""
   try {
@@ -631,6 +586,10 @@ async function runRealTarget(args) {
   const runDir = path.join(outRoot, `${args.label}-${ts()}`)
   rigDir = path.join(runDir, "rig")
   fs.mkdirSync(rigDir, { recursive: true })
+  // Where the tap wrapper sends the plugin's own `[vibe-agent]` notes; the server's streams
+  // do not carry them (see writePluginTap).
+  const pluginLogPath = path.join(rigDir, "plugin-stderr.log")
+  fs.writeFileSync(pluginLogPath, "")
   const log = (event, data = {}) => rigTrace(event, data)
   log("rig.start", { pid: process.pid, target: "real", args: { ...args, out: outRoot } })
 
@@ -641,6 +600,14 @@ async function runRealTarget(args) {
   const work = path.join(runDir, "work")
   const tmp = path.join(runDir, "tmp")
   const fakeDir = path.join(rigDir, "fake")
+  // The plugin's async discovery reload is only visible as the second provider.updated: the
+  // catalog endpoint answers with an empty data array on this build even once the model is
+  // routable (measured on 2.4.3), which is why it is a diagnostic here and not the signal.
+  const opencodeLog = path.join(xdg, "data", "opencode", "log", "opencode.log")
+  const providerUpdates = () => {
+    if (!fs.existsSync(opencodeLog)) return 0
+    return (fs.readFileSync(opencodeLog, "utf8").match(/event\.type=provider\.updated/g) ?? []).length
+  }
   for (const dir of [home, path.join(xdg, "config"), path.join(xdg, "data"), path.join(xdg, "cache"), path.join(xdg, "state"), vibeHome, work, tmp, fakeDir, path.join(fakeDir, "state")]) {
     // the real profile is read, never created or rewritten
     if (dir === vibeHome && homeReal) continue
@@ -687,8 +654,12 @@ async function runRealTarget(args) {
     bridgeBinary: WIN(bridgeBinary),
   }
   if (pluginArgs) options.args = pluginArgs.map(WIN)
+  // The plugin is loaded through the tap, which imports the copy above: same code, plus a
+  // file the plugin's own diagnostics actually reach. See writePluginTap.
+  const tapDir = path.join(rigDir, "tap")
+  writePluginTap(tapDir, path.join(realPluginDir, "src", "plugin.ts"))
   writeJson(path.join(xdg, "config", "opencode", "opencode.json"), {
-    plugins: [{ package: WIN(realPluginDir), options }],
+    plugins: [{ package: WIN(tapDir), options }],
     agents: { general: { model: "rig-child/scripted" } },
     permissions: [{ action: "subagent", resource: "general", effect: "allow" }],
   })
@@ -741,9 +712,10 @@ async function runRealTarget(args) {
     OPENCODE_PASSWORD: password,
     VIBE_HOME: WIN(vibeHome),
     RIG_DEAD_KEY: "rig-no-inference",
-    // The real plugin's opt-in diagnostics (ids and outcomes, never content) on stderr,
-    // which the serve log captures — the park/wake evidence source for this target.
+    // The real plugin's opt-in diagnostics (ids and outcomes, never content), teed by the
+    // tap wrapper into pluginLogPath — the park/wake evidence source for this target.
     VIBE_AGENT_DEBUG: "1",
+    VIBE_AGENT_STDERR_LOG: WIN(pluginLogPath),
     RIG_CHILD_HOLD_MS: String(args.childHoldMs ?? 8000),
     RIG_FIXTURE_LOG: path.join(fakeDir, "fixture.log"),
   })
@@ -978,7 +950,7 @@ async function runRealTarget(args) {
     // only MENTIONS the tag ("messages containing `<background-result>` XML"), so match on
     // the `kind=` form to keep it out.
     const wakePrompts = () => fakePrompts().filter((entry) => JSON.stringify(entry.prompt ?? []).includes("<background-result kind="))
-    const notes = () => parsePluginNotes(serveLog)
+    const notes = () => parsePluginNotes(pluginLogPath)
 
     // 3. parent session on the real plugin's provider. NOTE: opencode 2.4.3 boots its
     // location/project subsystem (config + plugins) lazily, on the first session-ish
@@ -993,8 +965,9 @@ async function runRealTarget(args) {
     // --vibe-home real — whatever the operator's profile has active.
     const defaultModel = homeReal ? `vibe-agent/${realProfileModel}` : realAcp ? "vibe-agent/rig-dead" : "vibe-agent/m1"
     const model = args.model ?? defaultModel
-    const [providerID, modelID] = model.split("/")
-    const modelSet = await api("POST", `/session/${parentSessionId}/model`, { model: { providerID, id: modelID } })
+    const selected = splitModel(model)
+    const { providerID, id: modelID } = selected
+    const modelSet = await api("POST", `/session/${parentSessionId}/model`, { model: selected })
     if (modelSet.status >= 400) {
       throw new Error(
         `could not set model ${model}: ${JSON.stringify(modelSet.json).slice(0, 300)} — the real plugin may not have activated ` +
@@ -1012,25 +985,19 @@ async function runRealTarget(args) {
     waits.catalog = Date.now()
     let catalogReady = false
     let providerProbeLogged = false
-    while (Date.now() < scenarioDeadline && Date.now() - waits.catalog < 30000) {
-      const providers = await api("GET", "/provider", undefined, 5000)
-      if (providers.status < 400) {
-        if (!providerProbeLogged) {
-          providerProbeLogged = true
-          log("provider.catalog.shape", { status: providers.status, body: JSON.stringify(providers.json).slice(0, 1200) })
-        }
-        const text = JSON.stringify(providers.json)
-        if (text.includes(`"${providerID}"`) && text.includes(`"${modelID}"`)) {
-          catalogReady = true
-          break
-        }
-      } else if (!providerProbeLogged) {
+    while (Date.now() < scenarioDeadline && Date.now() - waits.catalog < 180000) {
+      if (!providerProbeLogged) {
         providerProbeLogged = true
-        log("provider.catalog.error", { status: providers.status, body: JSON.stringify(providers.json).slice(0, 400) })
+        const providers = await api("GET", "/provider", undefined, 5000)
+        log("provider.catalog.shape", { status: providers.status, body: JSON.stringify(providers.json).slice(0, 400) })
       }
-      await sleep(300)
+      if (providerUpdates() >= 2) {
+        catalogReady = true
+        break
+      }
+      await sleep(500)
     }
-    log("catalog.ready", { catalogReady })
+    log("catalog.ready", { catalogReady, providerUpdated: providerUpdates(), waitedMs: Date.now() - waits.catalog })
 
     // 4. the single delegation prompt (the only parent user message the rig ever posts).
     // The delegation itself is performed by the ACP runtime's scripted turn: the fake agent
@@ -1055,7 +1022,7 @@ async function runRealTarget(args) {
       while (!observedStop) {
         let lines = []
         try {
-          lines = fs.readFileSync(serveLog, "utf8").split("\n")
+          lines = fs.readFileSync(pluginLogPath, "utf8").split("\n")
         } catch {}
         for (; seen < lines.length - 1; seen += 1) {
           const match = /^\[vibe-agent\] (\S+) (\{.*\})\s*$/.exec(lines[seen])
@@ -1513,41 +1480,15 @@ async function main() {
   const pluginOut = path.join(runDir, "poc", "logs", args.label) // the plugin under test writes here
   const mailbox = path.join(pluginOut, "mailbox")
   const log = (event, data = {}) => rigTrace(event, data)
-  log("rig.start", { pid: process.pid, mode: args.mode, args: { ...args, out: outRoot } })
+  log("rig.start", { pid: process.pid, args: { ...args, out: outRoot } })
 
   // ---- vibe-acp binary selection -------------------------------------------------------------
-  const cacheRoot = path.join(outRoot, "_cache")
-  let vibeAcp
-  let mode2Report = null
-  if (args.mode === "2") {
-    if (args.vibeAcp) {
-      vibeAcp = WIN(path.resolve(args.vibeAcp))
-      mode2Report = { note: "binary supplied via --vibe-acp; the 3.1.5 locator was skipped", probed: probeVersion(vibeAcp) }
-      log("mode2.manual-binary", { exe: vibeAcp, version: mode2Report.probed })
-    } else {
-      const located = locate315(cacheRoot)
-      mode2Report = located.report
-      writeJson(path.join(rigDir, "mode2-locator.json"), located.report)
-      log("mode2.locator", { found: Boolean(located.exe), steps: located.report.steps, error: located.report.error ?? null })
-      if (!located.exe) {
-        console.error("MODE 2 FAILED: no 3.1.5 vibe-acp build could be located.")
-        console.error(`Searched: ${SEARCH_ROOTS.join(", ")}`)
-        for (const step of located.report.steps) console.error(`  - ${step}`)
-        console.error(`Reason: ${located.report.error}`)
-        console.error("The rig does not fall back to 3.1.4. Nothing was started; nothing is left running.")
-        writeJson(path.join(rigDir, "verdict.json"), { mode: 2, aborted: "no-3.1.5-build", report: located.report })
-        process.exit(3)
-      }
-      vibeAcp = WIN(located.exe)
-    }
-  } else {
-    vibeAcp = args.vibeAcp
-      ? WIN(path.resolve(args.vibeAcp))
-      : "C:/Users/User/.t3/tools/mistral-vibe/3.1.4/windows-x86_64/vibe-acp.exe"
-  }
+  const vibeAcp = args.vibeAcp
+    ? WIN(path.resolve(args.vibeAcp))
+    : "C:/Users/User/.t3/tools/mistral-vibe/3.1.4/windows-x86_64/vibe-acp.exe"
   if (!fs.existsSync(vibeAcp)) throw new Error(`vibe-acp binary not found: ${vibeAcp}`)
   const vibeVersion = probeVersion(vibeAcp)
-  log("vibeacp.selected", { exe: vibeAcp, version: vibeVersion, materialized: mode2Report?.materialized === true })
+  log("vibeacp.selected", { exe: vibeAcp, version: vibeVersion })
 
   // ---- run dir layout ------------------------------------------------------------------------
   const home = path.join(runDir, "home")
@@ -1671,7 +1612,7 @@ async function main() {
     round1Prompt: "Round 1: reply with the single token POCCHILD-1 and nothing else.",
     round2Prompt: "Round 2: reply with the single token POCCHILD-2 and nothing else.",
   }
-  const evidence = { run: { label: args.label, runDir: WIN(runDir), mode: args.mode, port, startedAt: now() } }
+  const evidence = { run: { label: args.label, runDir: WIN(runDir), port, startedAt: now() } }
   const waits = {}
   const cmd = async (name, extra = {}, timeoutMs = 30000) => {
     const id = `${name}-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
@@ -1742,8 +1683,8 @@ async function main() {
     const created = await api("POST", "/session", {})
     const parentSessionId = created.json?.data?.id ?? created.json?.id
     if (!parentSessionId) throw new Error(`could not create the parent session: ${JSON.stringify(created.json).slice(0, 300)}`)
-    const [providerID, modelID] = args.model.split("/")
-    const modelSet = await api("POST", `/session/${parentSessionId}/model`, { model: { providerID, id: modelID } })
+    const selected = splitModel(args.model)
+    const modelSet = await api("POST", `/session/${parentSessionId}/model`, { model: selected })
     if (modelSet.status >= 400) throw new Error(`could not set model ${args.model}: ${JSON.stringify(modelSet.json).slice(0, 300)}`)
     log("session.created", { parentSessionId, model: args.model })
 
@@ -1992,14 +1933,12 @@ async function main() {
     const skipped = Object.values(checks).filter((check) => check.status === "SKIP").length
     const passed = Object.values(checks).filter((check) => check.status === "PASS").length
     const verdict = {
-      mode: args.mode,
       label: args.label,
       pass: failed === 0 && skipped === 0,
       checks,
       summary: { passed, failed, skipped },
       infra,
       isolation,
-      mode2: mode2Report,
       manualLegs: [
         { id: "M1", leg: "Vibe's model choosing the subagent tool in a live turn (the g1 delegation)", instead: "the rig's stub MCP client issues the tools/call deterministically; the live leg would need inference" },
         { id: "M2", leg: "Vibe's wake-turn continuation quoting the child result", instead: `wake prompts ARE delivered to the real ${vibeVersion || "vibe-acp"} session, but its model is pinned to the rig's dead endpoint, so the turn fails locally without inference; the continuation text is not asserted` },
@@ -2023,7 +1962,7 @@ async function main() {
       serveLog: WIN(serveLog),
     }
     console.log("")
-    console.log(`ACCEPTANCE ${args.label} — mode ${args.mode} — vibe-acp: ${vibeVersion}`)
+    console.log(`ACCEPTANCE ${args.label} — vibe-acp: ${vibeVersion}`)
     console.log(`run dir: ${WIN(runDir)}`)
     console.log(checkLines.join("\n"))
     console.log(`checks: ${passed} pass, ${failed} fail, ${skipped} skip`)
