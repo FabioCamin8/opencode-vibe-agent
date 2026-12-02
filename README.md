@@ -101,7 +101,11 @@ each logged once per session as `tools.skipped` with the reason. `todowrite`, `q
 one leading sentence that points the model at the host's version, because those render in OpenCode's interface and read
 OpenCode's skill folders. `subagent` is advertised with one saying its child runs in the background and its result
 arrives as a new message only after the turn ends, so the model must not wait or poll for it, including with its own
-wait tool, but finish its remaining steps and end the turn.
+wait tool, but finish its remaining steps and end the turn. The same steer says what the call takes: `model` is
+`provider/model` or `provider/model#variant`, passed exactly as the user gave it or left out so the child runs on the
+agent's own model; `agent` must be a subagent, because a primary agent cannot be a child; and an unclear id is checked
+with `tools.opencode.models` inside `execute`, since OpenCode publishes `models` as a CodeMode tool that no request
+carries by name. A wrong id fails with the host's own `Model "<id>" is not available.`
 A request that passes no `subagent` leaves the session with no delegation tool at all, which is said once as
 `tools.no-delegation`. A policy `ask` is not a usable way to approve a bridged tool: the ask is raised while the host
 executes a call the plugin already parked, so it lands on a step whose stream has ended, and the parked MCP call has

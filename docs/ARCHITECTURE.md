@@ -309,7 +309,14 @@ not an object schema. `todowrite`, `question` and `skill` are advertised with on
 pointing the model at the host's version, because those render in OpenCode's interface and read OpenCode's skill
 folders, so they stay bridged although Vibe has a tool by each name; `subagent` is advertised with one saying its child
 runs in the background and its result arrives as a new message only after the turn ends, so the model must not wait or
-poll for it, including with its own wait tool, but finish its remaining steps and end the turn.
+poll for it, including with its own wait tool, but finish its remaining steps and end the turn. That steer also states
+what the call takes, because the host's own schema sends the model looking for a `models` tool this request cannot
+carry: `model` is `provider/model` or `provider/model#variant`, passed as given or omitted; `agent` must be a subagent,
+and a primary agent is refused with `Agent <name> cannot run as a subagent` (`tool/plugin/subagent.ts:130`); and an
+unclear id is checked with `tools.opencode.models` inside `execute`. That last route is the only way in: OpenCode
+publishes `models` as a CodeMode tool (`options: { namespace: "opencode", codemode: true }`,
+`tool/plugin/opencode.ts:234-238`), so it never travels as a tool of its own, and a guessed id earns the host's own
+`Model "<provider>/<id>" is not available.` (`tool/plugin/subagent.ts:88`).
 
 With the bridge on, each session's `session/new`/`session/load` declares one private stdio MCP server
 (`opencode-host`): a small bridge script spawned *by Vibe* that parks each call over a per-generation pipe to the

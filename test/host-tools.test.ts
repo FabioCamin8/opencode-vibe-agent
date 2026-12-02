@@ -509,6 +509,42 @@ describe("the bridge attach", () => {
     expect(described.subagent).toBe(`${TOOL_STEERS.subagent!} ${PASSED_TOOLS[0]!.description!}`)
   })
 
+  test("the subagent steer carries the four facts a first call needs, and stays short", () => {
+    const steer = TOOL_STEERS.subagent!
+    // The background rule survives: it is the reason this steer exists at all.
+    expect(steer).toContain("runs in the background")
+    expect(steer).toContain("Do not wait or poll for it")
+    // `model`: both accepted forms, the pass-as-given rule, and the omit case. Live:
+    // `vibe-agent/zai-glm-5-3-flash#high` was recorded exactly, so the variant form is
+    // carried verbatim rather than stripped.
+    expect(steer).toContain("provider/model#variant")
+    expect(steer).toContain("exactly as given")
+    expect(steer).toContain("leave `model` out")
+    // `agent`: a subagent and never a primary agent, which is what `Agent orchestrator
+    // cannot run as a subagent` reported live.
+    expect(steer).toContain("a primary agent cannot be a child")
+    // The lookup route live-proved: `execute` runs CodeMode, and `models` is reachable
+    // only inside it, with this exact call form. The refusal text behind a guess is the
+    // host's own, quoted so the model recognises it.
+    expect(steer).toContain("execute")
+    expect(steer).toContain("tools.opencode.models")
+    expect(steer).toContain("is not available.")
+    // The map for everything else, and how to load it. Live, a parent read the id out of
+    // OpenCode's listed skills, decided its own list did not carry it, and never called
+    // the bridged `skill` tool, so the pointer names the tool as well as the id.
+    expect(steer).toContain("vibe-agent-host-tools")
+    expect(steer).toContain("bridged `skill` tool")
+    // The host's own words have to stay readable behind this prefix.
+    expect(steer.length).toBeLessThan(1000)
+  })
+
+  test("the skill steer says the skills listed in the instructions load through it", () => {
+    // Live: a parent believed a skill listed in OpenCode's instructions was not available
+    // to it, because its own registry had no such id. The steer is where it reads otherwise.
+    expect(TOOL_STEERS.skill).toContain("listed in these instructions")
+    expect(TOOL_STEERS.skill).toContain("your own list does not carry")
+  })
+
   test("a request whose tools carry no `subagent` says so once per session", async () => {
     const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { hostTools: [] })
     await h.ready()

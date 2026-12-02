@@ -138,17 +138,38 @@ export const NATIVE_TOOL_NAMES: ReadonlySet<string> = new Set([
  * that — or, for `subagent`, a background child whose result the model cannot see inside
  * its own turn: OpenCode runs the child in the background and its result arrives as a
  * new message only after the turn ends, so the model must not wait or poll for it (live,
- * it parked on its native `self.wait` for up to 5 minutes). Closed on purpose — a name
- * absent here is advertised with the host's description untouched.
+ * it parked on its native `self.wait` for up to 5 minutes).
+ *
+ * `subagent`'s steer also says what the call takes, because the host's own schema sends
+ * the model looking for a `models` tool that this request cannot carry: OpenCode publishes
+ * `models` as a CodeMode tool (`tool/plugin/opencode.ts:234`), reachable only as
+ * `tools.opencode.models` inside `execute`, so it is advertised under no name of its own.
+ * Live, a parent spent six tool searches and several `opencode models` shell runs working
+ * that out. The route is verified in live run live-20261202115048: `execute` returned the
+ * model list for `{ provider: "vibe-agent", query: "deepseek" }`, and an unknown id failed
+ * with `Model "vibe-agent/no-such-model" is not available.` (`tool/plugin/subagent.ts:88`).
+ *
+ * Closed on purpose — a name absent here is advertised with the host's description
+ * untouched.
  */
 export const TOOL_STEERS: Readonly<Record<string, string>> = {
   todowrite: "Use this instead of your built-in `todo` tool: it is shown in the user's OpenCode interface.",
   question:
     "Use this instead of your built-in `ask_user_question` tool: it is shown in the user's OpenCode interface.",
-  skill: "Use this instead of your built-in `skill` tool: it reads the user's OpenCode skills.",
+  skill:
+    "Use this instead of your built-in `skill` tool: it reads OpenCode's own registry, including every skill listed " +
+    "in these instructions, so a skill your own list does not carry still loads here.",
   subagent:
     "The child runs in the background and its result arrives as a new message only after this turn ends. " +
-    "Do not wait or poll for it, including with your own wait tool: finish your remaining steps and end the turn.",
+    "Do not wait or poll for it, including with your own wait tool: finish your remaining steps and end the turn. " +
+    "`model` is `provider/model` or `provider/model#variant`: pass one the user names exactly as given, and leave " +
+    "`model` out otherwise so the child runs on the agent's own model. " +
+    "`agent` must be a subagent this setup offers (`general` and `explore` are OpenCode's built-ins); a primary " +
+    "agent cannot be a child. " +
+    'When an id is unclear and `execute` is among these tools, look it up with `await tools.opencode.models({ ' +
+    'provider, query })` inside it; a wrong id fails the call with `Model "<provider>/<id>" is not available.` ' +
+    "The bundled `vibe-agent-host-tools` skill maps every host tool and the full call: load it with the bridged " +
+    "`skill` tool under that id.",
 }
 
 /**

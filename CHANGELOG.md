@@ -42,6 +42,12 @@ All notable changes to this project are documented here. The format follows
   `uv tool upgrade mistral-vibe`, and the `binary` / `VIBE_ACP_PATH` escape hatch. An unparsed `--version` is logged and accepted.
 - The reasoning-level selector is resolved by its ACP `thought_level` category instead of the literal `thinking` id,
   which Vibe 3.2.0 moved to that category while keeping the id (`vibe/acp/utils.py:212-224`).
+- `subagent`'s advertised description now carries what a first call needs. `model` is `provider/model` or
+  `provider/model#variant`, passed exactly as the user gave it or left out so the child runs on the agent's own model;
+  `agent` must be a subagent, because a primary agent cannot be a child; and an unclear id is checked with
+  `tools.opencode.models` inside `execute`, the only reachable form of OpenCode's `models` tool, which is published as
+  CodeMode and never travels as a tool of its own. It also names the skill that maps the rest, and the `skill` steer
+  says the skills OpenCode lists load through the bridged tool.
 
 ### Fixed
 
