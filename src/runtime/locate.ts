@@ -13,7 +13,7 @@
 // and a worktree of that other tool can leave a copy behind that nothing updates.
 // The `binary` option still points at it.
 
-import { spawnSync } from "node:child_process"
+import { execFile } from "node:child_process"
 import { realpathSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { isAbsolute, join } from "node:path"
@@ -124,20 +124,32 @@ export function locateNode(options: LocateOptions = {}): string | undefined {
 export const MIN_VIBE_VERSION = "3.2.0"
 
 /** Reads a runtime's own `--version` output; injectable so tests spawn nothing. */
-export type VersionProbe = (binary: string) => string | undefined
+export type VersionProbe = (binary: string) => Promise<string | undefined>
 
-const defaultProbe: VersionProbe = (binary) => {
-  try {
-    const out = spawnSync(binary, ["--version"], { encoding: "utf8", timeout: 15_000, windowsHide: true })
-    return typeof out.stdout === "string" ? out.stdout : undefined
-  } catch {
-    return undefined
-  }
+/** The bound on the `--version` spawn: the same 15 s cap the synchronous probe had. */
+const PROBE_TIMEOUT_MS = 15_000
+
+/**
+ * The default probe answers asynchronously: it runs at activation and again at TUI
+ * start, and a synchronous spawn there froze the host's whole event loop for the
+ * bound. A spawn failure or a timeout reads as no banner — exactly what the
+ * synchronous spawn returned — and never throws (§2.4).
+ */
+function defaultProbe(timeoutMs: number): VersionProbe {
+  return (binary) =>
+    new Promise((resolve) => {
+      execFile(binary, ["--version"], { encoding: "utf8", timeout: timeoutMs, windowsHide: true }, (_error, stdout) => {
+        resolve(typeof stdout === "string" ? stdout : undefined)
+      })
+    })
 }
 
 /** The version a runtime reports (`vibe-acp 3.2.0`), or `undefined` when unparsed. */
-export function vibeVersion(binary: string, run: VersionProbe = defaultProbe): string | undefined {
-  const text = run(binary)
+export async function vibeVersion(
+  binary: string,
+  run: VersionProbe = defaultProbe(PROBE_TIMEOUT_MS),
+): Promise<string | undefined> {
+  const text = await run(binary)
   return text === undefined ? undefined : /\bvibe-acp\s+(\d+(?:\.\d+)*)/.exec(text)?.[1]
 }
 
@@ -175,10 +187,15 @@ export type RuntimeResolution = { readonly runtime: Runtime; readonly error?: un
  * never thrown (D8): activation registers a placeholder model from it and a request to
  * that model streams the message, which is the only surface both the TUI and the GUI
  * show. Neither message downloads anything (ARCHITECTURE §3): each names the command.
+ * The `--version` probe is awaited, never blocking the host's event loop while it runs.
  */
-export function resolveRuntime(
-  options: LocateOptions & { readonly run?: VersionProbe } = {},
-): RuntimeResolution {
+export async function resolveRuntime(
+  options: LocateOptions & {
+    readonly run?: VersionProbe
+    /** The bound on the `--version` probe; injectable so tests use milliseconds, not 15 s. */
+    readonly probeTimeoutMs?: number
+  } = {},
+): Promise<RuntimeResolution> {
   const binary = locate(options)
   if (binary === undefined) {
     return {
@@ -189,7 +206,7 @@ export function resolveRuntime(
         "VIBE_ACP_PATH) to use an install somewhere else, then restart OpenCode. This plugin never downloads it.",
     }
   }
-  const version = vibeVersion(binary, options.run)
+  const version = await vibeVersion(binary, options.run ?? defaultProbe(options.probeTimeoutMs ?? PROBE_TIMEOUT_MS))
   if (version !== undefined && !atLeast(version, MIN_VIBE_VERSION)) {
     return {
       reason: "outdated",

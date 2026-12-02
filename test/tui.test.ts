@@ -9,10 +9,10 @@ import { join } from "node:path"
 import { startupToast } from "../src/tui.ts"
 
 describe("the TUI startup toast", () => {
-  test("a missing runtime says so, and carries the install command", () => {
+  test("a missing runtime says so, and carries the install command", async () => {
     const home = mkdtempSync(join(tmpdir(), "vibe-tui-home-"))
     try {
-      const toast = startupToast({}, { env: { PATH: "" }, home })
+      const toast = await startupToast({}, { env: { PATH: "" }, home })
       expect(toast?.title).toBe("Vibe Agent")
       expect(toast?.message).toContain("uv tool install mistral-vibe")
       expect(toast?.message).toContain("VIBE_ACP_PATH")
@@ -21,12 +21,12 @@ describe("the TUI startup toast", () => {
     }
   })
 
-  test("a runtime below the floor says so, and the configured binary is the one judged", () => {
+  test("a runtime below the floor says so, and the configured binary is the one judged", async () => {
     const dir = mkdtempSync(join(tmpdir(), "vibe-tui-bin-"))
     try {
       const exe = join(dir, "vibe-acp.exe")
       writeFileSync(exe, "", "utf8")
-      const toast = startupToast({ binary: exe }, { env: {}, home: tmpdir(), run: () => "vibe-acp 3.1.4\r\n" })
+      const toast = await startupToast({ binary: exe }, { env: {}, home: tmpdir(), run: async () => "vibe-acp 3.1.4\r\n" })
       expect(toast?.message).toContain("3.1.4")
       expect(toast?.message).toContain("uv tool upgrade mistral-vibe")
     } finally {
@@ -34,12 +34,12 @@ describe("the TUI startup toast", () => {
     }
   })
 
-  test("a runtime at the floor says nothing at all", () => {
+  test("a runtime at the floor says nothing at all", async () => {
     const dir = mkdtempSync(join(tmpdir(), "vibe-tui-ok-"))
     try {
       const exe = join(dir, "vibe-acp.exe")
       writeFileSync(exe, "", "utf8")
-      expect(startupToast({ binary: exe }, { env: {}, home: tmpdir(), run: () => "vibe-acp 3.2.0\r\n" })).toBeUndefined()
+      expect(await startupToast({ binary: exe }, { env: {}, home: tmpdir(), run: async () => "vibe-acp 3.2.0\r\n" })).toBeUndefined()
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

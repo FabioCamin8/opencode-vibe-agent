@@ -81,7 +81,9 @@ export default Plugin.define({
   effect: (ctx) =>
     Effect.gen(function* () {
       const options = ctx.options as Record<string, unknown>
-      const resolved = resolveRuntime({ binary: stringOption(options.binary) })
+      // The `--version` probe runs inside Effect.promise: awaited, never blocking the
+      // host's event loop while the runtime answers.
+      const resolved = yield* Effect.promise(() => resolveRuntime({ binary: stringOption(options.binary) }))
       // One line per activation, before anything else can fail: which runtime this
       // process runs on, or why there is none. A support report starts with this line.
       console.error(
