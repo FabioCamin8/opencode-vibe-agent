@@ -23,7 +23,7 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 
 - `hostTools` is **on by default**. Absent means automatic: each session advertises whatever tools OpenCode passes the
-  provider, minus the ones Vibe already has natively (`bash`, `read`, `write`, `edit`, `patch`, `multiedit`,
+  provider, minus the ones Vibe already has natively (`bash`, `shell`, `read`, `write`, `edit`, `patch`, `multiedit`,
   `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task`). `[]` or `null` is the off switch and is
   byte-identical to 0.1.1 — no bridge process, no hooks. A host with no JavaScript runtime for the bridge is a logged
   disable (`hostTools.disabled`), not a failed activation.

@@ -272,7 +272,8 @@ but it is not a read-only guarantee (§4.3) and is labelled so in the README.
 
 The `hostTools` plugin option defaults to automatic: each Vibe session advertises the tools the host passed that
 request in `LanguageModelV3CallOptions.tools`, in the host's order, minus the closed `NATIVE_TOOL_NAMES` set — `bash`,
-`read`, `write`, `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task` —
+`shell`, `read`, `write`, `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`,
+`task` —
 because a bridged duplicate would give the model two ways to do one thing. `subagent` is an ordinary member of that
 list: OpenCode executes it, and its background child's result arrives as a wake (§3.9). An explicit array is an
 allowlist by name, `[]` and `null` are the off switch (byte-identical to 0.1.1: no bridge, no hooks), and naming a

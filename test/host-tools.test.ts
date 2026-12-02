@@ -379,6 +379,34 @@ describe("the bridge attach", () => {
     await h.dispose()
   })
 
+  test("OpenCode 2.4.3's real tool list is advertised as exactly what Vibe has no native tool for", async () => {
+    // The names a live 2.4.3 host passed the provider, in its order. `shell` is its
+    // renamed shell tool and Vibe has its own; `execute` is Code Mode, which runs
+    // JavaScript against a tool catalog, and Vibe has no counterpart for it.
+    const received: LanguageModelV3CallOptions["tools"] = [
+      "edit",
+      "glob",
+      "grep",
+      "question",
+      "read",
+      "shell",
+      "skill",
+      "subagent",
+      "webfetch",
+      "websearch",
+      "write",
+      "execute",
+    ].map((name) => ({
+      type: "function" as const,
+      name,
+      description: `the ${name} tool`,
+      inputSchema: { type: "object" },
+    }))
+    const { h, names } = await advertised([], received)
+    expect(names).toEqual(["question", "skill", "subagent", "execute"])
+    await h.dispose()
+  })
+
   test("an explicit allowlist narrows that set, and names the host does not pass never appear", async () => {
     const { h, names } = await advertised(["todowrite", "codesearch"])
     expect(names).toEqual(["todowrite"])

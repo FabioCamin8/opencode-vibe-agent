@@ -99,8 +99,9 @@ export const STORAGE_SESSION = "session/"
 
 /**
  * OpenCode tools whose capability Vibe already covers with its own built-ins, so
- * bridging them would only give the model two ways to do one thing: `bash` (Vibe's
- * shell tools), `read`/`write`/`edit` and `patch`/`multiedit`/`apply_patch`
+ * bridging them would only give the model two ways to do one thing: `bash` and `shell`
+ * (Vibe's shell tools — OpenCode 2.4.3 names its shell tool `shell`, and `bash` stays
+ * for older hosts), `read`/`write`/`edit` and `patch`/`multiedit`/`apply_patch`
  * (`read_file`, `write_file`, `edit`), `grep`/`glob`/`list` (`grep` and the shell —
  * Vibe has no separate glob or list tool), `webfetch`/`websearch` (`web_fetch`,
  * `web_search`). Closed on purpose: this is the one list that decides what can never
@@ -108,10 +109,12 @@ export const STORAGE_SESSION = "session/"
  * bridged `subagent` instead. `todowrite`, `question` and `skill` are deliberately
  * absent although Vibe has `todo`, `ask_user_question` and `skill`: OpenCode's
  * versions render in OpenCode's UI and read OpenCode's skill folders, so they are
- * advertised and the model is steered toward them.
+ * advertised and the model is steered toward them. OpenCode's `execute` (Code Mode,
+ * which runs JavaScript against a tool catalog) is absent too: Vibe has nothing like it.
  */
 export const NATIVE_TOOL_NAMES: ReadonlySet<string> = new Set([
   "bash",
+  "shell",
   "read",
   "write",
   "edit",
