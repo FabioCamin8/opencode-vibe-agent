@@ -184,6 +184,9 @@ export default Plugin.define({
           console.error("[vibe-agent] skill.disabled the host's skill registry publishes no `transform`")
         } else {
           yield* Effect.addFinalizer(() => registration.dispose)
+          // The seed's bridge note names this skill, so the sessions know it is servable
+          // before the first turn renders one (§4.6).
+          sessions.skillRegistered(bundled.skill.id)
           console.error(`[vibe-agent] skill.registered ${bundled.skill.id}`)
         }
       }

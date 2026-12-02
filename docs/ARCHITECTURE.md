@@ -312,11 +312,15 @@ runs in the background and its result arrives as a new message only after the tu
 poll for it, including with its own wait tool, but finish its remaining steps and end the turn. That steer also states
 what the call takes, because the host's own schema sends the model looking for a `models` tool this request cannot
 carry: `model` is `provider/model` or `provider/model#variant`, passed as given or omitted; `agent` must be a subagent,
-and a primary agent is refused with `Agent <name> cannot run as a subagent` (`tool/plugin/subagent.ts:130`); and an
-unclear id is checked with `tools.opencode.models` inside `execute`. That last route is the only way in: OpenCode
-publishes `models` as a CodeMode tool (`options: { namespace: "opencode", codemode: true }`,
-`tool/plugin/opencode.ts:234-238`), so it never travels as a tool of its own, and a guessed id earns the host's own
-`Model "<provider>/<id>" is not available.` (`tool/plugin/subagent.ts:88`).
+and a primary agent is refused with `Agent <name> cannot run as a subagent` (`tool/plugin/subagent.ts:130`); and a model
+the user names is passed as written and called at once, with `tools.opencode.models` inside `execute` only as the retry
+that refusal earns. That last route is the only way in: OpenCode publishes `models` as a CodeMode tool (`options: {
+namespace: "opencode", codemode: true }`, `tool/plugin/opencode.ts:234-238`), so it never travels as a tool of its own,
+and a guessed id earns the host's own `Model "<provider>/<id>" is not available.` (`tool/plugin/subagent.ts:88`).
+A session's first prompt opens its `<opencode-system>` block with one sentence saying that the tools and skills OpenCode
+names there load through these `mcp_opencode_host` tools, and naming the bundled skill when this activation registered
+it: the block is where the model first reads a skill id, so a note that arrives only in a tool description arrives
+after the model has already decided the skill does not exist.
 
 With the bridge on, each session's `session/new`/`session/load` declares one private stdio MCP server
 (`opencode-host`): a small bridge script spawned *by Vibe* that parks each call over a per-generation pipe to the

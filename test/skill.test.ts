@@ -118,6 +118,31 @@ describe("the shipped SKILL.md", () => {
     expect(loaded.skill.content).toContain("subagent")
   })
 
+  test("it looks a bridged tool up with `search_tool_functions` itself", () => {
+    const loaded = bundledSkill()
+    if ("failure" in loaded) throw new Error(loaded.failure)
+    // Live, a parent that knew the schemas load on demand still reached for the tool
+    // from inside the code tool, where it does not exist. Calling it directly is the
+    // fact this section exists for.
+    expect(loaded.skill.content).toContain("search_tool_functions")
+    expect(loaded.skill.content).toContain('functions: ["mcp_opencode_host.subagent"')
+    expect(loaded.skill.content).toContain("never inside `run_typescript`")
+  })
+
+  test("the model-id lookup comes after the refusal that earns it", () => {
+    const loaded = bundledSkill()
+    if ("failure" in loaded) throw new Error(loaded.failure)
+    const body = loaded.skill.content
+    const refusal = body.indexOf("is not available.")
+    // A user's id is passed exactly and called at once; the lookup is the retry. Live, a
+    // parent read "to check an id, run the lookup" as a first step and went looking for a
+    // models tool although every id it needed was in the prompt.
+    expect(refusal).toBeGreaterThan(-1)
+    expect(body.indexOf("tools.opencode.models")).toBeGreaterThan(refusal)
+    expect(body).toContain("exactly")
+    expect(body).not.toContain("To check an id, run the lookup")
+  })
+
   test("a missing file is a failure the caller reports, never a throw", () => {
     const loaded = bundledSkill(() => {
       throw new Error("ENOENT: no such file")

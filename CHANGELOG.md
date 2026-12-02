@@ -22,7 +22,10 @@ All notable changes to this project are documented here. The format follows
 - A bundled skill, `vibe-agent-host-tools`, registered on OpenCode's skill registry when the plugin activates rather
   than written into a skill folder: the bridged `skill` tool serves it beside the user's own skills, OpenCode lists it
   in its skill guidance, and it goes away with the plugin. It maps the bridged host tools — which tool to reach for,
-  how to delegate with `subagent` on a named model, and how to look a model id up through `execute`.
+  how to delegate with `subagent` on a named model, and how to look a model id up through `execute` after a refusal.
+- A session's first prompt opens its `<opencode-system>` block with one sentence: the tools and skills OpenCode names
+  there load through `mcp_opencode_host`, and the bundled skill is named once it registered. Without it, a model reads
+  a skill id in that block, finds it in no tool of its own, and concludes the skill does not exist.
 
 ### Changed
 
@@ -43,11 +46,11 @@ All notable changes to this project are documented here. The format follows
 - The reasoning-level selector is resolved by its ACP `thought_level` category instead of the literal `thinking` id,
   which Vibe 3.2.0 moved to that category while keeping the id (`vibe/acp/utils.py:212-224`).
 - `subagent`'s advertised description now carries what a first call needs. `model` is `provider/model` or
-  `provider/model#variant`, passed exactly as the user gave it or left out so the child runs on the agent's own model;
-  `agent` must be a subagent, because a primary agent cannot be a child; and an unclear id is checked with
-  `tools.opencode.models` inside `execute`, the only reachable form of OpenCode's `models` tool, which is published as
-  CodeMode and never travels as a tool of its own. It also names the skill that maps the rest, and the `skill` steer
-  says the skills OpenCode lists load through the bridged tool.
+  `provider/model#variant`, written exactly as the user gave it and called at once, or left out so the child runs on the
+  agent's own model; `agent` takes a subagent, because a primary agent fails. Only the refusal
+  `Model "<provider>/<id>" is not available.` earns a lookup, which runs `tools.opencode.models` inside `execute` —
+  the only reachable form of OpenCode's `models` tool, which is published as CodeMode and never travels as a tool of
+  its own. The `skill` steer says the skills OpenCode lists load through the bridged tool.
 
 ### Fixed
 

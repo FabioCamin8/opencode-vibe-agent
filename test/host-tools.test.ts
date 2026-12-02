@@ -57,6 +57,7 @@ import {
   PASSED_TOOLS,
   text,
   toolCalls,
+  systemPrompt,
   userPrompt,
   waitFor,
   type Harness,
@@ -358,6 +359,87 @@ describe("hostTools off ([] or null) is byte-identical to 0.1.1", () => {
   })
 })
 
+/** The system block every case below forwards, and the user message that follows it. */
+const SYSTEM = "You are OpenCode."
+
+/** The exact seed a fresh session is prompted with: the render, written out. */
+function seed(system: string): string {
+  return [
+    "<opencode-transcript>",
+    "<opencode-system>",
+    system,
+    "</opencode-system>",
+    "<user>",
+    "hello",
+    "</user>",
+    "</opencode-transcript>",
+  ].join("\n")
+}
+
+describe("the seed's bridge note", () => {
+  test("with the bridge on, the block opens with one sentence naming the tool and the skill", async () => {
+    // Live: the first view of the skill was this block's `<available_skills>`, nothing said
+    // the ids there load through the bridge, so the parent decided the skill did not exist
+    // and never called `mcp_opencode_host.skill`. The note lives in the block because that
+    // is what the model reads first (§4.6).
+    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
+    await h.ready()
+    h.sessions.skillRegistered("vibe-agent-host-tools")
+    await h.drive({ prompt: systemPrompt(SYSTEM, "hello") })
+    expect(h.prompts()).toEqual([
+      seed(
+        "Tools and skills named in this block are OpenCode's. Call them through your mcp_opencode_host tools: load " +
+          "a skill listed here with mcp_opencode_host.skill, and read the vibe-agent-host-tools skill first when " +
+          "you need to delegate, ask the user, or track todos.\n" +
+          SYSTEM,
+      ),
+    ])
+    await h.dispose()
+  })
+
+  test("the skill is named only when it registered, and the sentence ends cleanly without it", async () => {
+    // A host whose skill domain has no `transform` still bridges the tools, so the note
+    // stays; naming a skill that would not load is the one thing it must not do.
+    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
+    await h.ready()
+    await h.drive({ prompt: systemPrompt(SYSTEM, "hello") })
+    expect(h.prompts()).toEqual([
+      seed(
+        "Tools and skills named in this block are OpenCode's. Call them through your mcp_opencode_host tools: load " +
+          "a skill listed here with mcp_opencode_host.skill.\n" +
+          SYSTEM,
+      ),
+    ])
+    await h.dispose()
+  })
+
+  test("with the bridge off the block is exactly what it was before the note existed", async () => {
+    const h = harness({ turns: [[{ text: "a" }]] })
+    await h.drive({ prompt: systemPrompt(SYSTEM, "hello") })
+    expect(h.prompts()).toEqual([seed(SYSTEM)])
+    await h.dispose()
+  })
+
+  test("the note stays out of the lineage: a later turn that extends the conversation is not re-seeded", async () => {
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { hostTools: [] })
+    await h.ready()
+    h.sessions.skillRegistered("vibe-agent-host-tools")
+    await h.drive({ prompt: systemPrompt(SYSTEM, "hello") })
+    await h.drive({
+      prompt: [
+        { role: "system", content: SYSTEM },
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+        { role: "user", content: [{ type: "text", text: "again" }] },
+      ],
+    })
+    // What the lineage check hashes is `keys` and `users`, and both are built from user
+    // messages alone: the second request carries only the message Vibe has not seen.
+    expect(h.prompts()).toHaveLength(2)
+    expect(h.prompts()[1]).toBe("<user>\nagain\n</user>")
+    await h.dispose()
+  })
+})
+
 describe("the bridge attach", () => {
   test("hostTools on declares the private server with the token in env and the session in argv", async () => {
     const storage = new MemoryStorage()
@@ -509,33 +591,33 @@ describe("the bridge attach", () => {
     expect(described.subagent).toBe(`${TOOL_STEERS.subagent!} ${PASSED_TOOLS[0]!.description!}`)
   })
 
-  test("the subagent steer carries the four facts a first call needs, and stays short", () => {
+  test("the subagent steer takes one decision path: call at once, look the id up only after the error", () => {
     const steer = TOOL_STEERS.subagent!
     // The background rule survives: it is the reason this steer exists at all.
     expect(steer).toContain("runs in the background")
     expect(steer).toContain("Do not wait or poll for it")
-    // `model`: both accepted forms, the pass-as-given rule, and the omit case. Live:
+    // `model`: both accepted forms and the pass-as-written rule. Live,
     // `vibe-agent/zai-glm-5-3-flash#high` was recorded exactly, so the variant form is
     // carried verbatim rather than stripped.
-    expect(steer).toContain("provider/model#variant")
-    expect(steer).toContain("exactly as given")
+    expect(steer).toContain("`provider/model` or `provider/model#variant`")
+    expect(steer).toContain("exactly as written")
     expect(steer).toContain("leave `model` out")
+    // The lookup is the retry, never the first move. Live, "when an id is unclear ... look
+    // it up" sent a parent hunting for a `models` tool although the user had written all
+    // three ids; the wording now ties the search to the refusal that earns it.
+    const refusal = steer.indexOf("is not available.")
+    expect(refusal).toBeGreaterThan(-1)
+    expect(steer.indexOf("tools.opencode.models")).toBeGreaterThan(refusal)
+    expect(steer).toContain("only then")
+    expect(steer).toContain("starts nothing")
     // `agent`: a subagent and never a primary agent, which is what `Agent orchestrator
     // cannot run as a subagent` reported live.
-    expect(steer).toContain("a primary agent cannot be a child")
-    // The lookup route live-proved: `execute` runs CodeMode, and `models` is reachable
-    // only inside it, with this exact call form. The refusal text behind a guess is the
-    // host's own, quoted so the model recognises it.
-    expect(steer).toContain("execute")
-    expect(steer).toContain("tools.opencode.models")
-    expect(steer).toContain("is not available.")
-    // The map for everything else, and how to load it. Live, a parent read the id out of
-    // OpenCode's listed skills, decided its own list did not carry it, and never called
-    // the bridged `skill` tool, so the pointer names the tool as well as the id.
-    expect(steer).toContain("vibe-agent-host-tools")
-    expect(steer).toContain("bridged `skill` tool")
+    expect(steer).toContain("a primary agent fails")
     // The host's own words have to stay readable behind this prefix.
     expect(steer.length).toBeLessThan(1000)
+    // The skill pointer moved to the seed's note, where the model reads it before it has
+    // searched for anything.
+    expect(steer).not.toContain("vibe-agent-host-tools")
   })
 
   test("the skill steer says the skills listed in the instructions load through it", () => {
