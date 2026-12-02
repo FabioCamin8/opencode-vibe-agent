@@ -130,18 +130,25 @@ export const NATIVE_TOOL_NAMES: ReadonlySet<string> = new Set([
 ])
 
 /**
- * The one sentence prefixed to the advertised description of a host tool whose
- * capability Vibe also has natively, so the model picks the host's version: OpenCode's
+ * The leading sentence prefixed to the advertised description of a host tool, so the
+ * model reads it before the host's own words, for either of two reasons: a capability
+ * Vibe also has natively, where the host's version is the one to pick — OpenCode's
  * `todowrite`, `question` and `skill` render in the user's interface and read OpenCode's
  * own skill folders, while Vibe's `todo`, `ask_user_question` and `skill` act on none of
- * that. Closed on purpose — a name absent here is advertised with the host's description
- * untouched.
+ * that — or, for `subagent`, a background child whose result the model cannot see inside
+ * its own turn: OpenCode runs the child in the background and its result arrives as a
+ * new message only after the turn ends, so the model must not wait or poll for it (live,
+ * it parked on its native `self.wait` for up to 5 minutes). Closed on purpose — a name
+ * absent here is advertised with the host's description untouched.
  */
 export const TOOL_STEERS: Readonly<Record<string, string>> = {
   todowrite: "Use this instead of your built-in `todo` tool: it is shown in the user's OpenCode interface.",
   question:
     "Use this instead of your built-in `ask_user_question` tool: it is shown in the user's OpenCode interface.",
   skill: "Use this instead of your built-in `skill` tool: it reads the user's OpenCode skills.",
+  subagent:
+    "The child runs in the background and its result arrives as a new message only after this turn ends. " +
+    "Do not wait or poll for it, including with your own wait tool: finish your remaining steps and end the turn.",
 }
 
 /**

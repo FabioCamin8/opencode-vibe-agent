@@ -163,6 +163,20 @@ async function advertised(
   return { h, names }
 }
 
+/**
+ * The descriptions the bridge offered Vibe for one request, as the fake logged them for
+ * `tools/list`: the harness driven once with `tools`, name → description.
+ */
+async function descriptions(tools: LanguageModelV3CallOptions["tools"]): Promise<Record<string, string>> {
+  const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
+  await h.ready()
+  await h.drive({ prompt: userPrompt("one"), tools })
+  // SAFETY: the fake logs the descriptions it was handed, name → description.
+  const described = await waitFor(() => h.entries("mcp-tools")[0]?.descriptions as Record<string, string> | undefined)
+  await h.dispose()
+  return described
+}
+
 /** Waits for the park to be injected into a live turn. */
 async function parked(turn: { parts: Array<{ type: string; toolCallId?: string }> }): Promise<string> {
   // SAFETY: `injected` only matches a `tool-call`, the one part kind whose id is a string.
@@ -414,30 +428,30 @@ describe("the bridge attach", () => {
   })
 
   test("a tool whose capability Vibe also has natively is steered by its advertised description", async () => {
-    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
-    await h.ready()
-    await h.drive({
-      prompt: userPrompt("one"),
-      tools: [
-        ...PASSED_TOOLS,
-        TODO_TOOL,
-        { type: "function" as const, name: "question", description: "Ask the user", inputSchema: { type: "object" } },
-        { type: "function" as const, name: "skill", description: "Run a skill", inputSchema: { type: "object" } },
-      ],
-    })
-    const described = await waitFor(
-      // SAFETY: the fake logs the descriptions it was handed, name → description.
-      () => h.entries("mcp-tools")[0]?.descriptions as Record<string, string> | undefined,
-    )
-    // The closed mapping: exactly the three tools Vibe duplicates, nothing else.
-    expect(Object.keys(TOOL_STEERS).sort()).toEqual(["question", "skill", "todowrite"])
+    const described = await descriptions([
+      ...PASSED_TOOLS,
+      TODO_TOOL,
+      { type: "function" as const, name: "question", description: "Ask the user", inputSchema: { type: "object" } },
+      { type: "function" as const, name: "skill", description: "Run a skill", inputSchema: { type: "object" } },
+      { type: "function" as const, name: "codesearch", description: "search the codebase", inputSchema: { type: "object" } },
+    ])
+    // The closed mapping: exactly the four steered tools, nothing else.
+    expect(Object.keys(TOOL_STEERS).sort()).toEqual(["question", "skill", "subagent", "todowrite"])
     expect(described.todowrite!.startsWith(TOOL_STEERS.todowrite!)).toBe(true)
     expect(described.question!.startsWith(TOOL_STEERS.question!)).toBe(true)
     expect(described.skill!.startsWith(TOOL_STEERS.skill!)).toBe(true)
     // The host's own words survive behind the steer, and an unrelated tool is untouched.
     expect(described.todowrite).toContain("Replace the todo list")
-    expect(described.subagent).toBe(PASSED_TOOLS[0]!.description!)
-    await h.dispose()
+    expect(described.codesearch).toBe("search the codebase")
+  })
+
+  test("the subagent tool's advertised description is exactly its steer followed by the host's words", async () => {
+    const described = await descriptions(PASSED)
+    // Live: the background child answered at once, yet Vibe parked on its own wait tool
+    // for up to 5 minutes because nothing told it the result only arrives after its
+    // turn ends. The exact composition is asserted: steer, one space, then the host's
+    // own description.
+    expect(described.subagent).toBe(`${TOOL_STEERS.subagent!} ${PASSED_TOOLS[0]!.description!}`)
   })
 
   test("a request whose tools carry no `subagent` says so once per session", async () => {

@@ -98,7 +98,9 @@ it cannot be enumerated at activation, and a typo narrows instead of failing. Tw
 costing the session: a name outside MCP's `^[A-Za-z0-9_-]{1,64}$`, and an `inputSchema` that is not an object schema,
 each logged once per session as `tools.skipped` with the reason. `todowrite`, `question` and `skill` are advertised with
 one leading sentence that points the model at the host's version, because those render in OpenCode's interface and read
-OpenCode's skill folders.
+OpenCode's skill folders. `subagent` is advertised with one saying its child runs in the background and its result
+arrives as a new message only after the turn ends, so the model must not wait or poll for it, including with its own
+wait tool, but finish its remaining steps and end the turn.
 A request that passes no `subagent` leaves the session with no delegation tool at all, which is said once as
 `tools.no-delegation`. Because a Vibe-hosted session has no OpenCode prompt attached, a policy `ask` for a bridged tool
 is rejected immediately with a diagnostic that names the tool and the OpenCode permission rule to allow (for example
