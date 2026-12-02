@@ -422,8 +422,18 @@ async function main() {
     },
     // `--permission default` is the run that observes what OpenCode's own policy does with a
     // bridged call when nothing allows it: the drawing board has no rule, so the answer is
-    // whatever this build asks by default.
-    ...(args.permission === "default" ? {} : { permissions: [{ action: "subagent", resource: "general", effect: "allow" }] }),
+    // whatever this build asks by default. Every bridged tool this scenario exercises is
+    // allowed explicitly, because a policy `ask` on a bridged tool is the one thing an
+    // unattended run cannot answer: the plugin rejects it as published and the park fails
+    // (ARCHITECTURE §4.6), which would measure the policy instead of the scenario.
+    ...(args.permission === "default"
+      ? {}
+      : {
+          permissions: [
+            { action: "subagent", resource: "general", effect: "allow" },
+            { action: "skill", resource: "*", effect: "allow" },
+          ],
+        }),
   })
 
   // OpenCode's own credential store, read once from the operator's home: the run's
@@ -726,13 +736,16 @@ async function main() {
         idle = 0
       }
       // Sustained staleness, not a wall-clock cap: a model doing real work keeps producing
-      // messages or notes, and a run that produces neither for 90 s is not going to finish.
+      // messages or notes, and a run that produces neither for four minutes is not going to
+      // finish. The window is four minutes because a model that thinks before its first tool
+      // call emits nothing at all meanwhile: at 90 s one live run was cut mid-reasoning,
+      // with an empty `permission` table and four completed tool calls behind it.
       const mark = seen.size + announced.size
       if (mark !== progressMark) {
         progressMark = mark
         lastProgressAt = Date.now()
-      } else if (Date.now() - lastProgressAt > 90000) {
-        stopReason = "no new message or plugin note for 90 s while the turn was open"
+      } else if (Date.now() - lastProgressAt > 240000) {
+        stopReason = "no new message or plugin note for 240 s while the turn was open"
         whisper(`${stopReason}; stopping the run`)
         break
       }
