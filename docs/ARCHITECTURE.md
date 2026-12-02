@@ -95,16 +95,26 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
 - The first prompt of a Vibe session carries the OpenCode system/role instructions for the task, followed by the user
   input. Later prompts carry every user input admitted since the last delivered one, in order (normally one message).
   Vibe keeps the history, so the provider-side prefix cache is reused. The forwarded instructions omit the
-  `Instructions from: <path>` blocks for the two `AGENTS.md` files Vibe is certain to load itself — the session
-  directory's own, and `VIBE_HOME`'s — because OpenCode renders each instruction file into that prompt and Vibe reads
-  the same files itself. A block has no delimiter of its own — OpenCode joins the parts of that system message with a
-  blank line and puts the date, the environment and the selected agent's instructions after the last file block — so
-  its extent is the header followed by exactly what the file holds now, compared with line endings and a leading
-  byte-order mark treated as equal because the read path in between may normalise them. Anything else at that
-  position is content the plugin cannot vouch for, and it travels unchanged. A parent directory's `AGENTS.md` and a
-  subdirectory's still travel: Vibe reads a parent's only through its own trust store, and a subdirectory's only when
-  the model opens a file beneath it. `CLAUDE.md`, OpenCode's own config `AGENTS.md` and any block this build does not
-  recognise travel unchanged.
+  `Instructions from: <path>` blocks for the two `AGENTS.md` files Vibe loads itself — the session directory's own, and
+  `VIBE_HOME`'s — because OpenCode renders each instruction file into that prompt and Vibe reads the same files itself.
+  The directory's own file is dropped only when that session's latest `session/new` or `session/load` answer reported
+  `_meta.workspace_trust.status === "trusted"` (vibe/acp/agent.py:1840-1851): Vibe builds its whole project layer from a
+  trusted cwd (vibe/core/config/harness_files/_harness_manager.py:140-153), so an untrusted directory means it read no
+  project file at all, and stripping the block there deletes the project's instructions instead of de-duplicating them —
+  the loss a live run on an untrusted session measured. Any other status, a missing or malformed `_meta`, and a session
+  that has not answered yet all keep the block, and the seed is rendered once the session is open so a first prompt is
+  decided by the `session/new` answer and a reopened one by the `load`'s. `session` trust also loads the file
+  (vibe/core/trusted_folders.py:359-374) and the block is kept anyway: only the durable `trusted` word is taken as proof,
+  which can cost a duplicate but never a loss. `VIBE_HOME`'s file is not trust-gated — `load_user_doc` reads it whenever
+  the `user` source is on (same file, 274-282), and `vibe-acp` always initialises that manager with `("user", "project")`
+  (vibe/acp/entrypoint.py:124) — so its block goes on the content match alone. A block has no delimiter of its own —
+  OpenCode joins the parts of that system message with a blank line and puts the date, the environment and the selected
+  agent's instructions after the last file block — so its extent is the header followed by exactly what the file holds
+  now, compared with line endings and a leading byte-order mark treated as equal because the read path in between may
+  normalise them. Anything else at that position is content the plugin cannot vouch for, and it travels unchanged. A
+  parent directory's `AGENTS.md` and a subdirectory's still travel: Vibe reads a parent's only through its own trust
+  store, and a subdirectory's only when the model opens a file beneath it. `CLAUDE.md`, OpenCode's own config
+  `AGENTS.md` and any block this build does not recognise travel unchanged.
 - Attached images are prompt content, not filenames. `initialize` records
   `agentCapabilities.promptCapabilities.image`; the model advertises `input: ["text", "image"]` only when it is true, and
   a prompt carries the image blocks of exactly the messages it delivers, beside their rendered text. The text render

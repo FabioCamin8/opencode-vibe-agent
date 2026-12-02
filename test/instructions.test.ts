@@ -5,7 +5,7 @@
 // block can be lost. A shape this build does not recognise is forwarded unchanged.
 
 import { describe, expect, test } from "bun:test"
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
@@ -18,7 +18,10 @@ const ROOT = mkdtempSync(join(tmpdir(), "vibe-instructions-"))
 const CWD = join(ROOT, "app")
 const VIBE_HOME = join(ROOT, "vibe-home")
 const OPENCODE = join(ROOT, "xdg", "opencode")
-const SOURCES = { cwd: CWD, vibeHome: VIBE_HOME, opencodeConfig: OPENCODE }
+// The session directory is trusted here, because that is the only status under which
+// Vibe reads `<cwd>/AGENTS.md` itself (ARCHITECTURE §3.2).
+const SOURCES = { cwd: CWD, vibeHome: VIBE_HOME, opencodeConfig: OPENCODE, projectTrusted: true }
+const UNTRUSTED = { ...SOURCES, projectTrusted: false }
 
 /** Writes a file the strip may read, creating its directory. */
 function write(path: string, content: string): void {
@@ -78,7 +81,31 @@ describe("instruction de-duplication", () => {
     expect(stripLoadedInstructions(text, SOURCES)).toBe(text)
   })
 
+  test("the project block goes only when Vibe reported the directory trusted", () => {
+    write(join(CWD, "AGENTS.md"), "PROJECT RULES")
+    const text = system(projectBlock(), DATE, AGENT)
+    expect(stripLoadedInstructions(text, SOURCES)).toBe(system(DATE, AGENT))
+    // Every other answer — `untrusted`, `session`, a status this build does not know, or
+    // no answer at all — keeps the block: Vibe then never read the file, so the copy
+    // OpenCode rendered is the only copy (ARCHITECTURE §3.2). A duplicate costs tokens; a
+    // wrong drop loses the project's instructions, which is the failure Task 9 measured.
+    expect(stripLoadedInstructions(text, UNTRUSTED)).toBe(text)
+  })
+
+  test("the user doc is dropped whatever the directory's trust says", () => {
+    // `load_user_doc` reads `<VIBE_HOME>/AGENTS.md` whenever the `user` source is on
+    // (vibe/core/config/harness_files/_harness_manager.py:274-282), and `vibe-acp`
+    // initialises that manager with `("user", "project")` (vibe/acp/entrypoint.py:124).
+    // Trust gates the project layer, never the user doc.
+    write(join(VIBE_HOME, "AGENTS.md"), "USER DOC")
+    const text = system(block(join(VIBE_HOME, "AGENTS.md"), "USER DOC"), DATE)
+    expect(stripLoadedInstructions(text, UNTRUSTED)).toBe(DATE)
+  })
+
   test("an unreadable file is forwarded unchanged", () => {
+    // The file is gone between OpenCode's render and this request, so there is nothing
+    // to compare the block against.
+    rmSync(join(CWD, "AGENTS.md"), { force: true })
     const text = system(projectBlock(), DATE, AGENT)
     expect(stripLoadedInstructions(text, SOURCES)).toBe(text)
   })
@@ -269,6 +296,7 @@ describe("instruction de-duplication", () => {
       cwd: CWD,
       vibeHome: custom,
       opencodeConfig: join("C:/xdg", "opencode"),
+      projectTrusted: false,
     })
     // No cwd is no session to compare against: nothing is stripped.
     expect(instructionSources({}, undefined)).toBeUndefined()
@@ -277,6 +305,15 @@ describe("instruction de-duplication", () => {
       cwd: CWD,
       vibeHome: join(homedir(), ".vibe"),
       opencodeConfig: join(homedir(), ".config", "opencode"),
+      projectTrusted: false,
     })
+    // Only Vibe's own `trusted` loads the project layer: `session` (an in-memory decision
+    // for this run) and `untrusted` do not reach this comparison, and an answer that never
+    // came is not evidence either. The conservative side is keeping the block.
+    expect(instructionSources({}, CWD, "trusted")!.projectTrusted).toBe(true)
+    for (const status of ["session", "untrusted"] as const) {
+      expect(instructionSources({}, CWD, status)!.projectTrusted).toBe(false)
+    }
+    expect(instructionSources({}, CWD, undefined)!.projectTrusted).toBe(false)
   })
 })

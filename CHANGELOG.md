@@ -44,13 +44,16 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 
 - The project's `AGENTS.md` reached Vibe twice: OpenCode renders instruction files into the system prompt as
-  `Instructions from: <path>` blocks, and Vibe loads the same files itself. Only the blocks Vibe loads — `AGENTS.md` in
-  `VIBE_HOME`, and `AGENTS.md` at the session directory — are dropped now; an `AGENTS.md` in a parent or
-  subdirectory, `CLAUDE.md`, OpenCode's own `~/.config/opencode/AGENTS.md` and anything outside the tree still travel,
-  and a layout this build does not recognise is forwarded unchanged. A block is removed only where the text is the
-  header followed by exactly what that file holds now, so the date, the environment and the selected agent's
-  instructions OpenCode appends after the last file block all reach Vibe; a render whose content does not match is
-  forwarded untouched.
+  `Instructions from: <path>` blocks, and Vibe loads the same files itself. Only the blocks Vibe loads are dropped
+  now — `AGENTS.md` in `VIBE_HOME`, and `AGENTS.md` at the session directory — and the directory's own only when that
+  session's `session/new` or `session/load` answer reported the directory `trusted` in `_meta.workspace_trust`, because
+  an untrusted directory means Vibe read no project file at all and stripping the block would delete the project's
+  instructions rather than de-duplicate them. Any other status, a missing `_meta` and a session with no answer yet keep
+  the block. An `AGENTS.md` in a parent or subdirectory, `CLAUDE.md`, OpenCode's own `~/.config/opencode/AGENTS.md` and
+  anything outside the tree still travel, and a layout this build does not recognise is forwarded unchanged. A block
+  is removed only where the text is the header followed by exactly what that file holds now, so the date, the
+  environment and the selected agent's instructions OpenCode appends after the last file block all reach Vibe; a render
+  whose content does not match is forwarded untouched.
 - A background notification enqueued between two requests no longer disappears on a reload: the pending notification
   id set is persisted in the session row by every writer, and an id leaves it only where an accepted prompt commits it.
   A restored id is published from the second request after the reload, because the row is read while the first one is

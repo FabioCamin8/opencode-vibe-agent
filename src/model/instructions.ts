@@ -5,8 +5,21 @@
 // own system prompt, so forwarding every block says everything twice. Only the files Vibe
 // is certain to have read are dropped, and there are exactly two:
 //
-//   - `<cwd>/AGENTS.md`, the session directory's own file;
-//   - `<VIBE_HOME>/AGENTS.md` (`VIBE_HOME`, else `~/.vibe`), the user doc.
+//   - `<cwd>/AGENTS.md`, the session directory's own file — but only when the session's
+//     latest `session/new` or `session/load` answer reported that directory `trusted`
+//     in `_meta.workspace_trust.status` (vibe/acp/agent.py:1840-1851). Vibe builds the
+//     project layer from a trusted cwd alone, so an untrusted or unreported directory
+//     reaches no project file at all, and dropping the block there loses the project's
+//     instructions instead of de-duplicating them
+//     (vibe/core/config/harness_files/_harness_manager.py:140-153). A `session` status
+//     does load the file too — the trust store counts a session decision as trusted
+//     (vibe/core/trusted_folders.py:359-374) — and the block is kept anyway: only the
+//     durable `trusted` report is taken as proof, so that case costs a duplicate rather
+//     than ever risking a loss;
+//   - `<VIBE_HOME>/AGENTS.md` (`VIBE_HOME`, else `~/.vibe`), the user doc, which
+//     `load_user_doc` reads whenever the `user` source is on (same file, 274-282) — the
+//     source `vibe-acp` always initialises it with (vibe/acp/entrypoint.py:124), so it
+//     needs no trust report.
 //
 // An ancestor of cwd is not certain. Vibe walks from the project root up to
 // `find_trust_root(root) or root` (vibe/core/config/harness_files/_harness_manager.py:
@@ -35,6 +48,7 @@
 // does not have is a mismatch.
 
 import { readFileSync } from "node:fs"
+import type { WorkspaceTrust } from "../acp/client.ts"
 import { homedir } from "node:os"
 import { basename, isAbsolute, join, relative, resolve } from "node:path"
 
@@ -46,16 +60,31 @@ const BOM = 0xfeff
 const WINDOWS = process.platform === "win32"
 
 export interface InstructionSources {
-  /** The session directory: Vibe loads exactly `AGENTS.md` here, never above or below it. */
+  /** The session directory: Vibe loads exactly `AGENTS.md` here, and only when trusted. */
   readonly cwd: string
   /** Vibe's own home (`VIBE_HOME`, else `~/.vibe`): it loads exactly `AGENTS.md` here. */
   readonly vibeHome: string
   /** OpenCode's config home, whose `AGENTS.md` is never the user doc. */
   readonly opencodeConfig: string
+  /**
+   * Whether the session's latest `session/new` or `session/load` answer said this
+   * directory is `trusted` — the only status under which Vibe reads `<cwd>/AGENTS.md`
+   * (vibe/core/config/harness_files/_harness_manager.py:140-153). `false` unless it did:
+   * another status, no `_meta`, or no answer yet keeps the block.
+   */
+  readonly projectTrusted: boolean
 }
 
-/** The sources for one session, or `undefined` when there is no directory to compare against. */
-export function instructionSources(env: NodeJS.ProcessEnv, cwd?: string): InstructionSources | undefined {
+/**
+ * The sources for one session, or `undefined` when there is no directory to compare
+ * against. `trust` is the raw `_meta.workspace_trust.status` of that session's latest
+ * `session/new` or `session/load` answer, if any.
+ */
+export function instructionSources(
+  env: NodeJS.ProcessEnv,
+  cwd?: string,
+  trust?: WorkspaceTrust,
+): InstructionSources | undefined {
   if (cwd === undefined) return undefined
   const home = homedir()
   const configHome = env.XDG_CONFIG_HOME || join(home, ".config")
@@ -63,6 +92,9 @@ export function instructionSources(env: NodeJS.ProcessEnv, cwd?: string): Instru
     cwd,
     vibeHome: resolveVibeHome(env.VIBE_HOME, cwd),
     opencodeConfig: join(configHome, "opencode"),
+    // Vibe's own literal, and nothing looser: a status it may add, a spelling it may
+    // change, or an answer that never came all mean "not proven loaded".
+    projectTrusted: trust === "trusted",
   }
 }
 
@@ -100,17 +132,18 @@ function ownAgents(directory: string, path: string): boolean {
 
 /**
  * The file Vibe 3.2.0 is certain to read itself for this rendered path, or `undefined`:
- * the session directory's own `AGENTS.md`, and the user doc at `<VIBE_HOME>/AGENTS.md`
- * (vibe/core/config/harness_files/_harness_manager.py:272-282, vibe/core/trusted_folders.py:408).
- * The returned path is the absolute one to read, so a spelling difference on Windows
- * cannot make the comparison fail at the filesystem.
+ * the session directory's own `AGENTS.md` when the session reported that directory
+ * trusted, and the user doc at `<VIBE_HOME>/AGENTS.md`, which is not trust-gated
+ * (vibe/core/config/harness_files/_harness_manager.py:140-153, 274-282). The returned
+ * path is the absolute one to read, so a spelling difference on Windows cannot make the
+ * comparison fail at the filesystem.
  */
 function loadedFile(path: string, sources: InstructionSources): string | undefined {
   if (basename(path).toLowerCase() !== AGENTS.toLowerCase()) return undefined
   // OpenCode's own config home is Vibe's never: it reads <VIBE_HOME>, not ~/.config. Kept
   // even when a session happens to run there, which is the fail-safe side of the trade.
   if (within(sources.opencodeConfig, path)) return undefined
-  if (ownAgents(sources.cwd, path)) return resolve(sources.cwd, AGENTS)
+  if (sources.projectTrusted && ownAgents(sources.cwd, path)) return resolve(sources.cwd, AGENTS)
   if (ownAgents(sources.vibeHome, path)) return resolve(sources.vibeHome, AGENTS)
   return undefined
 }
