@@ -373,6 +373,13 @@ fixed 60 s MCP bound is the only clock. Abandonment (transport close,
 cancel, step abort, turn end, dispose) fails the park closed with an `isError` result and discards any late native
 result — a tool that may have executed is never replayed. The child's later result arrives as a wake (§3.9).
 
+The bridge also ships its own map. `skills/vibe-agent-host-tools/SKILL.md` is registered on OpenCode's skill domain
+with `ctx.skill.transform` when the plugin activates and disposed with it, so `skill` serves it beside the user's own
+skills, the host lists it in the skill guidance it renders (`skill/instructions.ts`), and nothing is written into a
+skill folder. The entry is the frontmatter split off the body, the pairing the host's own scanner makes
+(`config/plugin/skill-file.ts`): the id is the directory name and `path` is the file. A domain that publishes no
+`transform` registers nothing, logs `skill.disabled` once, and leaves the bridge working (§2.4).
+
 ## 5. Credentials and billing
 
 - Authentication stays inside the official runtime; the plugin never reads, stores or forwards a credential.

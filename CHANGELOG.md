@@ -19,6 +19,10 @@ All notable changes to this project are documented here. The format follows
   must be an absolute path to an existing file and anything else fails activation.
 - A TUI entrypoint (`exports["./tui"]`, `src/tui.ts`) meant to show a missing or too-old runtime as a toast at
   startup. In OpenCode 2.4.3 the toast does not appear; see Known limitations.
+- A bundled skill, `vibe-agent-host-tools`, registered on OpenCode's skill registry when the plugin activates rather
+  than written into a skill folder: the bridged `skill` tool serves it beside the user's own skills, OpenCode lists it
+  in its skill guidance, and it goes away with the plugin. It maps the bridged host tools — which tool to reach for,
+  how to delegate with `subagent` on a named model, and how to look a model id up through `execute`.
 
 ### Changed
 

@@ -114,6 +114,16 @@ bridge and only the bridge: no bridge process, no MCP server declared in a sessi
 exposed. Everything else 0.2.0 changed still holds — the AGENTS.md de-duplication, the 3.2.0 runtime floor with its
 placeholder model, and the `thought_level` reasoning-level lookup.
 
+### The bundled skill
+
+The package ships one skill, `skills/vibe-agent-host-tools/SKILL.md`, and registers it on OpenCode's own skill registry
+when the plugin activates: the `skill` tool serves it beside the user's own skills, OpenCode lists it in its skill
+guidance, and it goes when the plugin is disposed. Nothing is written into a skill folder, so no machine needs write
+access to one. It is a map of the tools this bridge offers — which tool to reach for, how to delegate with `subagent`
+on a named model, and how to look a model id up through `execute` — and it is written to stand on its own in a primary
+session, in a child session and in a setup with no other plugin installed. A host whose skill registry publishes no
+`transform` registers nothing, logs `skill.disabled` once, and keeps serving.
+
 ### The startup notice
 
 When the runtime is missing or below 3.2.0, the notice is the placeholder model's reply: pick

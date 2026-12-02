@@ -14,17 +14,23 @@ import { listTarball } from "./lib/tarball.mjs";
 const root = path.resolve(import.meta.dirname, "..");
 const artifact = await verifyReleaseArtifact(process.argv[2] ?? "package-artifacts");
 
-/** Every `.ts` file under `src/`, as an archive path. */
-async function runtimeFiles(directory = path.join(root, "src"), prefix = "package/src") {
+/**
+ * Every shipped file with one extension under a directory, as an archive path. The
+ * runtime is the typescript sources; the skill is the markdown it loads.
+ */
+async function shippedFiles(extension, directory, prefix) {
   const found = [];
   for (const entry of await readdir(directory, { withFileTypes: true })) {
     const full = path.join(directory, entry.name);
     const archivePath = `${prefix}/${entry.name}`;
-    if (entry.isDirectory()) found.push(...(await runtimeFiles(full, archivePath)));
-    else if (entry.isFile() && entry.name.endsWith(".ts")) found.push(archivePath);
+    if (entry.isDirectory()) found.push(...(await shippedFiles(extension, full, archivePath)));
+    else if (entry.isFile() && entry.name.endsWith(extension)) found.push(archivePath);
   }
   return found;
 }
+
+const runtimeFiles = () => shippedFiles(".ts", path.join(root, "src"), "package/src");
+const skillFiles = () => shippedFiles(".md", path.join(root, "skills"), "package/skills");
 
 const rootFiles = [
   "package/package.json",
@@ -35,7 +41,7 @@ const rootFiles = [
   "package/CHANGELOG.md",
   "package/docs/ARCHITECTURE.md",
 ];
-const expected = new Set([...rootFiles, ...(await runtimeFiles())]);
+const expected = new Set([...rootFiles, ...(await runtimeFiles()), ...(await skillFiles())]);
 
 const entries = listTarball(artifact.tarballPath);
 const present = new Set(entries.filter((entry) => entry.type === "file").map((entry) => entry.path));

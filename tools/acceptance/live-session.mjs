@@ -370,6 +370,8 @@ async function main() {
   } else {
     fs.cpSync(path.join(pluginRoot, "src"), path.join(pluginDir, "src"), { recursive: true })
     fs.copyFileSync(path.join(pluginRoot, "package.json"), path.join(pluginDir, "package.json"))
+    // The bundled skill is read from the package it ships in, so the copy carries it.
+    fs.cpSync(path.join(pluginRoot, "skills"), path.join(pluginDir, "skills"), { recursive: true })
     fs.cpSync(path.join(pluginRoot, "node_modules"), path.join(pluginDir, "node_modules"), { recursive: true })
   }
   const tapDir = path.join(runDir, "tap")
