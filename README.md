@@ -506,13 +506,34 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   published before then, so the notification is delivered with the second request. An id leaves the pending set only
   where an accepted prompt commits it.
 
-## Known limitations
+## Known limitations and planned work
 
+### Known limitations in 0.2.0
+
+- **The first start with an empty cache takes 20–35 s before Vibe's models appear.** Discovery reads each model's
+  reasoning levels by switching Vibe to that model, 2–4 s each. A message sent in that window fails with "Model
+  unavailable"; send it again once the models are listed. Later starts use the cached list
+  ([Models and reasoning effort](#models-and-reasoning-effort)).
+- **A session's first message waits about 8–14 s for Vibe to start.** Every OpenCode session starts its own
+  `vibe-acp` process on its first message — a subagent child on a `vibe-agent` model included — and later messages
+  in the session reuse the process ([Parallel agents](#parallel-agents)).
+- **A delegated `subagent` child runs in the background.** Its later result reaches the session as a wake, delivered
+  after Vibe ends its current turn.
 - **Host MCP tools are capped at 60 s.** Vibe caps every tool call provided by an ACP *client* at 60 s, and this
   plugin declares its bridged tools that way, so with `hostTools` at its default every bridged call is under that cap.
   A call that is not fails closed with an `isError` result and the step aborts, rather than hanging.
   Servers you configure in Vibe's own `config.toml` run natively inside Vibe and are not affected. Upstream:
   [mistral-vibe#1692](https://github.com/mistralai/mistral-vibe/issues/1692).
+- **The tools offered to a Vibe session are fixed for that session.** Vibe has no per-tool switch over ACP and asks
+  a server for its tools once, so a tool that appears later arrives with the next session
+  ([Options](#options)).
+- **Title and compaction requests are not served by Vibe models.** Vibe keeps its own title and compaction, and this
+  provider serves only primary requests, so OpenCode has to be told explicitly: set `agents.title.model` and
+  `agents.compaction.model` to a non-Vibe model
+  ([Title and compaction need a non-Vibe model](#title-and-compaction-need-a-non-vibe-model)).
+- **Operations Vibe performs without asking never reach OpenCode's permission rules.** It is not a guarantee that
+  OpenCode sees everything: operations Vibe never asks about still bypass it
+  ([What OpenCode does and does not decide](#what-opencode-does-and-does-not-decide)).
 - **Approval feedback is grouped by session.** No OpenCode tool-call id reaches a provider, so OpenCode's UI attributes
   a relayed approval to the session, not to a specific message.
 - **Vibe writes to its own home.** Applying `model` and `thinking` persists them as your Vibe CLI defaults, and Vibe
@@ -542,6 +563,18 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 - **Local, non-managed deployments only.** The organisation-managed Team plan is refused.
 - **The context window is read from Vibe's catalogue, not from ACP.** A model missing from that file keeps OpenCode's
   200 000 default.
+
+### Planned for 0.3.0
+
+- Reading reasoning levels from Vibe's model catalogue instead of switching Vibe to each model, to shorten the first
+  start.
+- A Vibe process started in advance, so a new session or a subagent child does not wait for it on its first message.
+- `subagent_wait`: waiting for a child inside one tool call.
+- Delivering a message typed during a bridged call into the running turn.
+- Per-session tool toggles, if Vibe adds a switch for them.
+- An OpenCode-native mode in which Vibe's own built-in tools are off.
+- The startup notice in the GUI app, which the TUI already shows
+  ([The startup notice](#the-startup-notice)).
 
 ### Diagnostics
 

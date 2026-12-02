@@ -69,6 +69,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Deferred to 0.3.0
 
+- Catalogue-based reasoning levels: reading each model's levels from Vibe's model catalogue instead of switching Vibe
+  to that model, which is what makes a first start with an empty cache take tens of seconds.
+- A Vibe process started in advance, so a new session's or a subagent child's first message does not wait for one.
 - The steer change: a message typed while a bridged call runs is delivered, but not folded into the running turn.
 - `subagent_wait`: waiting on a child inside one tool call, bounded by the tool's own semantics rather than a plugin
   deadline.
