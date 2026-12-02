@@ -74,15 +74,16 @@ restart. The provider appears as **Vibe Agent** (`vibe-agent`).
 | `bridgeBinary` | absolute path | The JavaScript runtime that runs the private host-tool bridge. Must be an absolute path to an existing file — anything else fails activation. Defaults to `node` on `PATH`; with no runtime at all the bridge is disabled with a `hostTools.disabled` log line and everything else keeps working. |
 
 When `binary` is unset the plugin looks, in order, at `VIBE_ACP_PATH`, the absolute entries of `PATH`, and the `uv`
-tool directory: `~/.local/bin`, then `UV_TOOL_BIN_DIR`, then `UV_TOOL_DIR/mistral-vibe`. Another application's private
-runtime directory is never searched — a managed copy is that application's to upgrade, and this plugin needs a runtime
-it can trust to be current. The `binary` option still points at a managed copy. A candidate is accepted only when it is
-an absolute path to an existing file and `realpath` resolves it to one; a relative `PATH` entry is skipped, so nothing
-resolves against the current working directory. That is the whole check: the executable is followed to its target and
-no ownership, mode or provenance test is made, and a `PATH` entry is trusted the way any CLI trusts it. The resolved
-path and the version it reports are logged once per activation
-(`[vibe-agent] runtime.resolved … v3.2.0`). When nothing is found — or the runtime reports a version below 3.2.0 —
-activation still succeeds, with exactly one placeholder model (`vibe-agent/vibe-not-installed` or
+tool directory: `UV_TOOL_BIN_DIR` when it is set, else `XDG_BIN_HOME`, then `$XDG_DATA_HOME/../bin`, then
+`~/.local/bin`; and, when `UV_TOOL_DIR` is set, the tool's own environment at `UV_TOOL_DIR/mistral-vibe/bin`
+(`Scripts` on Windows). Another application's private runtime directory is never searched — a managed copy is that
+application's to upgrade, and this plugin needs a runtime it can trust to be current. The `binary` option still points
+at a managed copy. A candidate is accepted only when it is an absolute path to an existing file and `realpath`
+resolves it to one; a relative `PATH` entry is skipped, so nothing resolves against the current working directory. That
+is the whole check: the executable is followed to its target and no ownership, mode or provenance test is made, and a
+`PATH` entry is trusted the way any CLI trusts it. The resolved path and the version it reports are logged once per
+activation (`[vibe-agent] runtime.resolved … v3.2.0`). When nothing is found — or the runtime reports a version below
+3.2.0 — activation still succeeds, with exactly one placeholder model (`vibe-agent/vibe-not-installed` or
 `vibe-agent/vibe-outdated`) whose reply is the command that fixes it, and the TUI shows the same sentence at startup.
 A user with no usable runtime can still select that model and read the fix.
 
@@ -133,8 +134,9 @@ cd opencode-vibe-agent && bun install
 
 ## Sign in (once)
 
-1. Install the official runtime so `vibe-acp` exists: `uv tool install mistral-vibe`, which installs into
-   `~/.local/bin` (on `PATH`, and the last automatic search root). `uv tool upgrade mistral-vibe` updates it.
+1. Install the official runtime so `vibe-acp` exists: `uv tool install mistral-vibe`, which links it into uv's
+   executable directory — `~/.local/bin` by default, on `PATH` and one of the automatic search roots.
+   `uv tool upgrade mistral-vibe` updates it.
 2. Sign in with Vibe's own setup flow, on the account that holds the Vibe subscription:
 
    ```sh

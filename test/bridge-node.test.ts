@@ -15,9 +15,9 @@ import { createServer, type Server, type Socket } from "node:net"
 
 import { tmpdir } from "node:os"
 
-import { createInterface } from "node:readline"
-
 import { join } from "node:path"
+
+import { createInterface } from "node:readline"
 
 import { locateNode } from "../src/runtime/locate.ts"
 

@@ -39,13 +39,15 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   (kill-on-close) or a POSIX process group assigned before the first ACP byte.
 
   The runtime itself is resolved once per activation: the `binary` option, `VIBE_ACP_PATH`, the absolute entries of
-  `PATH`, then the `uv` tool directory (`~/.local/bin`, `UV_TOOL_BIN_DIR`, `UV_TOOL_DIR/mistral-vibe`). Another
-  application's private runtime directory is deliberately not searched — it is that application's to upgrade, and
-  pinning this plugin to it would make this plugin's floor that application's release schedule; the `binary` option
-  still points at it. The resolved path and the version it reports (`vibe-acp --version`) are logged once. A runtime
-  below `MIN_VIBE_VERSION` (3.2.0, the release whose reasoning-level selector and host-tool descriptor this build is
-  written against) is a *resolution failure* whose message names `uv tool upgrade mistral-vibe`, as finding none names
-  `uv tool install mistral-vibe` — and neither throws. Activation still succeeds: the provider publishes exactly one
+  `PATH`, then the `uv` tool directory: uv's executable directory (`UV_TOOL_BIN_DIR` when set, else `XDG_BIN_HOME`,
+  `$XDG_DATA_HOME/../bin`, `~/.local/bin`) and, when `UV_TOOL_DIR` is set, `UV_TOOL_DIR/mistral-vibe/bin`
+  (`Scripts` on Windows) — the environment uv gives the tool, never the tool's root. Another application's private
+  runtime directory is deliberately not searched — it is that application's to upgrade, and pinning this plugin to it
+  would make this plugin's floor that application's release schedule; the `binary` option still points at it. The
+  resolved path and the version it reports (`vibe-acp --version`) are logged once. A runtime below `MIN_VIBE_VERSION`
+  (3.2.0, the release whose reasoning-level selector and host-tool descriptor this build is written against) is a
+  *resolution failure* whose message names `uv tool upgrade mistral-vibe`, as finding none names `uv tool install
+  mistral-vibe` — and neither throws. Activation still succeeds: the provider publishes exactly one
   placeholder model (`vibe-agent/vibe-not-installed` or `vibe-agent/vibe-outdated`), discovery and the catalogue cache
   are skipped, and a request to that model streams that message as ordinary assistant text and finishes with `stop`, so
   the fix reads the same in the TUI and the GUI. A TUI entrypoint (§3.10) toasts the same sentence at startup. Neither
