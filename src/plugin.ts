@@ -39,7 +39,6 @@ import {
 import {
   Sessions,
   type DirectorySource,
-  type PendingPermission,
   type SessionStore,
 } from "./acp/sessions.ts"
 import type { BridgeOptions } from "./acp/bridge.ts"
@@ -139,16 +138,12 @@ export default Plugin.define({
           ctx.permission.assert(input as unknown as Parameters<typeof ctx.permission.assert>[0]),
         ...(hostTools === undefined ? {} : { hostTools }),
         ...(bridge === undefined ? {} : { bridge }),
-        // The pending-permission surface, used only to reject an unattended ask
-        // for a bridged tool as soon as it is published.
+        // The permission surface, used only to reject the one request an unattended ask
+        // for a bridged tool published, as soon as it is published.
         ...(bridge === undefined
           ? {}
           : {
               permissionWatch: {
-                list: async (sessionID: string) =>
-                  (await Effect.runPromise(
-                    ctx.permission.list({ sessionID } as unknown as Parameters<typeof ctx.permission.list>[0]),
-                  )) as ReadonlyArray<PendingPermission>,
                 reply: async (sessionID: string, requestID: string, decision: "reject", message?: string) => {
                   await Effect.runPromise(
                     ctx.permission.reply({
@@ -253,11 +248,25 @@ export default Plugin.define({
             .pipe(
               Stream.runForEach((event) =>
                 Effect.promise(async () => {
+                  // The request's own id and the tool call it belongs to: the plugin rejects
+                  // exactly that request, and only when the call is a park it injected.
                   const data = (event as {
-                    data?: { sessionID?: string; action?: string; resources?: ReadonlyArray<string> }
+                    data?: {
+                      id?: string
+                      sessionID?: string
+                      action?: string
+                      resources?: ReadonlyArray<string>
+                      source?: { id?: string }
+                    }
                   }).data
-                  if (!data?.sessionID || typeof data.action !== "string") return
-                  await sessions.permissionAsked({ sessionID: data.sessionID, action: data.action, resources: data.resources })
+                  if (data?.sessionID === undefined || data.action === undefined) return
+                  await sessions.permissionAsked({
+                    sessionID: data.sessionID,
+                    action: data.action,
+                    resources: data.resources,
+                    requestID: data.id,
+                    toolCallId: data.source?.id,
+                  })
                 }),
               ),
               Effect.catchCause(() => Effect.void),

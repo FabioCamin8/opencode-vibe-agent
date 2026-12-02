@@ -141,25 +141,17 @@ export interface SessionOptions {
   /** How the private bridge is run; required when `hostTools` is set. */
   readonly bridge?: BridgeOptions
   /**
-   * The host's pending-permission surface (`ctx.permission.list` / `reply`),
-   * used to reject an unattended ask for a bridged tool as soon as it is
+   * The host's permission surface (`ctx.permission.reply`), used to reject the
+   * one request an unattended ask for a bridged tool published, as soon as it is
    * published (ARCHITECTURE §4.6). `permission.allows` is not forwarded to
-   * plugins, so this is the only way to see a pending request.
+   * plugins, and the event names the request it is about, so nothing else is
+   * needed to answer exactly that one.
    */
   readonly permissionWatch?: PermissionWatch
 }
 
-/** One pending permission request, as `permission.list` reports it. */
-export interface PendingPermission {
-  readonly id: string
-  readonly sessionID: string
-  readonly action: string
-  readonly resources?: ReadonlyArray<string>
-}
-
 /** The forwarded slice of the host's permission domain. */
 export interface PermissionWatch {
-  list(sessionID: string): Promise<ReadonlyArray<PendingPermission>>
   reply(sessionID: string, requestID: string, decision: "reject", message?: string): Promise<void>
 }
 
@@ -2044,43 +2036,45 @@ export class Sessions {
   }
 
   /**
-   * A `permission.asked` event for a bridged tool (ARCHITECTURE §4.6). A
-   * Vibe-hosted session never has an OpenCode UI attached, so a pending ask for
-   * one of our parks is by definition unattended: the request is rejected as
-   * soon as it is published and the park is failed with a diagnostic that names
-   * the tool and the policy fix. Asks for tools that are not bridged, or for
-   * sessions this registry is not serving, are never touched.
+   * A `permission.asked` event for one of our bridged calls (ARCHITECTURE §4.6). A
+   * Vibe-hosted session never has an OpenCode UI attached, so a pending ask for the
+   * native tool a park injected is by definition unattended: that request is rejected as
+   * soon as it is published and the park is failed with a diagnostic that names the tool
+   * and the policy fix. The ask is tied to the park by the call it belongs to — the host
+   * stamps the call it is executing in `source.id`, and the park knows the id it injected
+   * — so an ask for another call, even one with the same action and resources, is left
+   * alone: rejecting it would answer somebody else's prompt for them.
    */
-  async permissionAsked(data: { sessionID: string; action: string; resources?: ReadonlyArray<string> }): Promise<void> {
-    if (this.bridge === undefined) return
+  async permissionAsked(data: {
+    readonly sessionID: string
+    readonly action: string
+    readonly resources?: ReadonlyArray<string>
+    /** The pending request's own id (`permission.asked`'s `id`), which is what gets rejected. */
+    readonly requestID?: string
+    /** The tool call it belongs to (`source.id`), which is what ties it to a park. */
+    readonly toolCallId?: string
+  }): Promise<void> {
+    if (this.bridge === undefined || data.toolCallId === undefined) return
     const entry = this.entries.get(data.sessionID)
     const live = entry?.live
     if (!entry || !live || live.fenced.value) return
     const park = [...this.parks.values()].find(
-      // At most one park of this session is ever injected — `onBridgeCall` refuses a
-      // second — so this is the park the ask belongs to, whatever action it named.
-      // Matching on the action would miss every tool whose native action is not its own
-      // name and leave that ask to Vibe's 60 s cap instead of rejecting it.
-      (candidate) => candidate.sessionID === data.sessionID && candidate.state === "injected",
+      (candidate) =>
+        candidate.sessionID === data.sessionID &&
+        candidate.state === "injected" &&
+        candidate.toolCallId === data.toolCallId,
     )
     if (!park) return
     const resources = data.resources ?? park.resources
     const watch = this.options.permissionWatch
-    if (watch !== undefined) {
+    if (watch !== undefined && data.requestID !== undefined) {
       try {
-        const pending = await watch.list(data.sessionID)
-        const request =
-          pending.find(
-            (item) => item.action === data.action && sameResources(item.resources, resources),
-          ) ?? pending.find((item) => item.action === data.action)
-        if (request !== undefined) {
-          await watch.reply(
-            data.sessionID,
-            request.id,
-            "reject",
-            `vibe-agent: unattended ask for the bridged tool ${park.tool} in a Vibe-hosted session`,
-          )
-        }
+        await watch.reply(
+          data.sessionID,
+          data.requestID,
+          "reject",
+          `vibe-agent: unattended ask for the bridged tool ${park.tool} in a Vibe-hosted session`,
+        )
       } catch {
         // Fail closed below regardless of what the host answered.
       }
@@ -2494,11 +2488,6 @@ function valueOf(rawInput: unknown, field: string): string | undefined {
 }
 
 /** Whether two resource lists name the same thing, order-insensitively. */
-function sameResources(left: ReadonlyArray<string> | undefined, right: ReadonlyArray<string>): boolean {
-  if (left === undefined) return true
-  return left.length === right.length && left.every((resource) => right.includes(resource))
-}
-
 /** Whether a stored value is an array of strings. */
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((entry) => typeof entry === "string")

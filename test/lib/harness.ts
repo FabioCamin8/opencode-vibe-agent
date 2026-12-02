@@ -17,7 +17,6 @@ import { Effect } from "effect"
 import {
   Sessions,
   type DirectorySource,
-  type PendingPermission,
   type PermissionWatch,
   type RunInput,
   type SessionStore,
@@ -212,17 +211,11 @@ export interface LiveTurn {
   readonly done: Promise<Settled>
 }
 
-/** A pending-permission surface a test controls, as `ctx.permission` would be. */
+/** A permission surface a test controls, as `ctx.permission` would be. */
 export class MemoryPermissionWatch implements PermissionWatch {
-  readonly pending: PendingPermission[] = []
   readonly replies: Array<{ sessionID: string; requestID: string; decision: string; message?: string }> = []
-  async list(sessionID: string): Promise<ReadonlyArray<PendingPermission>> {
-    return this.pending.filter((request) => request.sessionID === sessionID)
-  }
   async reply(sessionID: string, requestID: string, decision: "reject", message?: string): Promise<void> {
     this.replies.push({ sessionID, requestID, decision, ...(message === undefined ? {} : { message }) })
-    const index = this.pending.findIndex((request) => request.id === requestID)
-    if (index >= 0) this.pending.splice(index, 1)
   }
 }
 

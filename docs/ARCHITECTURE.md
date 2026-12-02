@@ -337,12 +337,15 @@ each request's stream is well formed on its own. With no continuation the park i
 below, never by another timer.
 
 A Vibe-hosted session has no OpenCode UI attached, so a policy `ask` for a bridged tool is by definition unattended:
-the `permission.asked` event is matched against the pending park and rejected as published (`permission.list` +
-`permission.reply`, since `permission.allows` is not forwarded to plugins), and the park fails with an `isError`
-diagnostic naming the tool and telling the operator to allow it in OpenCode policy (e.g.
-`{permissions:[{action:"subagent",resource:"general",effect:"allow"}]}`) or run it from OpenCode directly — a refusal
-with an explanation, never a silent deny, and never touching tools that are not bridged or sessions not served. There
-is no parked-call deadline anywhere: Vibe's own fixed 60 s MCP bound is the only clock. Abandonment (transport close,
+the `permission.asked` event is tied to the park by the tool call it belongs to (`source.id`, which is the call the
+plugin injected), and that one request is rejected as published — `permission.reply` on the event's own `id`, since
+`permission.allows` is not forwarded to plugins — and the park fails with an `isError` diagnostic naming the tool and
+telling the operator to allow it in OpenCode policy (e.g.
+`{permissions:[{action:"subagent",resource:"general",effect:"allow"}]}`) or run it from OpenCode directly. That is a
+refusal with an explanation, never a silent deny, and it never touches another call's ask, a tool that is not
+bridged, or a session this registry does not serve. An ask that names no call at all is left alone too: it is not
+evidence that the parked call is the one being asked about. There is no parked-call deadline anywhere: Vibe's own
+fixed 60 s MCP bound is the only clock. Abandonment (transport close,
 cancel, step abort, turn end, dispose) fails the park closed with an `isError` result and discards any late native
 result — a tool that may have executed is never replayed. The child's later result arrives as a wake (§3.9).
 
@@ -380,12 +383,13 @@ reloading the location or restarting OpenCode recovers it (§3.8).
 Unverified against the host: four bridge integration points are exercised in the suite only against the fake ACP
 agent, never against a live OpenCode — the `context` hook publishing `event.options["wakes"]` that core wraps into
 `providerOptions["vibe-agent"]` (§3.9), the `session.inbox.enqueued` payload whose `inboxID` must equal the message id
-of the request that carries it (§3.9), the `permission.asked` payload's `sessionID`/`action`/`resources` (§4.6), and the
-continuation request's shape: that the parked call's native result sits in the request's last `role: "tool"` message,
-however the host orders the messages around it — a steer typed while the native tool runs is promoted into the running
-turn and recorded as a user message after the just-written tool result, so the result need not be the request's last
-message (§4.6). The mitigation in code reads only the last tool message and takes the result from it, and park retirement
-keeps a replayed historical result from matching a live park. A live OpenCode run with `hostTools` on confirms each: a
+of the request that carries it (§3.9), the `permission.asked` payload's `sessionID`/`action`/`resources`/`id` and its
+`source.id` (§4.6), and the continuation request's shape: that the parked call's native result sits in the request's
+last `role: "tool"` message, however the host orders the messages around it — a steer typed while the native tool
+runs is promoted into the running turn and recorded as a user message after the just-written tool result, so the
+result need not be the request's last message (§4.6). The mitigation in code reads only the last tool message and
+takes the result from it, and park retirement keeps a replayed historical result from matching a live park. A live
+OpenCode run with `hostTools` on confirms each: a
 subagent wake arriving inside the model's provider options, an enqueued notification id matching a later request's
 message id, a policy ask for a bridged tool publishing the event with those fields, and a steer typed during a bridged call
 showing the next request carrying the native result in its last tool message.

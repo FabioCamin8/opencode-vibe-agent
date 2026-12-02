@@ -698,10 +698,15 @@ describe("a parked bridged call", () => {
     await h.ready()
     try {
       const turn1 = h.driveLive({ prompt: userPrompt("plan it"), tools: PASSED })
-      await parked(turn1)
-      // The park is matched by session and injected state, never by action: a tool whose
-      // native action differs from its name would otherwise wait out Vibe's MCP cap.
-      await h.sessions.permissionAsked({ sessionID: "session-1", action: "edit" })
+      const toolCallId = await parked(turn1)
+      // The park is matched by the call the ask names, never by action: a tool whose native
+      // action differs from its name would otherwise wait out Vibe's MCP cap.
+      await h.sessions.permissionAsked({
+        sessionID: "session-1",
+        action: "edit",
+        requestID: "per_1",
+        toolCallId,
+      })
       const diagnostic = await abandonedWith(h, "unattended permission ask")
       expect(diagnostic).toContain("todowrite")
       // The ask's own action is what the diagnostic reports and suggests a policy for.
@@ -734,8 +739,13 @@ describe("a parked bridged call", () => {
     await h.ready()
     try {
       const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
-      await parked(turn1)
-      await h.sessions.permissionAsked({ sessionID: "session-1", action: "subagent" })
+      const toolCallId = await parked(turn1)
+      await h.sessions.permissionAsked({
+        sessionID: "session-1",
+        action: "subagent",
+        requestID: "per_1",
+        toolCallId,
+      })
       // No agent named: the resource falls back to the one OpenCode uses for a plain child.
       expect(await abandonedWith(h, "unattended permission ask")).toContain('resource:"general"')
       expect(h.sessions.parkCount).toBe(0)
@@ -866,9 +876,8 @@ describe("a parked bridged call", () => {
     await h.dispose()
   })
 
-  test("an unattended policy ask is rejected as published and fails the park with the diagnostic", async () => {
+  test("the ask its own call raised is rejected as published and fails the park with the diagnostic", async () => {
     const watch = new MemoryPermissionWatch()
-    watch.pending.push({ id: "per_1", sessionID: "session-1", action: "subagent", resources: ["general"] })
     const h = harness({ turns: [DELEGATE_TURN] }, {
       hostTools: ["subagent"],
       permissionWatch: watch,
@@ -876,29 +885,70 @@ describe("a parked bridged call", () => {
     })
     await h.ready()
     const turn1 = h.driveLive({ prompt: userPrompt("go") })
-    await parked(turn1)
-    // The native tool's assert published a pending ask; it is unattended.
-    await h.sessions.permissionAsked({ sessionID: "session-1", action: "subagent", resources: ["general"] })
+    const toolCallId = await parked(turn1)
+    // The native tool's assert published a pending ask for the call the park injected; a
+    // Vibe-hosted session has nobody to answer it.
+    await h.sessions.permissionAsked({
+      sessionID: "session-1",
+      action: "subagent",
+      resources: ["general"],
+      requestID: "per_1",
+      toolCallId,
+    })
     const diagnostic = await abandonedWith(h, "unattended permission ask")
     expect(diagnostic).toContain("subagent")
     expect(diagnostic).toContain('action:"subagent"')
     expect(diagnostic).toContain('resource:"general"')
     expect(diagnostic).toContain('effect:"allow"')
     expect(diagnostic).toContain("run the subagent call from OpenCode directly")
-    // The pending request was rejected, not left for a human.
+    // Exactly that request was rejected, and the park failed closed.
     expect(watch.replies).toHaveLength(1)
-    expect(watch.replies[0]!.decision).toBe("reject")
-    expect(watch.replies[0]!.requestID).toBe("per_1")
-    expect(watch.pending).toHaveLength(0)
+    expect(watch.replies[0]).toMatchObject({ sessionID: "session-1", requestID: "per_1", decision: "reject" })
+    expect(h.sessions.parkCount).toBe(0)
     await turn1.done
-    // Asks that are not a bridged tool of a served session are never touched.
-    watch.pending.push({ id: "per_2", sessionID: "session-1", action: "edit", resources: ["a.txt"] })
-    watch.pending.push({ id: "per_3", sessionID: "session-other", action: "subagent", resources: ["general"] })
-    await h.sessions.permissionAsked({ sessionID: "session-1", action: "edit", resources: ["a.txt"] })
-    await h.sessions.permissionAsked({ sessionID: "session-other", action: "subagent", resources: ["general"] })
+    // An ask for another session, or for another tool of the same one, is never touched.
+    await h.sessions.permissionAsked({
+      sessionID: "session-1",
+      action: "edit",
+      resources: ["a.txt"],
+      requestID: "per_2",
+      toolCallId: "call-somebody-else",
+    })
+    await h.sessions.permissionAsked({
+      sessionID: "session-other",
+      action: "subagent",
+      resources: ["general"],
+      requestID: "per_3",
+      toolCallId,
+    })
     expect(watch.replies).toHaveLength(1)
-    expect(watch.pending.map((request) => request.id)).toEqual(["per_2", "per_3"])
     await h.dispose()
+  })
+
+  test("an ask that names another call, or none, leaves the park alone", async () => {
+    const { h, turn1, toolCallId } = await parkedTurn()
+    try {
+      // Another tool of the same session asks for the same action while the park waits: the
+      // request is the user's to answer, and rejecting it by action alone would swallow it
+      // and abandon a park nobody asked about.
+      await h.sessions.permissionAsked({
+        sessionID: "session-1",
+        action: "subagent",
+        requestID: "per_other",
+        toolCallId: "call-of-another-tool",
+      })
+      expect(h.sessions.parkCount).toBe(1)
+      // A payload naming no call at all is not evidence about this one either.
+      await h.sessions.permissionAsked({ sessionID: "session-1", action: "subagent", requestID: "per_bare" })
+      expect(h.sessions.parkCount).toBe(1)
+      expect(h.events.some((entry) => entry.event === "park.abandoned")).toBe(false)
+      // The park is still live: its own continuation resolves it normally.
+      await h.settle({ prompt: continuation("delegate this", toolCallId, { type: "text", value: "done" }) })
+      await turn1.done
+      expect(h.events.some((entry) => entry.event === "park.abandoned")).toBe(false)
+    } finally {
+      await h.dispose()
+    }
   })
 
   test("parks are bound to their own session", async () => {
