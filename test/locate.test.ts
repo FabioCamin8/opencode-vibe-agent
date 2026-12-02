@@ -28,6 +28,19 @@ function fake(dir: string): string {
   return path
 }
 
+/**
+ * A binary that never answers `--version`: it blocks on its own stdin, which the
+ * probe holds open, so only the probe's bound ends it. A script the platform
+ * runs itself — `set /p` inside cmd on Windows, `read` inside sh elsewhere —
+ * with no grandchild a timeout kill could orphan.
+ */
+function hanging(dir: string): string {
+  const path = join(dir, process.platform === "win32" ? "probe-hang.cmd" : "probe-hang")
+  const body = process.platform === "win32" ? "@echo off\r\nset /p x=\r\n" : "#!/bin/sh\nread x\n"
+  writeFileSync(path, body, { mode: 0o755 })
+  return path
+}
+
 describe("binary lookup", () => {
   test("a relative PATH entry and a relative option never select a binary", () => {
     const dir = binDir()
@@ -135,7 +148,7 @@ describe("lookup roots", () => {
 })
 
 describe("the runtime this build accepts", () => {
-  const probe = (text: string | undefined) => () => text
+  const probe = (text: string | undefined) => async () => text
 
   /** The refusal a resolution produced; a resolved runtime fails the test here. */
   function failure(resolution: RuntimeResolution): RuntimeFailure {
@@ -152,19 +165,19 @@ describe("the runtime this build accepts", () => {
     expect(atLeast("4.0.0", "3.2.0")).toBe(true)
   })
 
-  test("the version is read from the banner the runtime prints", () => {
-    expect(vibeVersion("C:/x/vibe-acp.exe", probe("vibe-acp 3.2.0\r\n"))).toBe("3.2.0")
-    expect(vibeVersion("C:/x/vibe-acp.exe", probe("vibe-acp 3.2.0\n"))).toBe("3.2.0")
-    expect(vibeVersion("C:/x/vibe-acp.exe", probe("vibe-acp dev-build"))).toBeUndefined()
-    expect(vibeVersion("C:/x/vibe-acp.exe", probe(""))).toBeUndefined()
-    expect(vibeVersion("C:/x/vibe-acp.exe", probe(undefined))).toBeUndefined()
+  test("the version is read from the banner the runtime prints", async () => {
+    expect(await vibeVersion("C:/x/vibe-acp.exe", probe("vibe-acp 3.2.0\r\n"))).toBe("3.2.0")
+    expect(await vibeVersion("C:/x/vibe-acp.exe", probe("vibe-acp 3.2.0\n"))).toBe("3.2.0")
+    expect(await vibeVersion("C:/x/vibe-acp.exe", probe("vibe-acp dev-build"))).toBeUndefined()
+    expect(await vibeVersion("C:/x/vibe-acp.exe", probe(""))).toBeUndefined()
+    expect(await vibeVersion("C:/x/vibe-acp.exe", probe(undefined))).toBeUndefined()
   })
 
-  test("a runtime below the floor is refused, and the message names the upgrade", () => {
+  test("a runtime below the floor is refused, and the message names the upgrade", async () => {
     const dir = binDir()
     try {
       const exe = fake(dir)
-      const refused = failure(resolveRuntime({ binary: exe, env: {}, home: tmpdir(), run: probe("vibe-acp 3.1.4\r\n") }))
+      const refused = failure(await resolveRuntime({ binary: exe, env: {}, home: tmpdir(), run: probe("vibe-acp 3.1.4\r\n") }))
       expect(refused.runtime).toBeUndefined()
       // The kind is what activation branches on to pick the placeholder model (D8).
       expect(refused.reason).toBe("outdated")
@@ -177,11 +190,11 @@ describe("the runtime this build accepts", () => {
     }
   })
 
-  test("an unparsed version is accepted, so a renamed banner cannot lock anyone out", () => {
+  test("an unparsed version is accepted, so a renamed banner cannot lock anyone out", async () => {
     const dir = binDir()
     try {
       const exe = fake(dir)
-      const resolved = resolveRuntime({ binary: exe, env: {}, home: tmpdir(), run: probe("vibe-acp nightly") })
+      const resolved = await resolveRuntime({ binary: exe, env: {}, home: tmpdir(), run: probe("vibe-acp nightly") })
       expect(resolved.error).toBeUndefined()
       expect(resolved.runtime).toEqual({ binary: realpathSync(exe) })
     } finally {
@@ -189,10 +202,10 @@ describe("the runtime this build accepts", () => {
     }
   })
 
-  test("finding nothing is a refusal that carries the install command", () => {
+  test("finding nothing is a refusal that carries the install command", async () => {
     const home = mkdtempSync(join(tmpdir(), "vibe-locate-home-"))
     try {
-      const refused = failure(resolveRuntime({ env: { PATH: "" }, home }))
+      const refused = failure(await resolveRuntime({ env: { PATH: "" }, home }))
       expect(refused.runtime).toBeUndefined()
       expect(refused.reason).toBe("missing")
       expect(refused.error).toContain("uv tool install mistral-vibe")
@@ -203,13 +216,35 @@ describe("the runtime this build accepts", () => {
     }
   })
 
-  test("a runtime at the floor resolves with its version", () => {
+  test("a runtime at the floor resolves with its version", async () => {
     const dir = binDir()
     try {
       const exe = fake(dir)
-      const resolved = resolveRuntime({ binary: exe, env: {}, home: tmpdir(), run: probe("vibe-acp 3.2.0\r\n") })
+      const resolved = await resolveRuntime({ binary: exe, env: {}, home: tmpdir(), run: probe("vibe-acp 3.2.0\r\n") })
       expect(resolved.error).toBeUndefined()
       expect(resolved.runtime).toEqual({ binary: realpathSync(exe), version: "3.2.0" })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("a probe that outlasts its bound reads as unparsed, and never freezes the loop", async () => {
+    const dir = binDir()
+    try {
+      const exe = hanging(dir)
+      // A timer due well inside the bound: if the probe blocked the event loop,
+      // this could only fire after the probe settled, not before it.
+      const firedAt = new Promise<number>((resolve) => setTimeout(() => resolve(performance.now()), 40))
+      const started = performance.now()
+      const resolved = await resolveRuntime({ binary: exe, env: {}, home: tmpdir(), probeTimeoutMs: 250 })
+      const settled = performance.now()
+      // Today's timeout outcome: no banner arrived, so the runtime is accepted
+      // with no version — an unparsed banner is never a refusal (§2.4).
+      expect(resolved.error).toBeUndefined()
+      expect(resolved.runtime).toEqual({ binary: realpathSync(exe) })
+      // The bound ended the probe; nothing exited or failed early.
+      expect(settled - started).toBeGreaterThanOrEqual(200)
+      expect(await firedAt).toBeLessThan(settled)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

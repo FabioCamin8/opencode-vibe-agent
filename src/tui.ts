@@ -17,16 +17,17 @@ export interface StartupToast {
 /**
  * What one TUI startup says, or `undefined` when there is nothing to say. This runs the
  * same `resolveRuntime` activation runs: a second read of the same facts, not a second
- * copy of the rule — and one `--version` spawn, bounded, at startup only.
+ * copy of the rule — and one `--version` spawn, bounded, at startup only, awaited so
+ * the TUI's own loop is never frozen while the runtime answers.
  */
-export function startupToast(
+export async function startupToast(
   options: unknown,
   locate: Parameters<typeof resolveRuntime>[0] = {},
-): StartupToast | undefined {
+): Promise<StartupToast | undefined> {
   // SAFETY: the TUI hands the plugin its own `options`; this reads one field of it.
   const raw = (options as { binary?: unknown } | undefined)?.binary
   const binary = typeof raw === "string" && raw.length > 0 ? raw : undefined
-  const resolved = resolveRuntime(binary === undefined ? locate : { ...locate, binary })
+  const resolved = await resolveRuntime(binary === undefined ? locate : { ...locate, binary })
   if (resolved.runtime !== undefined) return undefined
   return {
     title: "Vibe Agent",
@@ -42,8 +43,8 @@ export function startupToast(
 // the host's dependencies.
 const plugin: Plugin.Definition = {
   id: PLUGIN_ID,
-  setup: ({ ui, options }) => {
-    const toast = startupToast(options)
+  setup: async ({ ui, options }) => {
+    const toast = await startupToast(options)
     if (toast !== undefined) ui.toast.show({ variant: "error", duration: 20_000, ...toast })
   },
 }
