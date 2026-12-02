@@ -5,7 +5,9 @@
 // admitted since the last delivered one. The first prompt of a Vibe session
 // carries the OpenCode system/role instructions as well, and the one fallback —
 // a request that no longer extends the delivered messages — renders the whole
-// visible conversation as plain text instead (the seed below).
+// visible conversation as plain text instead (the seed below). The project and
+// user `AGENTS.md` files Vibe loads itself are removed from that system message,
+// because Vibe composes them into its own prompt (`instructions.ts`).
 //
 // Nothing is ever sent as a tool RPC; an earlier tool result is text like any
 // other. The render is deterministic per message, which is what the lineage
@@ -13,6 +15,7 @@
 
 import { createHash } from "node:crypto"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
+import { stripLoadedInstructions, type InstructionSources } from "./instructions.ts"
 
 const SYSTEM_OPEN = "<opencode-system>"
 const SYSTEM_CLOSE = "</opencode-system>"
@@ -100,9 +103,12 @@ function block(role: string, lines: ReadonlyArray<string>): string {
  * error is indistinguishable from the in-turn one with the same code — so the
  * session would stay uncertain over an attachment that provably never arrived.
  * Not sending it is the only fix that cannot guess wrong.
+ *
+ * Exported because a tool result crosses the MCP boundary as the same blocks: an
+ * image Vibe would reject is not offered as one (ARCHITECTURE §4.6).
  */
-const ACP_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024
+export const ACP_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 /** Vibe counts image blocks per prompt, and this provider sends one prompt per turn. */
 export const MAX_IMAGES_PER_PROMPT = 8
 
@@ -113,12 +119,12 @@ export const MAX_IMAGES_PER_PROMPT = 8
  * decoder failure there has the same cost as a wrong media type here.
  */
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/
-function canonicalBase64(data: string): boolean {
+export function canonicalBase64(data: string): boolean {
   return data.length % 4 === 0 && BASE64.test(data)
 }
 
 /** The bytes a base64 payload decodes to, without decoding it. */
-function decodedBytes(data: string): number {
+export function decodedBytes(data: string): number {
   const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0
   return Math.floor((data.length * 3) / 4) - padding
 }
@@ -173,8 +179,18 @@ function keyOf(text: string, images: ReadonlyArray<ImageBlock>): string {
 /**
  * Renders the whole visible prompt. Roles become tags even for a single message,
  * so the shape of a one-message request is the shape of every later turn.
+ *
+ * `note` is the plugin's own sentence, opened in the system block ahead of whatever
+ * OpenCode forwarded (`bridgeNote`). It is not an instruction file, so it survives the
+ * strip: a system message that carried nothing but files Vibe already has still tells
+ * the model how to reach OpenCode's tools. It never reaches a user block, so the
+ * lineage keys are the same with or without it.
  */
-export function transcript(prompt: LanguageModelV3Prompt): Rendered {
+export function transcript(
+  prompt: LanguageModelV3Prompt,
+  sources?: InstructionSources,
+  note?: string,
+): Rendered {
   const blocks: string[] = []
   const users: string[] = []
   const userImages: Array<ReadonlyArray<ImageBlock>> = []
@@ -182,7 +198,13 @@ export function transcript(prompt: LanguageModelV3Prompt): Rendered {
   for (const message of prompt) {
     if (message.role === "system") {
       const text = typeof message.content === "string" ? message.content : textOf(message.content).join("\n")
-      blocks.push([SYSTEM_OPEN, text, SYSTEM_CLOSE].join("\n"))
+      const forwarded = sources === undefined ? text : stripLoadedInstructions(text, sources)
+      const body = note === undefined ? forwarded : forwarded.length === 0 ? note : `${note}\n${forwarded}`
+      // Everything Vibe already holds: there is nothing left to say. A system message that
+      // was empty to begin with is still forwarded, exactly as 0.1.1 rendered it — nothing
+      // was stripped from it, so nothing about it is this module's to drop.
+      if (body.length === 0 && text.length !== 0) continue
+      blocks.push([SYSTEM_OPEN, body, SYSTEM_CLOSE].join("\n"))
       continue
     }
     const lines = textOf(message.content)

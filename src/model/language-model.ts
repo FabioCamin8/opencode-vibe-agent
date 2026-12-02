@@ -20,13 +20,17 @@ import type {
 import {
   AGENT_HEADER,
   KIND_HEADER,
+  PLACEHOLDER_TEXT,
   PROVIDER_ID,
   ROUTE_HEADER,
   SESSION_HEADER,
   UTILITY_SETTING,
+  WAKE_CHANNEL,
   parseKind,
   parseMode,
+  type PlaceholderID,
 } from "../config.ts"
+import type { BridgeTool } from "../acp/bridge.ts"
 import type { RunInput, Sessions } from "../acp/sessions.ts"
 import { resolve } from "../runtime/router.ts"
 import { make as converter } from "./convert.ts"
@@ -56,6 +60,11 @@ export class VibeLanguageModel implements LanguageModelV3 {
   }
 
   async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
+    // A resolution failure still registers a model, so a user can select something and
+    // read the fix in both surfaces (D8). Nothing is spawned: the answer is the command.
+    // SAFETY: `doStream` only refuses with a placeholder model id, which is a key here.
+    const answer = PLACEHOLDER_TEXT[this.modelId as PlaceholderID]
+    if (answer !== undefined) return { stream: placeholderAnswer(answer) }
     const abort = new AbortController()
     const signal = options.abortSignal ? AbortSignal.any([abort.signal, options.abortSignal]) : abort.signal
     const routed = route(options.headers ?? {})
@@ -77,6 +86,18 @@ export class VibeLanguageModel implements LanguageModelV3 {
       start: (start) => {
         start.enqueue({ type: "stream-start", warnings: [] })
         const convert = converter()
+        // The one stream hand-off: a parked bridged call ends this request's
+        // stream at once, at its `tool-calls` finish — the only finish reason
+        // the park injects, `finishReason` never maps to it — so the host ends
+        // the step and issues the continuation. The turn itself keeps running:
+        // its later emissions are dropped here until `continueTurn` rebinds the
+        // turn's sink to the continuation request's stream, and its completion
+        // closes the stream only while this one is still open.
+        const close = () => {
+          if (controller.closed) return
+          controller.closed = true
+          start.close()
+        }
         const input: RunInput = {
           sessionID: headers[SESSION_HEADER]!,
           agent: headers[AGENT_HEADER]!,
@@ -85,20 +106,23 @@ export class VibeLanguageModel implements LanguageModelV3 {
           ...(settings.thinking === undefined ? {} : { thinking: settings.thinking }),
           mode: parseMode(settings.mode),
           prompt: options.prompt,
+          tools: toolSpecs(options.tools),
           signal,
+          ...(settings.wakes === undefined ? {} : { wakes: settings.wakes }),
           emit: (event) => {
-            if (controller.cancelled) return
+            if (controller.cancelled || controller.closed) return
             for (const part of convert(event)) start.enqueue(part)
+            if (event.type === "finish" && event.reason === "tool-calls") close()
           },
         }
         controller.task = sessions.run(input).then(
           () => {
-            if (!controller.cancelled) start.close()
+            if (!controller.cancelled) close()
           },
           (error) => {
-            if (controller.cancelled) return
+            if (controller.cancelled || controller.closed) return
             start.enqueue({ type: "error", error })
-            start.close()
+            close()
           },
         )
       },
@@ -110,6 +134,24 @@ export class VibeLanguageModel implements LanguageModelV3 {
     })
     return stream
   }
+}
+
+/**
+ * The tools the host offered, as the bridge advertises them. Provider tools are not
+ * callable through MCP and are skipped; nothing else is interpreted, because the
+ * schemas are the host's own.
+ */
+export function toolSpecs(tools: LanguageModelV3CallOptions["tools"]): BridgeTool[] {
+  const specs: BridgeTool[] = []
+  for (const tool of tools ?? []) {
+    if (tool.type !== "function" || tool.name.length === 0) continue
+    specs.push({
+      name: tool.name,
+      ...(typeof tool.description === "string" && tool.description.length > 0 ? { description: tool.description } : {}),
+      ...(tool.inputSchema === undefined ? {} : { inputSchema: tool.inputSchema }),
+    })
+  }
+  return specs
 }
 
 /** What one request runs on, or the reason it cannot run at all. */
@@ -146,22 +188,56 @@ function refused(message: string): ReadableStream<LanguageModelV3StreamPart> {
 }
 
 /**
+ * The answer a placeholder model streams (D8): one text block and a clean `stop`, so the
+ * host renders it as the assistant's reply in the TUI and the GUI alike. Deliberately not
+ * `refused()`: an `error` part fails the step, and a failure shows no sentence to copy.
+ */
+function placeholderAnswer(text: string): ReadableStream<LanguageModelV3StreamPart> {
+  return new ReadableStream<LanguageModelV3StreamPart>({
+    start: (start) => {
+      start.enqueue({ type: "stream-start", warnings: [] })
+      start.enqueue({ type: "text-start", id: "placeholder" })
+      start.enqueue({ type: "text-delta", id: "placeholder", delta: text })
+      start.enqueue({ type: "text-end", id: "placeholder" })
+      start.enqueue({
+        type: "finish",
+        finishReason: { unified: "stop", raw: "stop" },
+        usage: {
+          inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+          outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+        },
+      })
+      start.close()
+    },
+  })
+}
+
+/**
  * The model options this provider reads, out of `providerOptions["vibe-agent"]`:
  * `thinking` is the model variant OpenCode selected (`Model.VariantID` with
  * `settings: { thinking }`) and `mode` is the approval policy of §4.4, so both
- * are settable per OMO agent through OpenCode's model options.
+ * are settable per OMO agent through OpenCode's model options. `wakes` is the
+ * wake channel (§3.9): the background-notification ids the `context` hook
+ * attached to this very request, which only exist when `hostTools` is on.
  */
-export function providerOptions(value: unknown): { thinking?: string; mode?: string } {
+export function providerOptions(value: unknown): { thinking?: string; mode?: string; wakes?: string[] } {
   if (!value || typeof value !== "object") return {}
   const record = value as Record<string, unknown>
+  const channel = record[WAKE_CHANNEL] as { notifications?: unknown } | undefined
+  const notifications = Array.isArray(channel?.notifications)
+    ? channel.notifications.filter((id): id is string => typeof id === "string" && id.length > 0)
+    : []
   return {
     ...(typeof record.thinking === "string" && record.thinking.length > 0 ? { thinking: record.thinking } : {}),
     ...(typeof record.mode === "string" && record.mode.length > 0 ? { mode: record.mode } : {}),
+    ...(notifications.length > 0 ? { wakes: notifications } : {}),
   }
 }
 
 class StreamController {
   cancelled = false
+  /** Set once the stream has been closed, so a late close never throws. */
+  closed = false
   task: Promise<void> = Promise.resolve()
 }
 

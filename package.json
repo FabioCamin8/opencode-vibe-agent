@@ -1,6 +1,6 @@
 {
   "name": "opencode-vibe-agent",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Mistral Vibe as an OpenCode V2 provider: the official ACP runtime, your Vibe subscription, Vibe's own agent loop and tools",
   "type": "module",
   "license": "MIT",
@@ -27,10 +27,12 @@
   },
   "exports": {
     ".": "./src/plugin.ts",
-    "./plugin": "./src/plugin.ts"
+    "./plugin": "./src/plugin.ts",
+    "./tui": "./src/tui.ts"
   },
   "files": [
     "src",
+    "skills",
     "docs/ARCHITECTURE.md",
     "CONTRIBUTING.md",
     "CHANGELOG.md",
@@ -45,6 +47,10 @@
     "verify": "bun run typecheck && bun run test",
     "typecheck": "tsc --noEmit",
     "test": "bun test --timeout 30000",
+    "lint": "oxlint -c .oxlintrc.json .",
+    "dup": "jscpd src test --baseline .jscpd-baseline.json --fail-on-new-clones --no-tips",
+    "dup:baseline": "jscpd src test --baseline .jscpd-baseline.json --update-baseline --no-tips",
+    "check": "bun run lint && bun run dup && bun run verify",
     "verify:release-version": "node scripts/verify-release-version.mjs",
     "pack:release-package": "node scripts/pack-release-package.mjs",
     "verify:release-artifact": "node scripts/verify-release-artifact.mjs",
@@ -58,8 +64,11 @@
   },
   "devDependencies": {
     "@ai-sdk/provider": "3.0.8",
+    "@oxlint/plugins": "1.96.0",
     "@types/bun": "^1.4.5",
     "@types/node": "^24.12.2",
+    "jscpd": "5.4.3",
+    "oxlint": "1.96.0",
     "typescript": "^7.0.2"
   }
 }

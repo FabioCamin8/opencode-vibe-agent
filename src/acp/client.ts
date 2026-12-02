@@ -19,6 +19,7 @@ import { client as acpClient, ndJsonStream, PROTOCOL_VERSION } from "@agentclien
 import { CLIENT_INFO } from "../config.ts"
 import { Tail, sanitize } from "../redact.ts"
 import { spawn, stop, type SpawnSeam, type Teardown } from "../runtime/process.ts"
+import type { McpServerEntry } from "./bridge.ts"
 
 /** What `initialize` said this runtime can take in a prompt (ARCHITECTURE §3.2). */
 export interface RuntimeCapabilities {
@@ -218,17 +219,18 @@ export class AcpClient {
     return this.runtime
   }
 
-  async newSession(cwd: string): Promise<SessionResponse> {
-    return this.request("session/new", { cwd, mcpServers: [] })
+  async newSession(cwd: string, mcpServers: readonly McpServerEntry[] = []): Promise<SessionResponse> {
+    return this.request("session/new", { cwd, mcpServers })
   }
 
   /**
    * `session/load` (ARCHITECTURE §3.1): the same Vibe session reopened after a restart.
    * Vibe replays its history during this request, which is why the caller has to
-   * suppress updates while it is in flight.
+   * suppress updates while it is in flight. The same `mcpServers` are declared
+   * again, so a reloaded session gets the host tools back too.
    */
-  async loadSession(sessionId: string, cwd: string): Promise<SessionResponse> {
-    return this.request("session/load", { sessionId, cwd, mcpServers: [] })
+  async loadSession(sessionId: string, cwd: string, mcpServers: readonly McpServerEntry[] = []): Promise<SessionResponse> {
+    return this.request("session/load", { sessionId, cwd, mcpServers })
   }
 
   async setConfigOption(sessionId: string, configId: string, value: string): Promise<SetConfigResponse> {
@@ -310,9 +312,40 @@ export class AcpClient {
   }
 }
 
+/**
+ * The trust statuses Vibe 3.2.0 reports for a session directory
+ * (vibe/core/trusted_folders.py:33-36). A status outside this set is not one of them and
+ * is read as no answer.
+ */
+export type WorkspaceTrust = "trusted" | "session" | "untrusted"
+
+/** ACP's `_meta` bag as this plugin reads it: Vibe reports the directory's trust there. */
+interface SessionMeta {
+  readonly workspace_trust?: { readonly status?: unknown }
+}
+
 export interface SessionResponse {
   readonly sessionId: string
   readonly configOptions?: ReadonlyArray<ConfigOption> | null
+  /** ACP's extension bag, unvalidated: `workspaceTrust` is what makes it speak (§3.2). */
+  readonly _meta?: unknown
+}
+
+/**
+ * `_meta.workspace_trust.status` from a `session/new` or `session/load` answer, when it is
+ * one of the three Vibe reports, or `undefined` (ARCHITECTURE §3.2). Vibe builds the project
+ * layer from a `trusted` cwd alone, so this is the only evidence the plugin can have that
+ * Vibe read `<cwd>/AGENTS.md` itself; anything else — another status, a malformed bag, no
+ * `_meta` at all — is not evidence, and the caller keeps the block.
+ */
+export function workspaceTrust(response: SessionResponse): WorkspaceTrust | undefined {
+  // SAFETY: `_meta` is an untyped extension bag. A value that is not an object carries no
+  // `workspace_trust`, and a property read on a primitive answers `undefined` rather than
+  // throwing, so the narrow shape below is a claim about names alone — `status` stays
+  // `unknown` and is narrowed by the comparison.
+  const meta = response._meta as SessionMeta | null | undefined
+  const status = meta?.workspace_trust?.status
+  return status === "trusted" || status === "session" || status === "untrusted" ? status : undefined
 }
 
 export interface SetConfigResponse {
@@ -326,8 +359,23 @@ export interface PromptResponse {
 
 export interface ConfigOption {
   readonly id?: string
+  readonly name?: string
+  /** ACP's `thought_level`, `model`, `mode`, … (`@agentclientprotocol/sdk` v1 schema). */
+  readonly category?: string
   readonly currentValue?: unknown
   readonly options?: ReadonlyArray<{ readonly value?: string; readonly name?: string }>
+}
+
+/**
+ * The id the reasoning-level selector has in this snapshot (ARCHITECTURE §3.2). ACP
+ * names the category `thought_level`, and Vibe 3.2.0 advertises it under a `thinking`
+ * id (vibe/acp/utils.py:212-224); this build writes whatever id the snapshot actually
+ * holds, so a rename cannot silently drop the selector — and a level the session
+ * cannot write is refused by `verify`, never assumed.
+ */
+export function levelId(options: ReadonlyArray<ConfigOption>): string {
+  const found = options.find((candidate) => candidate.category === "thought_level")
+  return found?.id ?? "thinking"
 }
 
 /**

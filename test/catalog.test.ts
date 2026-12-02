@@ -5,10 +5,10 @@
 // thinking levels are what Vibe advertises, and no prompt is ever sent.
 
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
-import { DiscoveryRefused, discover, type CatalogModel } from "../src/catalog.ts"
+import { basename, dirname, join } from "node:path"
+import { DiscoveryRefused, discover } from "../src/catalog.ts"
 import { ContainmentError, stopAll } from "../src/runtime/process.ts"
 import { AGENT } from "./lib/harness.ts"
 
@@ -33,6 +33,17 @@ function log(stateDir: string): Array<Record<string, unknown>> {
     .map((line) => JSON.parse(line) as Record<string, unknown>)
 }
 
+/**
+ * Discovery over a fresh scripted fixture, with the first advertised model
+ * preselected. The scratch-area cases differ in what they plant around the parent;
+ * the run itself is the same one every case here makes.
+ */
+async function discovered() {
+  const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+  const found = await discover({ binary: process.execPath, args: f.args, env: process.env })
+  return { stateDir: f.stateDir, found }
+}
+
 describe("A2 discovery", () => {
   test("it reports the ids, names and thinking levels Vibe advertises", async () => {
     const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
@@ -46,6 +57,12 @@ describe("A2 discovery", () => {
     expect(catalog[1]!.name).toBe("GLM 5.3 Flash")
     // The ids are never hardcoded: they came from the fake's advertisement.
     expect(catalog.map((model) => model.id)).not.toContain("test-model")
+  })
+
+  test("the levels are discovered through the selector's thought_level category", async () => {
+    const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id], levelId: "reasoning_effort" })
+    const { models: catalog } = await discover({ binary: process.execPath, args: f.args, env: process.env })
+    expect(catalog[0]!.thinking).toEqual(["off", "low", "high", "max"])
   })
 
   test("a model's window comes from the catalogue passed in, and nothing is invented", async () => {
@@ -151,6 +168,126 @@ describe("A2 discovery", () => {
       await stopAll()
     },
   )
+
+  test("a scratch directory that cannot be removed costs no catalogue", async () => {
+    // A Windows background child that inherited the scratch directory as its cwd
+    // makes the removal throw EBUSY. The catalogue was already established, so it is
+    // served, and the failure travels out as a warning instead of refusing discovery.
+    const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+    const found = await discover({
+      binary: process.execPath,
+      args: f.args,
+      env: process.env,
+      discard: () => {
+        throw new Error("EBUSY: resource busy or locked")
+      },
+    })
+    expect(found.models.length).toBe(MODELS.length)
+    expect(found.warning).toContain("EBUSY")
+    await stopAll()
+  })
+
+  // Regression cover for the failure path, which the catalog change leaves unchanged:
+  // this one also passes against the parent commit. The branch the change adds is the
+  // test above, where a catalogue survives the removal. Kept because the injected
+  // `discard` path had no test at all before this.
+  test("a failed discovery keeps its own error when the removal also fails", async () => {
+    const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+    const error = await discover({
+      binary: process.execPath,
+      args: f.args,
+      env: process.env,
+      signal: AbortSignal.abort(),
+      discard: () => {
+        throw new Error("EBUSY: resource busy or locked")
+      },
+    }).then(
+      () => undefined,
+      (cause: unknown) => cause,
+    )
+    expect(error).toBeInstanceOf(DiscoveryRefused)
+    expect(String((error as Error).message)).toContain("stopped")
+    expect(String((error as { cause?: unknown }).cause)).toContain("EBUSY")
+    await stopAll()
+  })
+
+  describe("the discovery scratch area", () => {
+    test("the directory lives under one parent, and is removed again", async () => {
+      const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
+      let created: string | undefined
+      const found = await discover({
+        binary: process.execPath,
+        args: f.args,
+        env: process.env,
+        discard: (path) => {
+          created = path
+          rmSync(path, { recursive: true, force: true })
+        },
+      })
+      expect(found.warning).toBeUndefined()
+      expect(created).toBeDefined()
+      // One parent for every discovery directory, so a sweep has exactly one place to
+      // look and nothing else in the temp directory is ever in reach.
+      expect(dirname(created!)).toBe(join(tmpdir(), "opencode-vibe-agent"))
+      expect(basename(created!)).toStartWith("discovery-")
+      expect(existsSync(created!)).toBe(false)
+    })
+
+    test("a directory an earlier host abandoned is swept, a fresh one is kept", async () => {
+      const parent = join(tmpdir(), "opencode-vibe-agent")
+      mkdirSync(parent, { recursive: true })
+      const past = new Date(Date.now() - 2 * 60 * 60 * 1000)
+      // What a host killed mid-refresh leaves: an empty directory past the horizon.
+      const abandoned = join(parent, "discovery-abandoned")
+      mkdirSync(abandoned)
+      utimesSync(abandoned, past, past)
+      // A refresh running right now is fresh, and must never be swept out from under it.
+      const running = join(parent, "discovery-running")
+      mkdirSync(running)
+      // The same age somewhere else is not discovery's to remove.
+      const elsewhere = join(tmpdir(), "vibe-not-a-discovery")
+      mkdirSync(elsewhere)
+      utimesSync(elsewhere, past, past)
+
+      try {
+        const { found } = await discovered()
+        expect(found.models.length).toBe(MODELS.length)
+
+        expect(existsSync(abandoned)).toBe(false)
+        expect(existsSync(running)).toBe(true)
+        expect(existsSync(elsewhere)).toBe(true)
+      } finally {
+        rmSync(abandoned, { recursive: true, force: true })
+        rmSync(running, { recursive: true, force: true })
+        rmSync(elsewhere, { recursive: true, force: true })
+      }
+    })
+
+    test("a link at that parent costs no catalogue, and its target is untouched", async () => {
+      // A fixed path under the temp directory is the one thing something else can
+      // pre-create. On a shared `/tmp` a link there would otherwise aim the sweep at
+      // another user's tree; discovery refuses the parent and still discovers.
+      const parent = join(tmpdir(), "opencode-vibe-agent")
+      const target = join(tmpdir(), "vibe-link-target")
+      const project = join(target, "a-real-project")
+      mkdirSync(project, { recursive: true })
+      writeFileSync(join(project, "main.ts"), "export const x = 1", "utf8")
+      const past = new Date(Date.now() - 2 * 60 * 60 * 1000)
+      utimesSync(project, past, past)
+      rmSync(parent, { recursive: true, force: true })
+      symlinkSync(target, parent, process.platform === "win32" ? "junction" : "dir")
+
+      try {
+        const { found } = await discovered()
+        expect(found.models.length).toBe(MODELS.length)
+        expect(found.warning).toContain("link")
+        expect(existsSync(join(project, "main.ts"))).toBe(true)
+      } finally {
+        rmSync(parent, { recursive: true, force: true })
+        rmSync(target, { recursive: true, force: true })
+      }
+    })
+  })
 
   // Last in the file: an unprovable teardown deliberately keeps its registration,
   // so it must not colour another test's process accounting.

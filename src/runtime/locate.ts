@@ -1,14 +1,20 @@
 // Find the installed `vibe-acp`. Never downloads anything (ARCHITECTURE §3).
 //
-// Order: option → VIBE_ACP_PATH → PATH → ~/.t3/tools/mistral-vibe/<newest>/<platform>
-// → uv tool dir. Everything is injectable so tests stay on the local filesystem.
+// Order: option → VIBE_ACP_PATH → PATH → uv's directories. Everything is injectable so
+// tests stay on the local filesystem.
 //
 // The explicit option and `VIBE_ACP_PATH` are the operator's own choice. The
 // automatic roots are the known install locations plus the absolute entries of
 // the user's `PATH`: PATH lookup trusts the user's PATH like any CLI does, and
 // no further provenance check is attempted (Oracle re-check 1 #9, README).
+//
+// Another tool's managed copy (`~/.t3/tools/mistral-vibe/…`) is deliberately not
+// searched: it is not the user's install, its version is not this plugin's to pin,
+// and a worktree of that other tool can leave a copy behind that nothing updates.
+// The `binary` option still points at it.
 
-import { existsSync, readdirSync, realpathSync, statSync } from "node:fs"
+import { execFile } from "node:child_process"
+import { realpathSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { isAbsolute, join } from "node:path"
 
@@ -27,7 +33,7 @@ const EXE = process.platform === "win32" ? "vibe-acp.exe" : "vibe-acp"
  * automatic choice must not depend on the working directory or on a link an
  * unprivileged writer can replace (Paladin H3).
  */
-function canonical(path: string): string | undefined {
+export function canonicalPath(path: string): string | undefined {
   if (!isAbsolute(path)) return undefined
   try {
     if (!statSync(path).isFile()) return undefined
@@ -46,73 +52,52 @@ function fromPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | u
     // child's: it is never trusted for an automatic choice.
     if (!directory || !isAbsolute(directory)) continue
     for (const name of platform === "win32" ? [EXE, "vibe-acp"] : ["vibe-acp"]) {
-      const candidate = canonical(join(directory, name))
+      const candidate = canonicalPath(join(directory, name))
       if (candidate) return candidate
     }
   }
   return undefined
 }
 
-function fromT3Tools(home: string, platform: NodeJS.Platform): string | undefined {
-  const root = join(home, ".t3", "tools", "mistral-vibe")
-  if (!existsSync(root)) return undefined
-  const versions = readdirSync(root)
-    .filter((entry) => {
-      try {
-        return statSync(join(root, entry)).isDirectory()
-      } catch {
-        return false
-      }
-    })
-    .sort(compareVersionsDescending)
-  for (const version of versions) {
-    const versionDir = join(root, version)
-    const platforms = readdirSync(versionDir).filter((entry) => {
-      try {
-        return statSync(join(versionDir, entry)).isDirectory()
-      } catch {
-        return false
-      }
-    })
-    // Newest install first; the platform directory name is not ours to predict.
-    for (const candidatePlatform of platforms) {
-      for (const name of platform === "win32" ? [EXE, "vibe-acp"] : ["vibe-acp"]) {
-        const candidate = canonical(join(versionDir, candidatePlatform, name))
-        if (candidate) return candidate
-      }
-    }
-  }
-  return undefined
+/**
+ * uv's executable directory, in uv's own order (`reference/storage.md`): `UV_TOOL_BIN_DIR`
+ * replaces the chain when it is set, and otherwise it is `XDG_BIN_HOME`,
+ * `$XDG_DATA_HOME/../bin`, then `~/.local/bin`.
+ */
+function uvExecutableDirectories(home: string, env: NodeJS.ProcessEnv): string[] {
+  const candidates = env.UV_TOOL_BIN_DIR
+    ? [env.UV_TOOL_BIN_DIR]
+    : [
+        env.XDG_BIN_HOME,
+        env.XDG_DATA_HOME ? join(env.XDG_DATA_HOME, "..", "bin") : undefined,
+        join(home, ".local", "bin"),
+      ]
+  return candidates.filter((value): value is string => typeof value === "string" && value.length > 0)
+}
+
+/**
+ * One tool's own `bin` (POSIX) or `Scripts` (Windows), inside the environment uv creates for
+ * it — never the tool's root, which holds no executable. Only a `UV_TOOL_DIR` that is set
+ * names one: the default lives under uv's data directory, and its executables are already in
+ * the executable directory above.
+ */
+function uvToolBin(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | undefined {
+  if (!env.UV_TOOL_DIR) return undefined
+  return join(env.UV_TOOL_DIR, "mistral-vibe", platform === "win32" ? "Scripts" : "bin")
 }
 
 function fromUv(home: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | undefined {
   const names = platform === "win32" ? [EXE, "vibe-acp"] : ["vibe-acp"]
-  const directories = [
-    join(home, ".local", "bin"),
-    env.UV_TOOL_BIN_DIR,
-    env.UV_TOOL_DIR ? join(env.UV_TOOL_DIR, "mistral-vibe") : undefined,
-  ].filter((value): value is string => typeof value === "string" && value.length > 0)
+  const toolBin = uvToolBin(env, platform)
+  const directories = [...uvExecutableDirectories(home, env), ...(toolBin === undefined ? [] : [toolBin])]
   for (const directory of directories) {
     if (!isAbsolute(directory)) continue
     for (const name of names) {
-      const candidate = canonical(join(directory, name))
+      const candidate = canonicalPath(join(directory, name))
       if (candidate) return candidate
     }
   }
   return undefined
-}
-
-/** Sorts `3.1.4` above `3.1.10`? No: numeric segments, descending. */
-function compareVersionsDescending(a: string, b: string): number {
-  const split = (value: string) => value.split(/[.\-+]/).map((part) => (/^\d+$/.test(part) ? Number(part) : 0))
-  const left = split(a)
-  const right = split(b)
-  const length = Math.max(left.length, right.length)
-  for (let i = 0; i < length; i++) {
-    const difference = (right[i] ?? 0) - (left[i] ?? 0)
-    if (difference !== 0) return difference
-  }
-  return b.localeCompare(a)
 }
 
 export function locate(options: LocateOptions = {}): string | undefined {
@@ -122,8 +107,139 @@ export function locate(options: LocateOptions = {}): string | undefined {
 
   // An explicit absolute path is the operator's own choice; a relative one is
   // refused because it would resolve against an unrelated working directory.
-  if (options.binary) return canonical(options.binary)
+  if (options.binary) return canonicalPath(options.binary)
   const configured = env.VIBE_ACP_PATH
-  if (configured) return canonical(configured)
-  return fromPath(env, platform) ?? fromT3Tools(home, platform) ?? fromUv(home, env, platform)
+  if (configured) return canonicalPath(configured)
+  return fromPath(env, platform) ?? fromUv(home, env, platform)
+}
+
+/**
+ * Find a JavaScript runtime that can run the private host-tool bridge script
+ * (`bridge.mjs`): `node` on PATH, canonicalised exactly like `vibe-acp`. The
+ * bridge is spawned by Vibe, not by this process, so it needs a real runtime
+ * binary — never this process's own executable, which in a packaged host is
+ * the host itself and cannot run a script. Tests pass `bridgeBinary` instead.
+ */
+export function locateNode(options: LocateOptions = {}): string | undefined {
+  const env = options.env ?? process.env
+  const platform = options.platform ?? process.platform
+  const names = platform === "win32" ? ["node.exe", "node"] : ["node"]
+  const pathValue = env.PATH ?? env.Path ?? env.path ?? ""
+  const separator = platform === "win32" ? ";" : ":"
+  for (const directory of pathValue.split(separator)) {
+    // A relative PATH entry is resolved against this process's cwd, not the
+    // child's: it is never trusted for an automatic choice.
+    if (!directory || !isAbsolute(directory)) continue
+    for (const name of names) {
+      const candidate = canonicalPath(join(directory, name))
+      if (candidate) return candidate
+    }
+  }
+  return undefined
+}
+
+/**
+ * The oldest runtime this build is written against (ARCHITECTURE §3.2, §4.6). The
+ * reasoning-level selector moved to ACP's `thought_level` category in 3.2.0 and the
+ * host-tool bridge is written against the 3.2.0 descriptor, so an older runtime is a
+ * resolution failure carrying the upgrade command — not a session that half works, and
+ * not a throw (D8): activation registers one placeholder model from it.
+ */
+export const MIN_VIBE_VERSION = "3.2.0"
+
+/** Reads a runtime's own `--version` output; injectable so tests spawn nothing. */
+export type VersionProbe = (binary: string) => Promise<string | undefined>
+
+/** The bound on the `--version` spawn: the same 15 s cap the synchronous probe had. */
+const PROBE_TIMEOUT_MS = 15_000
+
+/**
+ * The default probe answers asynchronously: it runs at activation and again at TUI
+ * start, and a synchronous spawn there froze the host's whole event loop for the
+ * bound. A spawn failure or a timeout reads as no banner — exactly what the
+ * synchronous spawn returned — and never throws (§2.4).
+ */
+function defaultProbe(timeoutMs: number): VersionProbe {
+  return (binary) =>
+    new Promise((resolve) => {
+      execFile(binary, ["--version"], { encoding: "utf8", timeout: timeoutMs, windowsHide: true }, (_error, stdout) => {
+        resolve(typeof stdout === "string" ? stdout : undefined)
+      })
+    })
+}
+
+/** The version a runtime reports (`vibe-acp 3.2.0`), or `undefined` when unparsed. */
+export async function vibeVersion(
+  binary: string,
+  run: VersionProbe = defaultProbe(PROBE_TIMEOUT_MS),
+): Promise<string | undefined> {
+  const text = await run(binary)
+  return text === undefined ? undefined : /\bvibe-acp\s+(\d+(?:\.\d+)*)/.exec(text)?.[1]
+}
+
+/** Numeric segments: `3.10.0` is above `3.9.0`, which string order gets wrong. */
+export function atLeast(version: string, floor: string): boolean {
+  const split = (value: string) => value.split(".").map((part) => Number(part))
+  const left = split(version)
+  const right = split(floor)
+  for (let index = 0; index < Math.max(left.length, right.length); index++) {
+    const difference = (left[index] ?? 0) - (right[index] ?? 0)
+    if (difference !== 0) return difference > 0
+  }
+  return true
+}
+
+export interface Runtime {
+  readonly binary: string
+  /** Absent when the runtime's banner could not be parsed (§2.4: not a refusal). */
+  readonly version?: string
+}
+
+/** Why there is no usable runtime: nothing found, or something found below the floor. */
+export type RuntimeFailure = {
+  readonly runtime?: undefined
+  readonly error: string
+  readonly reason: "missing" | "outdated"
+  /** The version the runtime reported, when the reason is `outdated`. */
+  readonly version?: string
+}
+
+export type RuntimeResolution = { readonly runtime: Runtime; readonly error?: undefined } | RuntimeFailure
+
+/**
+ * The runtime this activation runs on, or the message that names the fix. A failure is
+ * never thrown (D8): activation registers a placeholder model from it and a request to
+ * that model streams the message, which is the only surface both the TUI and the GUI
+ * show. Neither message downloads anything (ARCHITECTURE §3): each names the command.
+ * The `--version` probe is awaited, never blocking the host's event loop while it runs.
+ */
+export async function resolveRuntime(
+  options: LocateOptions & {
+    readonly run?: VersionProbe
+    /** The bound on the `--version` probe; injectable so tests use milliseconds, not 15 s. */
+    readonly probeTimeoutMs?: number
+  } = {},
+): Promise<RuntimeResolution> {
+  const binary = locate(options)
+  if (binary === undefined) {
+    return {
+      reason: "missing",
+      error:
+        "vibe-agent: no `vibe-acp` runtime was found, so no model can be served. Install the official runtime and " +
+        "sign in: `uv tool install mistral-vibe`, then `vibe --setup`. Set the plugin option `binary` (or " +
+        "VIBE_ACP_PATH) to use an install somewhere else, then restart OpenCode. This plugin never downloads it.",
+    }
+  }
+  const version = await vibeVersion(binary, options.run ?? defaultProbe(options.probeTimeoutMs ?? PROBE_TIMEOUT_MS))
+  if (version !== undefined && !atLeast(version, MIN_VIBE_VERSION)) {
+    return {
+      reason: "outdated",
+      version,
+      error:
+        `vibe-agent: the runtime at ${binary} reports version ${version}, and this build needs ${MIN_VIBE_VERSION} ` +
+        "or newer. Upgrade it with `uv tool upgrade mistral-vibe` and restart OpenCode, or point the plugin option " +
+        "`binary` at a newer install.",
+    }
+  }
+  return { runtime: version === undefined ? { binary } : { binary, version } }
 }

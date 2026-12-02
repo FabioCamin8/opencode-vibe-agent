@@ -12,12 +12,10 @@
 // fails the request, and when the request had already failed its own error is what
 // propagates, with the cleanup attached as the cause.
 
-import { mkdtempSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
-import { AcpClient, type ConfigOption } from "./acp/client.ts"
+import { AcpClient, levelId, type ConfigOption } from "./acp/client.ts"
 import type { Limits } from "./model/limits.ts"
 import type { SpawnSeam, Teardown } from "./runtime/process.ts"
+import { createScratch, message, rmWithRetry } from "./temp.ts"
 
 export interface CatalogModel {
   readonly id: string
@@ -39,11 +37,26 @@ export interface CatalogModel {
   readonly vision?: boolean
 }
 
+/**
+ * A catalogue entry while it is being built. Its readers get `CatalogModel`, where every
+ * field is readonly; here the two optional answers are added after the fact, so an
+ * absent one stays absent instead of being written as `undefined`.
+ */
+interface CatalogEntry {
+  readonly id: string
+  readonly name: string
+  readonly thinking: string[]
+  context?: number
+  vision?: boolean
+}
+
 /** What one discovery child established: the models, and what a prompt may carry. */
 export interface Discovery {
   readonly models: ReadonlyArray<CatalogModel>
   /** `promptCapabilities.image` from this runtime's own `initialize` (ARCHITECTURE §3.2). */
   readonly image: boolean
+  /** A teardown failure that cost no catalogue; the caller logs it. */
+  readonly warning?: string
 }
 
 export interface DiscoverInput {
@@ -70,8 +83,13 @@ export class DiscoveryRefused extends Error {
 }
 
 export async function discover(input: DiscoverInput): Promise<Discovery> {
-  const cwd = mkdtempSync(join(tmpdir(), "vibe-agent-discovery-"))
-  const discard = input.discard ?? ((path: string) => rmSync(path, { recursive: true, force: true }))
+  // The scratch area lives under one parent, and it is used only when it is provably
+  // this plugin's own (`./temp.ts`): a parent that is a link, a file or another user's is
+  // neither swept nor entered, and the directory becomes 0.1.1's plain one instead. The
+  // sweep is best effort either way and never withholds this catalogue.
+  const scratch = createScratch()
+  const cwd = scratch.dir
+  const discard = input.discard ?? rmWithRetry
   let failure: unknown
   let discovered: Discovery | undefined
   try {
@@ -88,16 +106,33 @@ export async function discover(input: DiscoverInput): Promise<Discovery> {
     removal = error
   }
   if (removal !== undefined) {
-    throw withCleanup(
-      failure,
-      new DiscoveryRefused(
-        `vibe-agent: the discovery scratch directory could not be removed (${describe(removal)}), so it is left ` +
-          "in place. The catalogue it produced is withheld.",
-      ),
-    )
+    // A scratch directory that cannot be removed is a hygiene failure, not a reason
+    // to withhold a catalogue this discovery already produced: on Windows a
+    // background child that inherited the directory as its cwd makes the removal
+    // throw `EBUSY`, and withholding would turn that into no provider and no route.
+    // The directory is left in place either way, so the catalogue is served and the
+    // failure travels out as a warning instead.
+    const cleanup =
+      `vibe-agent: the discovery scratch directory could not be removed (${message(removal)}), ` +
+      "so it is left in place."
+    if (failure === undefined && discovered !== undefined) {
+      return withWarning(discovered, oneLine(cleanup, scratch.note))
+    }
+    throw withCleanup(failure, new DiscoveryRefused(cleanup))
   }
   if (failure !== undefined) throw failure
-  return discovered ?? { models: [], image: false }
+  return withWarning(discovered ?? { models: [], image: false }, scratch.note)
+}
+
+/** The one warning a caller logs, or none: a clean discovery reports nothing. */
+function withWarning(found: Discovery, warning: string | undefined): Discovery {
+  return warning === undefined ? found : { ...found, warning }
+}
+
+/** Two facts about the scratch area, as the single line the host logs. */
+function oneLine(...lines: Array<string | undefined>): string | undefined {
+  const kept = lines.filter((line): line is string => line !== undefined)
+  return kept.length === 0 ? undefined : kept.join(" ")
 }
 
 /**
@@ -125,8 +160,8 @@ const OWNER = Symbol("vibe-agent.discovery")
 async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
   const client = AcpClient.start({
     binary: input.binary,
-    ...(input.args ? { args: input.args } : {}),
-    ...(input.seam ? { seam: input.seam } : {}),
+    args: input.args,
+    seam: input.seam,
     cwd,
     env: input.env,
     owner: OWNER,
@@ -164,13 +199,16 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
       const name = optionValueName(current, "model", id) ?? id
       const context = input.limits?.context(id)
       const vision = input.limits?.vision(id)
-      catalog.push({
+      // An absent window or image answer stays absent, so `context` is only there when
+      // the catalogue established it.
+      const entry: CatalogEntry = {
         id,
         name,
-        thinking: selectValues(current, "thinking"),
-        ...(context === undefined ? {} : { context }),
-        ...(vision === undefined ? {} : { vision }),
-      })
+        thinking: selectValues(current, levelId(current)),
+      }
+      if (context !== undefined) entry.context = context
+      if (vision !== undefined) entry.vision = vision
+      catalog.push(entry)
     }
     // The catalogue leaves only through the close below: a `throw` in the `finally`
     // overrides this return, so an unproven teardown can never hand one back.
@@ -201,7 +239,7 @@ async function closed(client: AcpClient): Promise<DiscoveryRefused | undefined> 
     teardown = await client.close()
   } catch (error) {
     return new DiscoveryRefused(
-      `vibe-agent: the discovery child could not be closed (${describe(error)}), so its tree is not proven gone. ` +
+      `vibe-agent: the discovery child could not be closed (${message(error)}), so its tree is not proven gone. ` +
         "The Job Object's kill-on-close remains in effect.",
     )
   }
@@ -212,10 +250,7 @@ async function closed(client: AcpClient): Promise<DiscoveryRefused | undefined> 
   )
 }
 
-function describe(error: unknown): string {
-  const value = error as { message?: unknown } | undefined
-  return typeof value?.message === "string" ? value.message : "unknown error"
-}
+
 
 /**
  * The strongest level a model advertises, which is what OpenCode's `Default`

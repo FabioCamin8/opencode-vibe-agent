@@ -17,22 +17,48 @@ import { statSync } from "node:fs"
 import { isAbsolute } from "node:path"
 import type { LanguageModelV3Prompt, LanguageModelV3Usage } from "@ai-sdk/provider"
 import { Effect, Fiber } from "effect"
-import { STORAGE_SESSION, UTILITY_SETTING, parseMode, type ApprovalMode, type SessionKind } from "../config.ts"
+import {
+  NATIVE_TOOL_NAMES,
+  STORAGE_SESSION,
+  TOOL_STEERS,
+  UTILITY_SETTING,
+  bridgeNote,
+  parseMode,
+  type ApprovalMode,
+  type SessionKind,
+} from "../config.ts"
 import { sanitize } from "../redact.ts"
 import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import {
   AcpClient,
+  levelId,
   type ConfigOption,
   type PermissionAnswer,
   type PermissionRequest,
   type PromptResponse,
   type SessionResponse,
+  type WorkspaceTrust,
+  workspaceTrust,
 } from "./client.ts"
+import {
+  Bridge,
+  type BridgeBlock,
+  type BridgeCall,
+  type BridgeContent,
+  type BridgeOptions,
+  type BridgeTool,
+  type BridgeTransport,
+} from "./bridge.ts"
 import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts"
+import { instructionSources } from "../model/instructions.ts"
 import {
   MAX_IMAGES_PER_PROMPT,
+  MAX_IMAGE_BYTES,
   NOTICE,
+  ACP_IMAGE_TYPES,
+  canonicalBase64,
   content,
+  decodedBytes,
   followUp,
   seedEndsWith,
   transcript,
@@ -60,8 +86,20 @@ export interface RunInput {
   readonly thinking?: string
   readonly mode?: ApprovalMode
   readonly prompt: LanguageModelV3Prompt
+  /**
+   * The tools the host passed this request, as its provider call carried them
+   * (ARCHITECTURE §4.6). Absent means the request carried none; the bridge
+   * advertises exactly this set, minus Vibe's native equivalents.
+   */
+  readonly tools?: readonly BridgeTool[]
   readonly signal: AbortSignal
   readonly emit: (event: TurnEvent) => void
+  /**
+   * The background-notification ids this request carries, read from the
+   * `context` hook's provider-option channel (ARCHITECTURE §3.9). Only meaningful
+   * when `hostTools` is on; ignored otherwise.
+   */
+  readonly wakes?: readonly string[]
 }
 
 /** Public plugin storage, as the host exposes it. */
@@ -93,6 +131,31 @@ export interface SessionOptions {
   readonly note?: (event: string, data?: Record<string, unknown>) => void
   /** Bounded wait for `session/cancel` to settle its prompt (§3.5). */
   readonly cancelSettleMs?: number
+  /**
+   * The host tools to bridge into Vibe (ARCHITECTURE §4.6). Absent means off: no
+   * bridge, no park, no hooks. An empty array means automatic — whatever the host
+   * passes, minus `NATIVE_TOOL_NAMES` — and a non-empty array is an allowlist.
+   *
+   * Note this is the *opposite* of the `hostTools` plugin option, where `[]` is the off
+   * switch: the plugin never forwards that value, it resolves it to absent before this
+   * layer, so an empty array here can only mean automatic.
+   */
+  readonly hostTools?: readonly string[]
+  /** How the private bridge is run; required when `hostTools` is set. */
+  readonly bridge?: BridgeOptions
+  /**
+   * The host's permission surface (`ctx.permission.reply`), used to reject the
+   * one request an ask on a parked bridged call published, as soon as it is
+   * published (ARCHITECTURE §4.6). `permission.allows` is not forwarded to
+   * plugins, and the event names the request it is about, so nothing else is
+   * needed to answer exactly that one.
+   */
+  readonly permissionWatch?: PermissionWatch
+}
+
+/** The forwarded slice of the host's permission domain. */
+export interface PermissionWatch {
+  reply(sessionID: string, requestID: string, decision: "reject", message?: string): Promise<void>
 }
 
 /** How long `session/cancel` gets before the tree is retired. */
@@ -124,19 +187,45 @@ export interface Seen {
   readonly hash: string
 }
 
+/**
+ * One session row as storage holds it (§3.1). Every writer builds it through `rowOf`,
+ * so the four of them agree on the field order and on the rule that a count storage
+ * never took is absent rather than zero.
+ */
+interface SessionRow {
+  vibeSessionId: string
+  seen?: Seen
+  messages?: number
+  wakes?: string[]
+  pending?: string[]
+  /** The request in flight, until a replay proves its delivery and the row settles. */
+  inflight?: Seen & { wakes?: string[]; messages?: number }
+}
+
 /** One ACP call announced in the stream; the permission request carries only its id. */
 interface Call extends AnnouncedCall {
   /** An ask has used it; a second ask for the same call can never be mapped. */
   consumed: boolean
   /** A terminal update settled it; a second one is ignored. */
   settled: boolean
+  /**
+   * A bridged host tool: its announcement and result are not streamed, because
+   * the parked call is injected as its own host tool-call and its result
+   * travels through the continuation request, not the stream (§4.6).
+   */
+  bridged: boolean
 }
 
 /** One call's announcement, as the permission relay sees it. */
 interface Live {
   readonly sessionID: string
   readonly agent: string
-  readonly emit: (event: TurnEvent) => void
+  /**
+   * The sink the turn's events go to. A parked bridged call ends the first
+   * stream with `tool-calls`; the continuation request rebinds this to its own
+   * stream, so the rest of the turn (including its real finish) lands there.
+   */
+  emit: (event: TurnEvent) => void
   readonly fenced: { value: boolean }
   readonly finished: { value: boolean }
   /** Set when the turn starts closing: every later ask is cancelled, never asserted. */
@@ -153,7 +242,7 @@ interface Live {
   /** The accepted-message count this prompt leaves behind, when the count is known. */
   messages?: number
   /** The marker this turn wrote, kept so an unsettled turn blocks the next one here too. */
-  marker?: { readonly inflight: Seen; readonly prior?: Seen; readonly messages?: number }
+  marker?: { readonly inflight: Seen & { readonly wakes?: readonly string[] }; readonly prior?: Seen; readonly messages?: number }
   /** Set by the first notification after the prompt: Vibe took the request. */
   acknowledged?: boolean
   /** The durable write that acknowledgement issued, joined before the turn records. */
@@ -178,12 +267,23 @@ interface Live {
    */
   readonly abandoned: Promise<void>
   readonly abandon: () => void
+  /** Resolves when the turn has fully ended, after its finish was emitted. */
+  readonly done: Promise<void>
+  /** The background-notification ids this turn's prompt delivers (§3.9). */
+  wakes?: readonly string[]
 }
 
 interface Entry {
   readonly sessionID: string
   /** The session directory; the child's cwd and the resource base. */
   cwd: string
+  /**
+   * `_meta.workspace_trust.status` from this session's latest `session/new` or
+   * `session/load` answer (ARCHITECTURE §3.2): only `"trusted"` lets the instruction
+   * strip drop `<cwd>/AGENTS.md`, because only then does Vibe read it itself. Absent
+   * until an answer carries it, and cleared by an answer that carries none.
+   */
+  trust?: WorkspaceTrust
   child?: AcpClient
   /** The retirement of the child this entry last owned, joined before a respawn. */
   closing?: Promise<void>
@@ -221,7 +321,13 @@ interface Entry {
    * describes a seed, and `messages` the accepted count it started from, absent when
    * the row predates that count.
    */
-  unverified?: { readonly inflight: Seen; readonly prior?: Seen; readonly messages?: number }
+  unverified?: {
+    readonly inflight: Seen & { readonly wakes?: readonly string[] }
+    readonly prior?: Seen
+    readonly messages?: number
+    /** Every wake id the row claims, committed plus in-flight. */
+    readonly wakes?: string[]
+  }
   /** The user messages a `session/load` replay carried, in arrival order. */
   replayed?: string[]
   /** The `messageId` `replayed` ends with, so that message's chunks concatenate. */
@@ -236,14 +342,68 @@ interface Entry {
    * written for one model says nothing about the next.
    */
   pinned?: { readonly model: string; readonly thinking?: string }
+  /**
+   * The background-notification ids already delivered to Vibe, persisted in the
+   * session row (§3.9). A request carrying one of them again is refused rather
+   * than replayed — never keyed on child session, state or text, only on the id.
+   */
+  wakes?: string[]
   live?: Live
+}
+
+/**
+ * One bridged `tools/call`, parked until OpenCode's own execution of the
+ * native tool answers it (ARCHITECTURE §4.6). Bound to the served session and
+ * the transport that carried it; keyed `(sessionID, rpcId)` in the registry.
+ */
+interface Park {
+  readonly key: string
+  readonly sessionID: string
+  readonly rpcId: string
+  /** The id of the injected host tool-call in the provider stream. */
+  readonly toolCallId: string
+  /** The native tool name, e.g. `subagent`. */
+  readonly tool: string
+  /** The OpenCode action the native tool asserts at execution. */
+  readonly action: string
+  readonly resources: ReadonlyArray<string>
+  readonly input: unknown
+  readonly transport: BridgeTransport
+  state: "injected" | "resolved" | "failed"
+  failure?: string
+}
+
+/**
+ * How a bridged tool's resource is read (ARCHITECTURE §4.6): the input field that names
+ * it, and what to report when that field is absent. Used only for the unattended-ask
+ * diagnostic and for matching `permission.asked`; admission itself reads no policy.
+ * `subagent` names the agent it was asked to run — `general`, OpenCode's plain child,
+ * when it named none — and every other tool names itself.
+ */
+const RESOURCE_FIELDS: Readonly<Record<string, { readonly field: string; readonly fallback?: string }>> = {
+  subagent: { field: "agent", fallback: "general" },
+}
+
+/** MCP's own tool-name rule: what Vibe can announce back to the model. */
+const MCP_TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/
+
+/** Whether a host-supplied schema is the object schema MCP can publish. */
+function objectSchema(schema: unknown): boolean {
+  if (typeof schema !== "object" || schema === null || Array.isArray(schema)) return false
+  // SAFETY: the guard above established a non-null, non-array object to read `type` from.
+  return (schema as { type?: unknown }).type === "object"
 }
 
 /** What one turn sends: the seed of a new session, or the inputs not yet delivered. */
 interface Plan {
   readonly seedSession: boolean
   readonly restart: boolean
-  readonly seed: string
+  /**
+   * The seed of a new session, rendered when it is sent: the instruction strip depends on
+   * a trust status only the `session/new` answer carries (§3.2), so it cannot be decided
+   * before the session is open.
+   */
+  readonly seed: () => string
   /** Every user message of this request, which becomes the new `seen`. */
   readonly all: ReadonlyArray<string>
   /** The images those messages carry, parallel to `all`. */
@@ -409,12 +569,99 @@ export class Sessions {
    * of this owner only, so a second instance — or model discovery — keeps its own.
    */
   private readonly owner = Symbol("vibe-agent.sessions")
+  /**
+   * The private host-tool bridge, only when `hostTools` is non-empty. It lives
+   * here, on the generation's own registry, never module-global, so a reload
+   * never inherits another generation's parks or pipe (ARCHITECTURE §4.6, §3.8).
+   * Cleared when the listener cannot bind: a bridge it cannot have is a disabled
+   * capability, and no session may declare a server nothing is listening on.
+   */
+  private bridge?: Bridge
+  /** Parked bridged calls, keyed `sessionID|rpcId`. */
+  private readonly parks = new Map<string, Park>()
+  private parkSeq = 0
+  /**
+   * Background-notification ids seen on the bus but not yet delivered, per
+   * OpenCode session (§3.9). The `context` hook intersects this with a
+   * request's message ids; the turn that delivers them commits and removes them.
+   */
+  private readonly pendingWakes = new Map<string, Set<string>>()
+  /** The tools the host offered each session, as the last request carried them. */
+  private readonly tools = new Map<string, readonly BridgeTool[]>()
+  /** Sessions whose passed tools already carried no `subagent`, so it is said once. */
+  private readonly noDelegation = new Set<string>()
+  /** Host tools already reported as not advertisable, keyed `sessionID|name`. */
+  private readonly skipped = new Set<string>()
+  /**
+   * The skill this activation registered on the host's registry, if it did (§4.6). Only
+   * the seed's bridge note reads it: the note names the skill, so it may name it only
+   * when `skill` can serve it.
+   */
+  private skill?: string
   private disposed = false
 
-  constructor(private readonly options: SessionOptions) {}
+  constructor(private readonly options: SessionOptions) {
+    if (options.hostTools !== undefined) {
+      if (!options.bridge) throw new Error("vibe-agent: `hostTools` is set but no bridge runtime was provided")
+      this.bridge = new Bridge(options.bridge, {
+        onHello: (sessionID, transport) => this.onBridgeHello(sessionID, transport),
+        onCall: (sessionID, call, transport) => this.onBridgeCall(sessionID, call, transport),
+        onCancel: (sessionID, rpcId) => this.onBridgeCancel(sessionID, rpcId),
+        onClose: (transport) => this.onBridgeClose(transport),
+      })
+    }
+  }
 
   private note(event: string, data?: Record<string, unknown>): void {
     this.options.note?.(event, data)
+  }
+
+  /**
+   * Binds the bridge listener. One that cannot bind is a disabled capability, not a
+   * failed activation (ARCHITECTURE §2.4): the reason comes back for the caller to log,
+   * the bridge is closed, and nothing declares its server again.
+   */
+  async ready(): Promise<string | undefined> {
+    const bridge = this.bridge
+    if (bridge === undefined) return undefined
+    try {
+      await bridge.start()
+      return undefined
+    } catch (error) {
+      this.bridge = undefined
+      await bridge.stop()
+      return (
+        `the private host bridge could not listen on ${bridge.path} ` +
+        `(${error instanceof Error ? error.message : String(error)}), so host tools are off for this activation`
+      )
+    }
+  }
+
+  /**
+   * Records the skill this activation registered, so the next seed's bridge note can name
+   * it (§4.6). Called between activation and the first turn; a session that starts before
+   * it still gets the note, naming the bridge and no skill.
+   */
+  skillRegistered(id: string): void {
+    this.skill = id
+  }
+
+  /**
+   * What a new session's system block opens with: the bridge note, or nothing while the
+   * bridge is off — with no bridge there is nothing to reach, and a sentence naming tools
+   * the session does not have is worse than none (§4.6).
+   */
+  private seedNote(): string | undefined {
+    return this.bridge === undefined ? undefined : bridgeNote(this.skill)
+  }
+
+  /**
+   * How many parks are retained. A park leaves the registry when its
+   * continuation resolves it or when it is abandoned, so this is the number of
+   * injected parks — never a growing pile of retired ones.
+   */
+  get parkCount(): number {
+    return this.parks.size
   }
 
   /** Runs one request; a non-primary kind is refused with its setting (§3.3). */
@@ -427,6 +674,35 @@ export class Sessions {
       )
     }
     this.launchable(input.sessionID)
+    // What the host offered this request; the bridge advertises the same set.
+    if (this.bridge !== undefined && input.tools !== undefined) {
+      this.tools.set(input.sessionID, input.tools)
+      this.note("tools.received", { sessionID: input.sessionID, tools: input.tools.map((tool) => tool.name) })
+      // Delegation follows the host: a request that carries no `subagent` leaves this
+      // session with no delegation tool at all, so its absence is said out loud once
+      // instead of showing up as a capability that quietly disappeared.
+      if (!this.noDelegation.has(input.sessionID) && !input.tools.some((tool) => tool.name === "subagent")) {
+        this.noDelegation.add(input.sessionID)
+        this.note("tools.no-delegation", {
+          sessionID: input.sessionID,
+          tools: input.tools.map((tool) => tool.name),
+        })
+      }
+    }
+    // A request that carries the native result of a parked bridged call is a
+    // continuation of the running turn: it resolves inside that turn and never
+    // re-enters the serialised queue, which the running turn still holds (§4.6).
+    // The result is read from the request's last tool message, wherever it sits —
+    // the host replays the injected call and its result in every later request, so
+    // a tool result in any earlier message is history, not a continuation, and a
+    // steer promoted into the running turn is recorded as a user message after the
+    // just-written tool result.
+    if (this.bridge !== undefined) {
+      const parks = this.parksToResolve(input.sessionID, input.prompt)
+      if (parks.length > 0) return this.continueTurn(input, parks)
+      const late = hostResultIds(input.prompt)
+      if (late.length > 0) return this.discardLate(input, late)
+    }
     this.note("turn.queued", { sessionID: input.sessionID })
     return this.serialised(input.sessionID, () => this.turn(input))
   }
@@ -434,6 +710,9 @@ export class Sessions {
   /** `session.deleted` and every other external stop. Idempotent. */
   async stop(sessionID: string, reason: string): Promise<void> {
     this.closed.add(sessionID)
+    this.abandonParks(sessionID, `session stopped: ${reason}`)
+    this.pendingWakes.delete(sessionID)
+    this.tools.delete(sessionID)
     const entry = this.entries.get(sessionID)
     if (!entry) return
     if (entry.live) await this.fence(entry.live, reason)
@@ -444,15 +723,17 @@ export class Sessions {
   /** Fences every live turn and terminates every child this object started. */
   async dispose(): Promise<void> {
     this.disposed = true
+    this.abandonParks(undefined, "dispose")
     const entries = [...this.entries.values()]
     await Promise.all(entries.map((entry) => (entry.live ? this.fence(entry.live, "dispose") : undefined)))
     await Promise.all(entries.map((entry) => this.retire(entry, "graceful")))
     this.entries.clear()
-    await Promise.allSettled([...this.pending])
+    await Promise.allSettled(this.pending)
     const results = await stopAll(this.owner).catch(() => undefined)
     for (const result of results?.values() ?? []) {
       if (!result.confirmed) this.note("teardown.unconfirmed", { note: result.note })
     }
+    await this.bridge?.stop()
   }
 
   /** Whether this plugin instance may still start a child for a session. */
@@ -486,17 +767,37 @@ export class Sessions {
       )
     }
     const entry = this.entry(sessionID, cwd)
-    const rendered = transcript(input.prompt)
+    // The system prompt is rendered once the session is open, because whether Vibe reads
+    // `<cwd>/AGENTS.md` itself is only known from that answer (§3.2). Everything else this
+    // request decides — which user messages it carries, in which order, with which lineage
+    // keys — is read here, before anything is spawned.
+    const visible = transcript(input.prompt)
+    const sources = (trust: WorkspaceTrust | undefined) =>
+      instructionSources(this.options.launcher.env, cwd, trust)
     await this.restore(entry)
     // A row left behind by a host that died mid-request is checked against the
     // reopened session's replay, never resumed blindly — and a request that cannot
     // reconstruct the marker's payload cannot be checked at all. That row keeps the
     // safe refusal, and the turn stops here: no child is spawned, and the input is
     // not silently dropped either. See `confirm` for the reconcilable case.
-    if (entry.unverified !== undefined && !extendsDelivered(entry.unverified.inflight, rendered.keys)) {
+    if (entry.unverified !== undefined && !extendsDelivered(entry.unverified.inflight, visible.keys)) {
       entry.stale = CANNOT_RESUME
     }
     if (entry.stale !== undefined) throw new Refused(entry.stale)
+    // A background notification already delivered to Vibe is never delivered
+    // again: the ledger is keyed on the notification id alone, never on child
+    // session, state or text, so a second round of the same child is a new id
+    // and still delivers (§3.9).
+    if (this.bridge !== undefined && input.wakes !== undefined && input.wakes.length > 0) {
+      const committed = new Set(entry.wakes ?? [])
+      const duplicate = input.wakes.find((id) => committed.has(id))
+      if (duplicate !== undefined) {
+        throw new Refused(
+          `vibe-agent: the background notification ${duplicate} was already delivered to Vibe, so this request ` +
+            "is refused rather than replayed. Nothing was sent to Vibe.",
+        )
+      }
+    }
     // Checked after the restore, so a request aborted while the mapping was being
     // read never spawns a child and never leaves one to join.
     if (input.signal.aborted) {
@@ -509,26 +810,31 @@ export class Sessions {
     // session may already hold, so that row keeps its own session and `confirm`
     // decides, after the replay, what was delivered.
     const unverified = entry.unverified !== undefined
-    const restart = !unverified && entry.vibeSessionId !== undefined && !extendsDelivered(entry.seen, rendered.keys)
+    const restart = !unverified && entry.vibeSessionId !== undefined && !extendsDelivered(entry.seen, visible.keys)
     const seedSession = !unverified && (entry.vibeSessionId === undefined || restart)
     const plan: Plan = {
       seedSession,
       restart,
-      seed: rendered.seed,
-      all: rendered.users,
-      images: rendered.userImages,
-      keys: rendered.keys,
+      seed: () => transcript(input.prompt, sources(entry.trust), this.seedNote()).seed,
+      all: visible.users,
+      images: visible.userImages,
+      keys: visible.keys,
     }
 
     let abandon = () => {}
     const abandoned = new Promise<void>((resolve) => {
       abandon = resolve
     })
+    let resolveDone = () => {}
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve
+    })
     const live: Live = {
       sessionID,
       agent: input.agent,
       abandoned,
       abandon,
+      done,
       emit: input.emit,
       fenced: { value: false },
       finished: { value: false },
@@ -537,11 +843,17 @@ export class Sessions {
       fibers: new Set(),
       delivered: false,
     }
+    // A turn that carries no notification ids has no `wakes` at all, rather than an empty one.
+    if (input.wakes !== undefined && input.wakes.length > 0) live.wakes = input.wakes
     entry.live = live
     try {
       await this.start(entry, live, input, plan)
     } finally {
       if (entry.live === live) entry.live = undefined
+      // A turn that ends with a park still injected never answers it: the park
+      // is failed closed rather than left for a caller that is gone.
+      this.abandonParks(sessionID, "turn ended")
+      resolveDone()
     }
   }
 
@@ -563,6 +875,27 @@ export class Sessions {
     if (!value || typeof value !== "object") return
     const record = value as Record<string, unknown>
     if (typeof record.vibeSessionId !== "string" || record.vibeSessionId.length === 0) return
+    if (isStringArray(record.wakes) && record.wakes.length > 0) entry.wakes = [...record.wakes]
+    // An id the row already commits was delivered, so it is never pending: the `context`
+    // hook publishes from the pending set alone, and a published-but-committed id makes
+    // the admission gate refuse every later request that still carries it. The
+    // subtraction also clears an id enqueued before this row was read — the hook runs
+    // before `turn()`, so an enqueue can fill the set ahead of this guard.
+    const committed = new Set(entry.wakes ?? [])
+    const enqueued = this.pendingWakes.get(entry.sessionID)
+    if (enqueued !== undefined) {
+      for (const id of committed) enqueued.delete(id)
+    }
+    // Ids enqueued but not yet carried by any request (§3.9). Restored before the
+    // in-flight branch, because a row can hold both: a wake that arrived while a
+    // request was already in flight is still pending after that request settles.
+    if (isStringArray(record.pending) && record.pending.length > 0) {
+      const set = enqueued ?? new Set<string>()
+      for (const id of record.pending) {
+        if (!committed.has(id)) set.add(id)
+      }
+      this.pendingWakes.set(entry.sessionID, set)
+    }
     if (isSeen(record.inflight)) {
       // The host died — or the write that closes the turn failed and so did its
       // invalidation — between Vibe accepting these messages and the count being
@@ -572,19 +905,68 @@ export class Sessions {
       // than the marker started from, and refuses the session when the replay cannot
       // prove either way. `seen` keeps the delivered count the marker was written
       // over, absent for a seed, and `messages` the accepted count it started from,
-      // absent when the row predates that count.
-      const marker = record.inflight as { readonly messages?: unknown }
+      // absent when the row predates that count. The marker's `wakes` are the
+      // notification ids the request carried, so a proven recovery commits them.
+      const marker = record.inflight as { readonly messages?: unknown; readonly wakes?: unknown }
+      const wakes = [...(isStringArray(record.wakes) ? record.wakes : []), ...(isStringArray(marker.wakes) ? marker.wakes : [])]
       entry.vibeSessionId = record.vibeSessionId
       entry.unverified = {
         inflight: record.inflight,
         ...(isSeen(record.seen) ? { prior: record.seen } : {}),
         ...(isCount(marker.messages) ? { messages: marker.messages } : {}),
+        ...(wakes.length > 0 ? { wakes } : {}),
       }
       return
     }
     entry.vibeSessionId = record.vibeSessionId
     if (isSeen(record.seen)) entry.seen = record.seen
     if (isCount(record.messages)) entry.messages = record.messages
+  }
+
+  /**
+   * Commits the notification ids a turn's accepted prompt delivered: appended
+   * once to the in-memory ledger, removed from the pending set (§3.9).
+   */
+  private commitWakes(entry: Entry, live: Live): void {
+    if (live.wakes === undefined) return
+    const known = new Set(entry.wakes ?? [])
+    const fresh = live.wakes.filter((id) => !known.has(id))
+    if (fresh.length === 0) return
+    entry.wakes = [...(entry.wakes ?? []), ...fresh]
+    for (const id of fresh) this.pendingWakes.get(entry.sessionID)?.delete(id)
+  }
+
+  /**
+   * The notification ids no request has carried yet, as a row carries them (§3.9).
+   * Written by every row writer, so a reload between the enqueue and the next request
+   * can still publish the id; an id leaves this set only where an accepted prompt
+   * commits it (`commitWakes`, `confirm`).
+   */
+  private pendingRow(sessionID: string): readonly string[] {
+    return [...(this.pendingWakes.get(sessionID) ?? [])]
+  }
+
+  /**
+   * One stored row (§3.1), the way all four writers build it. The order is the one
+   * storage has always been given — mapping, delivered counts, then the ids no request
+   * has carried yet — and a count storage never took is absent rather than zero, so a
+   * reader can tell "not delivered" from "delivered none". `messages` is taken from the
+   * caller because `acknowledge` and `persist` write the count this turn accepted,
+   * which is not always the one the entry already holds.
+   */
+  private rowOf(
+    entry: Entry,
+    vibeSessionId: string,
+    seen: Seen | undefined,
+    messages: number | undefined,
+  ): SessionRow {
+    const pending = this.pendingRow(entry.sessionID)
+    const row: SessionRow = { vibeSessionId }
+    if (seen !== undefined) row.seen = seen
+    if (messages !== undefined) row.messages = messages
+    if (entry.wakes !== undefined) row.wakes = [...entry.wakes]
+    if (pending.length > 0) row.pending = [...pending]
+    return row
   }
 
   /**
@@ -604,13 +986,10 @@ export class Sessions {
     const vibeSessionId = entry.vibeSessionId
     if (seen === undefined || vibeSessionId === undefined) return
     if (live.messages !== undefined) entry.messages = live.messages
+    this.commitWakes(entry, live)
     entry.unverified = undefined
     live.ack = this.options.store
-      .set(STORAGE_SESSION + entry.sessionID, {
-        vibeSessionId,
-        seen,
-        ...(live.messages === undefined ? {} : { messages: live.messages }),
-      } as never)
+      .set(STORAGE_SESSION + entry.sessionID, this.rowOf(entry, vibeSessionId, seen, live.messages))
       .catch(() => {})
   }
 
@@ -673,6 +1052,13 @@ export class Sessions {
     }
     entry.seen = inflight
     entry.unverified = undefined
+    // The replay proved the marker's messages arrived, so the notification ids
+    // that request carried are committed with them.
+    const committed = entry.wakes
+    if (unverified.wakes !== undefined && unverified.wakes.length > 0) {
+      entry.wakes = unverified.wakes
+      for (const id of unverified.wakes) this.pendingWakes.get(entry.sessionID)?.delete(id)
+    }
     const stored = await this.persist(entry, inflight, unverified.messages + 1)
     if (stored !== undefined) {
       // The recovery could not be recorded, so this session is still unproven: the turn
@@ -681,6 +1067,7 @@ export class Sessions {
       entry.seen = undefined
       entry.unverified = unverified
       entry.messages = unverified.messages
+      entry.wakes = committed
       throw new Refused(
         `vibe-agent: this request was not sent: the saved Vibe session was recovered but that recovery could not ` +
           `be recorded (${stored.message.replace(/^vibe-agent: /, "")}), so what the session holds is still unproven. ` +
@@ -696,19 +1083,20 @@ export class Sessions {
    * lets the session continue (`confirm`). A settled turn overwrites it with the
    * delivered count in `persist`, and Vibe's first notification already did.
    */
-  private async mark(entry: Entry, delivering: Seen): Promise<void> {
+  private async mark(entry: Entry, delivering: Seen, wakes?: readonly string[]): Promise<void> {
     if (entry.vibeSessionId === undefined) return
     const key = STORAGE_SESSION + entry.sessionID
-    const row: Record<string, unknown> = {
-      ...(entry.vibeSessionId === undefined ? {} : { vibeSessionId: entry.vibeSessionId }),
-      ...(entry.seen === undefined ? {} : { seen: entry.seen }),
-      ...(entry.messages === undefined ? {} : { messages: entry.messages }),
-      // The count this request started from: recovery needs it to tell this request
-      // apart from an earlier one that carried the same text.
-      inflight: { ...delivering, ...(entry.messages === undefined ? {} : { messages: entry.messages }) },
-    }
+    // The count this request started from: recovery needs it to tell this request
+    // apart from an earlier one that carried the same text. The notification ids
+    // the request carries travel inside the marker, so a proven recovery commits
+    // exactly them (§3.9).
+    const inflight: Seen & { wakes?: string[]; messages?: number } = { ...delivering }
+    if (wakes !== undefined && wakes.length > 0) inflight.wakes = [...wakes]
+    if (entry.messages !== undefined) inflight.messages = entry.messages
+    const row = this.rowOf(entry, entry.vibeSessionId, entry.seen, entry.messages)
+    row.inflight = inflight
     try {
-      await this.options.store.set(key, row as never)
+      await this.options.store.set(key, row)
     } catch (error) {
       // Fail closed: nothing is sent, and no child is started for it.
       throw new Refused(
@@ -731,11 +1119,7 @@ export class Sessions {
       // The Vibe session exists whatever the request did, so its id stays: only the
       // counts go back to what they were, and a session that has delivered nothing
       // simply carries neither.
-      await this.options.store.set(key, {
-        vibeSessionId: entry.vibeSessionId,
-        ...(entry.seen === undefined ? {} : { seen: entry.seen }),
-        ...(entry.messages === undefined ? {} : { messages: entry.messages }),
-      } as never)
+      await this.options.store.set(key, this.rowOf(entry, entry.vibeSessionId, entry.seen, entry.messages))
     } catch {
       // The marker stays, and the session stays refused.
     }
@@ -758,11 +1142,7 @@ export class Sessions {
     if (messages !== undefined) entry.messages = messages
     const key = STORAGE_SESSION + entry.sessionID
     try {
-      await this.options.store.set(key, {
-        vibeSessionId: entry.vibeSessionId,
-        seen,
-        ...(messages === undefined ? {} : { messages }),
-      } as never)
+      await this.options.store.set(key, this.rowOf(entry, entry.vibeSessionId, seen, messages))
       return undefined
     } catch (error) {
       try {
@@ -816,7 +1196,7 @@ export class Sessions {
       // What is still undelivered is derived here, not in `turn`: `confirm` can move
       // the delivered count after that plan was made.
       const delivered = entry.seen?.count ?? 0
-      const text = plan.seedSession ? plan.seed : followUp(plan.all.slice(delivered))
+      const text = plan.seedSession ? plan.seed() : followUp(plan.all.slice(delivered))
       // The images of exactly the messages this prompt delivers, and only when the
       // runtime advertised that it takes them (ARCHITECTURE §3.2). It is the same
       // slice as the text above: a new session carries the images of the messages that
@@ -840,13 +1220,19 @@ export class Sessions {
       const delivering = seenOf(plan.keys)
       live.seen = delivering
       live.messages = entry.messages === undefined ? undefined : entry.messages + 1
-      // Exactly what `mark` writes, so the in-memory reading and the durable one agree.
+      // The in-flight marker exactly as `mark` writes it into the row, so the in-memory
+      // reading and the durable one agree. `pending` is not part of it: that set lives in
+      // `pendingWakes`, and `mark` writes the row's copy from there.
       live.marker = {
-        inflight: { ...delivering, ...(entry.messages === undefined ? {} : { messages: entry.messages }) },
+        inflight: {
+          ...delivering,
+          ...(live.wakes === undefined || live.wakes.length === 0 ? {} : { wakes: [...live.wakes] }),
+          ...(entry.messages === undefined ? {} : { messages: entry.messages }),
+        },
         ...(entry.seen === undefined ? {} : { prior: entry.seen }),
         ...(entry.messages === undefined ? {} : { messages: entry.messages }),
       }
-      await this.mark(entry, delivering)
+      await this.mark(entry, delivering, live.wakes)
       try {
         // The mark is the last wait before the prompt, and a cancel can land inside
         // it: nothing is sent then, so the marker must not claim a request was
@@ -903,6 +1289,9 @@ export class Sessions {
       else if (live.delivered && live.accepted !== true && live.marker !== undefined) {
         entry.unverified = live.marker
       }
+      // An accepted prompt delivered the notification ids it carried: they are
+      // committed to the in-memory ledger and persisted with the turn's row.
+      if (live.accepted === true) this.commitWakes(entry, live)
       const stored =
         live.accepted === true ? await this.persist(entry, seenOf(plan.keys), live.messages) : undefined
       // A turn that settled for any reason still consumed what Vibe counted: the
@@ -984,11 +1373,11 @@ export class Sessions {
     if (this.disposed || this.closed.has(entry.sessionID)) throw new Refused("vibe-agent: the session is closed")
     const client = AcpClient.start({
       binary: launcher.binary,
-      ...(launcher.args ? { args: launcher.args } : {}),
+      args: launcher.args,
       cwd: entry.cwd,
       env: launcher.env,
       owner: this.owner,
-      ...(launcher.seam ? { seam: launcher.seam } : {}),
+      seam: launcher.seam,
       onUpdate: (notification) => this.update(entry, notification.sessionId, notification.update),
       onPermission: (request) => this.permission(entry, request),
     })
@@ -1006,6 +1395,17 @@ export class Sessions {
   }
 
   /**
+   * Records what a `session/new` or `session/load` answer said about the directory's
+   * trust, and says it once so the instruction strip's decision is traceable (§3.2). The
+   * answer replaces the one before it, including with `undefined`: a later answer that
+   * reports nothing is not the earlier answer's status carried forward.
+   */
+  private trust(entry: Entry, response: SessionResponse): void {
+    entry.trust = workspaceTrust(response)
+    this.note("session.trust", { sessionID: entry.sessionID, status: entry.trust ?? "unreported" })
+  }
+
+  /**
    * Opens the ACP session: `session/new` for a session this plugin has not seen,
    * `session/load` for one it has (ARCHITECTURE §3.1). The replay a load carries is
    * suppressed; its cumulative usage becomes the baseline (§3.6).
@@ -1019,7 +1419,11 @@ export class Sessions {
       return { sessionId: entry.vibeSessionId, configOptions: entry.options ?? [] }
     }
     if (entry.vibeSessionId === undefined) {
-      const created = await client.newSession(entry.cwd)
+      // The host-tool bridge is declared here when the option is on; otherwise
+      // the wire is exactly what it always was: `mcpServers: []`.
+      const servers = this.bridge?.servers(entry.sessionID) ?? []
+      const created = await client.newSession(entry.cwd, servers)
+      this.trust(entry, created)
       entry.vibeSessionId = created.sessionId
       // A new session has consumed nothing and accepted nothing: those are known
       // zeros, not unknowns, so the first call still has a bracket to measure
@@ -1041,7 +1445,10 @@ export class Sessions {
     // into this snapshot: nothing here is a write this child has made (§3.2).
     entry.pinned = undefined
     try {
-      const loaded = await client.loadSession(sessionId, entry.cwd)
+      const loaded = await client.loadSession(sessionId, entry.cwd, this.bridge?.servers(entry.sessionID) ?? [])
+      // The latest answer is the word, whether or not it reports anything: a load that
+      // carries no `_meta` clears a status an earlier answer gave (§3.2).
+      this.trust(entry, loaded)
       entry.options = loaded.configOptions ?? []
       // The whole history is replayed, one user message per accepted prompt, so it is
       // also the count — the only place a row written before the count was kept can
@@ -1099,7 +1506,7 @@ export class Sessions {
           entry,
           live,
           current,
-          "thinking",
+          levelId(current),
           input.thinking,
           pinned?.model === input.model && pinned.thinking === input.thinking,
         )
@@ -1146,7 +1553,7 @@ export class Sessions {
       ["model", input.model],
       ["mode", parseMode(input.mode)],
     ]
-    if (input.thinking !== undefined) wanted.push(["thinking", input.thinking])
+    if (input.thinking !== undefined) wanted.push([levelId(options), input.thinking])
     for (const [configId, value] of wanted) {
       const effective = option(options, configId)?.currentValue
       if (effective === value) continue
@@ -1198,6 +1605,7 @@ export class Sessions {
           "so the request is refused rather than run on a setting the user did not choose.",
       )
     }
+    this.note("config.selected", { sessionID: entry.sessionID, configId, value })
     entry.options = next
     this.own(entry, configId, value, options, next)
     return next
@@ -1221,7 +1629,7 @@ export class Sessions {
       entry.pinned = { model: value }
       return
     }
-    if (configId !== "thinking") return
+    if (configId !== levelId(after)) return
     const active = option(after, "model")?.currentValue
     const previous = option(before, "model")?.currentValue
     entry.pinned =
@@ -1370,15 +1778,91 @@ export class Sessions {
       // Vibe announces a call with its input before it asks; an update without an
       // input is not enough to publish a call whose arguments OpenCode must judge.
       if (tool === undefined || rawInput === undefined) return
-      call = { id, tool, rawInput, consumed: false, settled: false }
+      call = { id, tool, rawInput, consumed: false, settled: false, bridged: this.isBridged(tool) }
       live.calls.set(id, call)
-      live.emit({ type: "tool-call", id, tool, input: rawInput })
+      // A bridged call is not streamed: the park injects it as a host tool-call
+      // and its result comes back through the continuation, not the stream.
+      if (!call.bridged) live.emit({ type: "tool-call", id, tool, input: rawInput })
     }
     const status = typeof update.status === "string" ? update.status : undefined
     if (call.settled || (status !== "completed" && status !== "failed")) return
     call.settled = true
     const failure = status === "failed"
-    live.emit({ type: "tool-result", id, tool: call.tool, text: resultText(update, failure), isError: failure })
+    if (!call.bridged) {
+      live.emit({ type: "tool-result", id, tool: call.tool, text: resultText(update, failure), isError: failure })
+    }
+  }
+
+  /**
+   * What this session advertises to Vibe: the tools the host passed, in its order,
+   * minus the ones Vibe already has natively, minus anything an explicit allowlist
+   * excludes. Empty is a legitimate answer — a first turn that passed no tools
+   * advertises none — and there is no fallback list: what the host does not pass,
+   * Vibe cannot call.
+   */
+  private advertised(sessionID: string): BridgeTool[] {
+    const passed = this.tools.get(sessionID) ?? []
+    const allow = this.options.hostTools ?? []
+    const seen = new Set<string>()
+    const tools: BridgeTool[] = []
+    for (const tool of passed) {
+      if (tool.name.length === 0 || seen.has(tool.name) || NATIVE_TOOL_NAMES.has(tool.name)) continue
+      if (allow.length > 0 && !allow.includes(tool.name)) continue
+      // One unusable descriptor would otherwise cost the whole list, so it is skipped on
+      // its own — loudly, because the model simply never sees that tool.
+      if (!MCP_TOOL_NAME.test(tool.name)) {
+        this.skip(sessionID, tool.name, "its name is not an MCP tool name")
+        continue
+      }
+      if (tool.inputSchema !== undefined && !objectSchema(tool.inputSchema)) {
+        this.skip(sessionID, tool.name, "its inputSchema is not an object schema")
+        continue
+      }
+      seen.add(tool.name)
+      // A tool whose capability Vibe also has natively is steered in its own
+      // description, because the model chooses between the two by what it reads here.
+      const steer = TOOL_STEERS[tool.name]
+      const description =
+        steer === undefined
+          ? tool.description
+          : tool.description === undefined || tool.description.length === 0
+            ? steer
+            : `${steer} ${tool.description}`
+      tools.push({
+        name: tool.name,
+        ...(description === undefined ? {} : { description }),
+        // MCP requires an object schema, and a tool without one is still callable.
+        inputSchema: tool.inputSchema ?? { type: "object", properties: {} },
+      })
+    }
+    return tools
+  }
+
+  /** Says once per session why one host tool is not advertised. */
+  private skip(sessionID: string, name: string, reason: string): void {
+    const key = `${sessionID}|${name}`
+    if (this.skipped.has(key)) return
+    this.skipped.add(key)
+    this.note("tools.skipped", { sessionID, name, reason })
+  }
+
+  /** Hands the bridge the set it advertises for this session, once it says hello. */
+  private onBridgeHello(sessionID: string, transport: BridgeTransport): void {
+    const tools = this.advertised(sessionID)
+    this.note("tools.advertised", { sessionID, tools: tools.map((tool) => tool.name) })
+    transport.tools(tools)
+  }
+
+  /**
+   * Whether an announced tool belongs to the bridge. Every name under its prefix counts,
+   * never only the ones this request advertises: the bridge's list is frozen when the
+   * connection opens, so Vibe can still call a tool a later request no longer passes —
+   * and that stale call must be refused by `onBridgeCall`, not surface as a
+   * provider-executed native call the host would then run.
+   */
+  private isBridged(tool: string): boolean {
+    if (this.bridge === undefined) return false
+    return tool.startsWith(this.bridge.prefix)
   }
 
   /** The finish of one turn: settle open calls as errors, then report per-turn usage. */
@@ -1386,7 +1870,7 @@ export class Sessions {
     if (live.finished.value) return
     live.finished.value = true
     for (const call of live.calls.values()) {
-      if (call.settled) continue
+      if (call.settled || call.bridged) continue
       call.settled = true
       live.emit({
         type: "tool-result",
@@ -1433,6 +1917,14 @@ export class Sessions {
       acpSessionId: entry.vibeSessionId ?? "",
       calls: live.calls,
       location: entry.cwd,
+      ...(this.bridge === undefined
+        ? {}
+        : {
+            bridge: {
+              prefix: this.bridge.prefix,
+              tools: new Set(this.advertised(entry.sessionID).map((tool) => tool.name)),
+            },
+          }),
     })
     const id = request.toolCall.toolCallId
     const call = id === undefined ? undefined : live.calls.get(id)
@@ -1442,6 +1934,15 @@ export class Sessions {
     if (mapping.kind === "refuse") {
       this.note("permission.refused", { sessionID: entry.sessionID, reason: mapping.reason })
       return "cancelled"
+    }
+    if (mapping.kind === "admit") {
+      // Admission is not authorization (ARCHITECTURE §4.6): the ask is answered
+      // with the unique `allow_once` and no policy is read here — no assert, no
+      // pending watcher, no reply. The native tool's own `assert` at execution
+      // is the single authority, and its denial crosses back as an `isError`
+      // MCP result, never a JSON-RPC error.
+      this.note("permission.admitted", { sessionID: entry.sessionID, tool: mapping.tool, local: mapping.local })
+      return answer(request.options, "allowed")
     }
     // No `source` is sent: the host uses it to attribute a rejection to the
     // OpenCode tool call that asked, and no such id reaches a provider.
@@ -1461,6 +1962,348 @@ export class Sessions {
     }
     this.note("permission.answered", { sessionID: entry.sessionID, tool: mapping.tool, outcome })
     return answer(request.options, outcome)
+  }
+
+  // ----------------------------------------------------------- host-tool bridge
+
+  /**
+   * One parked bridged `tools/call`. It is injected into the live turn as a
+   * `host-call` — `providerExecuted` unset, so OpenCode's own dispatch runs the
+   * native tool — and the turn finishes with `tool-calls`, which is what makes
+   * the host execute it before the next request (ARCHITECTURE §4.6). The park
+   * is resolved in-turn when that next request carries the native result.
+   */
+  private onBridgeCall(sessionID: string, call: BridgeCall, transport: BridgeTransport): void {
+    const entry = this.entries.get(sessionID)
+    const live = entry?.live
+    if (this.bridge === undefined || !this.advertised(sessionID).some((tool) => tool.name === call.tool)) {
+      transport.reply(call.rpcId, {
+        ok: false,
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: `vibe-agent: the bridged call ${JSON.stringify(call.tool)} is not advertised in this session, so it was refused and nothing ran.`,
+          },
+        ],
+      })
+      this.note("park.refused", { sessionID, tool: call.tool, reason: "not advertised" })
+      return
+    }
+    if (!live || live.fenced.value || live.finished.value) {
+      transport.reply(call.rpcId, {
+        ok: false,
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: `vibe-agent: the bridged call ${call.tool} has no live Vibe turn in session ${sessionID} to carry it, so it was refused and nothing ran.`,
+          },
+        ],
+      })
+      this.note("park.refused", { sessionID, tool: call.tool, reason: "no live turn" })
+      return
+    }
+    // One outstanding park per turn: a second park would be emitted after the
+    // first finish, a stream shape the host is not promised to consume while the
+    // first call is still outstanding, so the second call may never execute and
+    // its park would linger. Fail closed. Once the first park resolves, a later
+    // call in the same turn is parked and served normally.
+    const parkedNow = [...this.parks.values()].find(
+      (park) => park.sessionID === sessionID && park.state === "injected",
+    )
+    if (parkedNow !== undefined) {
+      transport.reply(call.rpcId, {
+        ok: false,
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: `vibe-agent: a bridged call is already parked in this turn (${parkedNow.toolCallId}), and only one park may be outstanding per turn, so this call was refused and nothing ran.`,
+          },
+        ],
+      })
+      this.note("park.refused", { sessionID, tool: call.tool, reason: "one outstanding park per turn" })
+      return
+    }
+    const host = RESOURCE_FIELDS[call.tool]
+    const resource = host === undefined ? undefined : valueOf(call.input, host.field)
+    const park: Park = {
+      key: `${sessionID}|${call.rpcId}`,
+      sessionID,
+      rpcId: call.rpcId,
+      toolCallId: `host-${++this.parkSeq}`,
+      tool: call.tool,
+      // OpenCode's own action for a tool call is the tool's name; `subagent` is no
+      // exception, and the resource is what it was asked to run when that is knowable.
+      action: call.tool,
+      resources: [resource ?? host?.fallback ?? call.tool],
+      input: call.input,
+      transport,
+      state: "injected",
+    }
+    this.parks.set(park.key, park)
+    live.emit({ type: "host-call", id: park.toolCallId, tool: call.tool, input: call.input })
+    live.emit({ type: "finish", reason: "tool-calls", raw: "tool-calls" })
+    this.note("park.injected", { sessionID, toolCallId: park.toolCallId, tool: call.tool, rpcId: call.rpcId })
+  }
+
+  /** Vibe abandoned the call (`notifications/cancelled`). */
+  private onBridgeCancel(sessionID: string, rpcId: string): void {
+    const park = this.parks.get(`${sessionID}|${rpcId}`)
+    if (park) this.onAbandon(park, "cancelled")
+  }
+
+  /** The bridge's transport closed: its parks die with it, nobody else's. */
+  private onBridgeClose(transport: BridgeTransport): void {
+    for (const park of [...this.parks.values()]) {
+      if (park.transport.id === transport.id) this.onAbandon(park, "client_disconnect")
+    }
+  }
+
+  /**
+   * The one signal-agnostic abandonment: the park is failed closed with an
+   * `isError` MCP result, the OpenCode step is aborted (so an interrupted
+   * native assert withdraws its pending ask instead of leaving a ghost), and
+   * any late native result is discarded — the park stays failed, never replayed.
+   * No timer bounds this; Vibe's own 60 s MCP call bound is the only clock.
+   */
+  private onAbandon(park: Park, reason: string, text?: string): void {
+    if (park.state !== "injected") return
+    park.state = "failed"
+    park.failure = reason
+    // The park leaves the registry when it leaves the injected state, resolved
+    // or failed, so the map never grows without bound.
+    this.parks.delete(park.key)
+    const message =
+      text ??
+      `vibe-agent: the bridged call \`${park.tool}\` (${park.toolCallId}) was abandoned (${reason}); its native execution is aborted with the step and any late result is discarded. Nothing may have run.`
+    park.transport.reply(park.rpcId, {
+      ok: false,
+      isError: true,
+      content: [{ type: "text", text: message }],
+    })
+    this.note("park.abandoned", { sessionID: park.sessionID, toolCallId: park.toolCallId, reason, text: message })
+    const entry = this.entries.get(park.sessionID)
+    if (entry?.live && !entry.live.fenced.value) void this.fence(entry.live, `bridged call abandoned (${reason})`)
+  }
+
+  /** Fails every still-injected park of one session (or all, when undefined). */
+  private abandonParks(sessionID: string | undefined, reason: string): void {
+    for (const park of [...this.parks.values()]) {
+      if (sessionID === undefined || park.sessionID === sessionID) this.onAbandon(park, reason)
+    }
+  }
+
+  /**
+   * A `permission.asked` event for one of our bridged calls (ARCHITECTURE §4.6). The
+   * ask is raised while the host executes the call a park injected, on a step whose
+   * stream the plugin closed at the park, and the parked `tools/call` carries Vibe's
+   * fixed 60 s bound as its only clock: no answer, a person's included, could resume
+   * it. That request is rejected as soon as it is published and the park is failed
+   * with a diagnostic that names the tool and the policy fix. The ask is tied to the
+   * park by the call it belongs to — the host stamps the call it is executing in
+   * `source.id`, and the park knows the id it injected — so an ask for another call,
+   * even one with the same action and resources, is left alone: rejecting it would
+   * answer somebody else's prompt for them.
+   */
+  async permissionAsked(data: {
+    readonly sessionID: string
+    readonly action: string
+    readonly resources?: ReadonlyArray<string>
+    /** The pending request's own id (`permission.asked`'s `id`), which is what gets rejected. */
+    readonly requestID?: string
+    /** The tool call it belongs to (`source.id`), which is what ties it to a park. */
+    readonly toolCallId?: string
+  }): Promise<void> {
+    if (this.bridge === undefined || data.toolCallId === undefined) return
+    const entry = this.entries.get(data.sessionID)
+    const live = entry?.live
+    if (!entry || !live || live.fenced.value) return
+    const park = [...this.parks.values()].find(
+      (candidate) =>
+        candidate.sessionID === data.sessionID &&
+        candidate.state === "injected" &&
+        candidate.toolCallId === data.toolCallId,
+    )
+    if (!park) return
+    const resources = data.resources ?? park.resources
+    const watch = this.options.permissionWatch
+    if (watch !== undefined && data.requestID !== undefined) {
+      try {
+        await watch.reply(
+          data.sessionID,
+          data.requestID,
+          "reject",
+          `vibe-agent: unattended ask for the bridged tool ${park.tool} in a Vibe-hosted session`,
+        )
+      } catch {
+        // Fail closed below regardless of what the host answered.
+      }
+    }
+    const diagnostic =
+      `vibe-agent: OpenCode's policy asks for approval of the bridged tool \`${park.tool}\` ` +
+      `(action \`${data.action}\`, resources ${JSON.stringify(resources)}), but the ask belongs to a call ` +
+      "the plugin already parked: that step's stream ended at the park, and Vibe bounds the parked MCP " +
+      "call at a fixed 60 s, so no answer could resume it. The pending request was rejected and " +
+      "nothing ran. Allow it in " +
+      `OpenCode's policy — for example {permissions:[{action:${JSON.stringify(data.action)},resource:${JSON.stringify(resources[0])},effect:"allow"}]} ` +
+      `in opencode.json — or run the ${park.tool} call from OpenCode directly.`
+    this.onAbandon(park, "unattended permission ask", diagnostic)
+  }
+
+  /**
+   * The parks of one session that this request answers: a continuation is a
+   * request whose **last `role: "tool"` message**, wherever it sits in the prompt,
+   * carries a parked call's injected id. The host does not promise that the result
+   * is the request's last message — a steer promoted into the running turn is
+   * recorded as a user message after the just-written tool result — but it does
+   * replay the injected call and its result in every later request, so a tool
+   * result in any earlier tool message is history, never a continuation: only the
+   * last tool message is read. Matched by toolCallId only — never by child
+   * session, state or text.
+   */
+  private parksToResolve(sessionID: string, prompt: LanguageModelV3Prompt): Park[] {
+    const last = lastToolMessage(prompt)
+    if (last === undefined) return []
+    const ids = new Set<string>()
+    for (const part of last.content) {
+      if (part.type === "tool-result") ids.add(part.toolCallId)
+    }
+    if (ids.size === 0) return []
+    return [...this.parks.values()].filter((park) => park.sessionID === sessionID && ids.has(park.toolCallId))
+  }
+
+  /**
+   * A request whose last message answers an injected host call that is no
+   * longer parked — its park was resolved or abandoned before this request
+   * arrived. The result is late: it is discarded, never replayed, and no
+   * prompt is sent for it.
+   */
+  private discardLate(input: RunInput, ids: ReadonlyArray<string>): void {
+    for (const toolCallId of ids) {
+      this.note("park.late_result", { sessionID: input.sessionID, toolCallId, state: "retired" })
+    }
+    input.emit({ type: "finish", reason: "stop", raw: "abandoned" })
+  }
+
+  /**
+   * A continuation of the running turn: it resolves the parks from its own
+   * prompt, rebinds the turn's sink to this request's stream and resolves when
+   * the turn ends — inside the turn, never through the serialised queue, which
+   * the running turn still holds (§4.6, §3.1). No prompt is sent for the result
+   * itself: Vibe's turn is still inside the original `session/prompt`, waiting on
+   * the bridged call this result answers. A continuation that also carries a user
+   * message the session has not delivered yet — a steer the host promoted into the
+   * running turn — delivers it here, in the same request, once the turn has
+   * settled. A resolved or late park leaves the registry here, so the map holds
+   * only injected parks; a late result for a park that was already failed or
+   * resolved is discarded, never replayed.
+   */
+  private async continueTurn(input: RunInput, parks: Park[]): Promise<void> {
+    const entry = this.entries.get(input.sessionID)
+    const live = entry?.live
+    this.note("turn.continuation", { sessionID: input.sessionID, calls: parks.map((park) => park.toolCallId) })
+    const onAbort = () => {
+      if (live && !live.fenced.value) void this.fence(live, "aborted")
+    }
+    input.signal.addEventListener("abort", onAbort, { once: true })
+    try {
+      if (live === undefined || live.fenced.value) {
+        // The turn is gone: every park was already failed closed, so these
+        // results are late and are discarded.
+        for (const park of parks) {
+          this.note("park.late_result", { sessionID: park.sessionID, toolCallId: park.toolCallId, state: park.state })
+          this.parks.delete(park.key)
+        }
+        input.emit({ type: "finish", reason: "stop", raw: "abandoned" })
+        return
+      }
+      for (const park of parks) {
+        const result = toolResultOf(input.prompt, park.toolCallId)
+        if (park.state !== "injected" || result === undefined) {
+          this.note("park.late_result", { sessionID: park.sessionID, toolCallId: park.toolCallId, state: park.state })
+          this.parks.delete(park.key)
+          continue
+        }
+        park.state = "resolved"
+        this.parks.delete(park.key)
+        // The native result crosses the MCP boundary as a result — `isError`
+        // for a deny or decline, so Vibe keeps the text — never a JSON-RPC error.
+        // BridgeResult's union forces the isError:true arm whenever ok is false.
+        park.transport.reply(
+          park.rpcId,
+          result.isError
+            ? { ok: false, isError: true, content: result.content }
+            : { ok: true, content: result.content },
+        )
+        this.note("park.resolved", {
+          sessionID: park.sessionID,
+          toolCallId: park.toolCallId,
+          rpcId: park.rpcId,
+          isError: result.isError,
+        })
+      }
+      live.emit = input.emit
+      await live.done
+      // A steer the host promoted into the running turn arrives as a user message
+      // after the just-written tool result. The park resolved and the turn has
+      // settled, so the undelivered message is sent now, in this same request —
+      // queueing it behind the finished turn would leave the parked call to its
+      // own MCP cap and abandon it with a "nothing ran" answer after it ran.
+      const rendered = transcript(
+        input.prompt,
+        instructionSources(this.options.launcher.env, entry?.cwd, entry?.trust),
+      )
+      if (
+        entry?.seen !== undefined &&
+        rendered.users.length > entry.seen.count &&
+        extendsDelivered(entry.seen, rendered.keys)
+      ) {
+        await this.serialised(input.sessionID, () => this.turn(input))
+      }
+    } finally {
+      input.signal.removeEventListener("abort", onAbort)
+    }
+  }
+
+  /**
+   * `session.inbox.enqueued` (ARCHITECTURE §3.9): a synthetic subagent
+   * notification is remembered per session until a request delivers it. Only
+   * the notification id is kept — never the child session, state or text.
+   */
+  inboxEnqueued(data: unknown): void {
+    if (this.bridge === undefined) return
+    const record = data as
+      | {
+          sessionID?: unknown
+          inboxID?: unknown
+          item?: { type?: unknown; payload?: { metadata?: { source?: unknown } } }
+        }
+      | undefined
+    if (typeof record?.sessionID !== "string" || typeof record.inboxID !== "string") return
+    if (record.item?.type !== "synthetic" || record.item.payload?.metadata?.source !== "subagent") return
+    // An id the ledger already commits was delivered: publishing it again would refuse
+    // every later request that still carries it (§3.9). Before `restore` has read the
+    // row this reading is empty; `restore` subtracts the row's committed ids from the
+    // set for that case.
+    const committed = this.entries.get(record.sessionID)?.wakes
+    if (committed !== undefined && committed.includes(record.inboxID)) return
+    const set = this.pendingWakes.get(record.sessionID) ?? new Set<string>()
+    set.add(record.inboxID)
+    this.pendingWakes.set(record.sessionID, set)
+    this.note("wake.enqueued", { sessionID: record.sessionID, notification: record.inboxID })
+  }
+
+  /**
+   * The notification ids one request carries, in message order: the
+   * intersection of the request's message ids with the session's pending set.
+   * The `context` hook publishes exactly these under the wake channel.
+   */
+  wakeIdsFor(sessionID: string, messageIds: ReadonlyArray<unknown>): string[] {
+    const pending = this.pendingWakes.get(sessionID)
+    if (pending === undefined) return []
+    return messageIds.filter((id): id is string => typeof id === "string" && pending.has(id))
   }
 
   // ------------------------------------------------------------------ fencing
@@ -1496,6 +2339,9 @@ export class Sessions {
   private async stopping(live: Live, reason: string): Promise<void> {
     live.fenced.value = true
     this.note("turn.fenced", { sessionID: live.sessionID, reason })
+    // A fenced step abandons its parks: the parked call is failed closed and
+    // any late native result is discarded.
+    this.abandonParks(live.sessionID, `fenced: ${reason}`)
     await this.joinFibers(live)
     const entry = this.entryOf(live)
     const client = entry?.child
@@ -1688,4 +2534,126 @@ function isDirectory(path: string): boolean {
   } catch {
     return false
   }
+}
+
+/**
+ * What one non-text content block of a tool result is called: its media type when it
+ * carries one, its URL or id when that is what it names, its own tag otherwise. A
+ * placeholder keeps the block visible instead of dropping it.
+ */
+function attachmentLabel(block: { readonly type: string; readonly mediaType?: string; readonly url?: string }): string {
+  if (block.mediaType !== undefined) return block.mediaType
+  if (block.url !== undefined) return block.url
+  return block.type
+}
+
+/** The string field of an invocation's raw input, when it is one. */
+function valueOf(rawInput: unknown, field: string): string | undefined {
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return undefined
+  const value = (rawInput as Record<string, unknown>)[field]
+  return typeof value === "string" && value.length > 0 ? value : undefined
+}
+
+/** Whether two resource lists name the same thing, order-insensitively. */
+/** Whether a stored value is an array of strings. */
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string")
+}
+
+/**
+ * The injected host-call ids a request's last message answers, parked or not.
+ * Only the last message counts here: a request that ends with a tool message
+ * answering a host call that is no longer parked is a late result, while a result
+ * followed by a later message (a replayed history entry, a steer) leaves the
+ * request an ordinary follow-up — see `parksToResolve`, which reads the last tool
+ * message wherever it sits. The `host-` prefix is the id the injected host-call
+ * part carries, so a tool result for one is a bridged round's own message even
+ * after its park has left the registry.
+ */
+function hostResultIds(prompt: LanguageModelV3Prompt): string[] {
+  const last = prompt[prompt.length - 1]
+  if (last === undefined || last.role !== "tool") return []
+  const ids: string[] = []
+  for (const part of last.content) {
+    if (part.type === "tool-result" && /^host-\d+$/.test(part.toolCallId)) ids.push(part.toolCallId)
+  }
+  return ids
+}
+
+/** The last `role: "tool"` message of a prompt, wherever it sits. */
+function lastToolMessage(
+  prompt: LanguageModelV3Prompt,
+): Extract<LanguageModelV3Prompt[number], { role: "tool" }> | undefined {
+  for (let index = prompt.length - 1; index >= 0; index--) {
+    const message = prompt[index]
+    if (message === undefined) continue
+    if (message.role === "tool") return message
+  }
+  return undefined
+}
+
+/**
+ * The native result one continuation request carries for a parked call: the tool-result
+ * part's output as MCP content blocks, with `isError` for a deny (`execution-denied`,
+ * `error-text`, `error-json`). Read from the last message that carries the id — the same
+ * message `parksToResolve` matched — so a replayed earlier copy of the result never wins
+ * over the one the host just wrote. That flag is what becomes the MCP result's `isError`,
+ * so a refusal stays distinguishable from a transport failure.
+ */
+export function toolResultOf(
+  prompt: LanguageModelV3Prompt,
+  toolCallId: string,
+): { readonly content: BridgeContent; readonly isError: boolean } | undefined {
+  for (let index = prompt.length - 1; index >= 0; index--) {
+    const message = prompt[index]
+    if (message === undefined || message.role !== "tool") continue
+    for (const part of message.content) {
+      if (part.type !== "tool-result" || part.toolCallId !== toolCallId) continue
+      const output = part.output
+      switch (output.type) {
+        case "text":
+          return { content: [{ type: "text", text: output.value }], isError: false }
+        case "json":
+          return { content: [{ type: "text", text: JSON.stringify(output.value) }], isError: false }
+        case "error-text":
+          return { content: [{ type: "text", text: output.value }], isError: true }
+        case "error-json":
+          return { content: [{ type: "text", text: JSON.stringify(output.value) }], isError: true }
+        case "execution-denied":
+          return { content: [{ type: "text", text: output.reason ?? "The tool call was denied." }], isError: true }
+        case "content": {
+          const content: BridgeBlock[] = []
+          for (const block of output.value) {
+            if (block.type === "text") {
+              content.push({ type: "text", text: block.text })
+              continue
+            }
+            // The two base64 image shapes are the same bytes, so both cross as an image
+            // when Vibe's own decoder accepts them — the very validators the prompt path
+            // applies: a media type it takes, canonical base64, and a bounded size.
+            if (
+              (block.type === "file-data" || block.type === "image-data") &&
+              ACP_IMAGE_TYPES.has(block.mediaType) &&
+              canonicalBase64(block.data) &&
+              decodedBytes(block.data) <= MAX_IMAGE_BYTES
+            ) {
+              content.push({ type: "image", data: block.data, mimeType: block.mediaType })
+              continue
+            }
+            // Anything else keeps a placeholder: an image Vibe would reject must not
+            // fail the whole result, and nothing is silently dropped.
+            content.push({
+              type: "text",
+              text: `[attachment: ${attachmentLabel(block)}]`,
+            })
+          }
+          return {
+            content: content.length === 0 ? [{ type: "text", text: "The call completed." }] : content,
+            isError: false,
+          }
+        }
+      }
+    }
+  }
+  return undefined
 }

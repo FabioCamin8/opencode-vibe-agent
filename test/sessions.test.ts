@@ -7,7 +7,7 @@
 
 import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { mkdtempSync, readFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { AGENT_HEADER, KIND_HEADER, ROUTE_HEADER, SESSION_HEADER, STORAGE_SESSION } from "../src/config.ts"
@@ -15,6 +15,7 @@ import { NOTICE, followUp, transcript } from "../src/model/prompt.ts"
 import { VibeLanguageModel } from "../src/model/language-model.ts"
 import { running } from "../src/runtime/process.ts"
 import { register, retire } from "../src/runtime/router.ts"
+import { workspaceTrust } from "../src/acp/client.ts"
 import {
   MemoryStorage,
   alive,
@@ -50,6 +51,18 @@ const FIRST = "sess-1"
 function seenOf(prompt: LanguageModelV3Prompt, count: number) {
   const users = transcript(prompt).users
   return { count, hash: createHash("sha256").update(JSON.stringify(users.slice(0, count))).digest("hex") }
+}
+
+/**
+ * The reopen the marker-recovery cases share: the seed, then the second message as the
+ * follow-up prompt that carried it. Two user messages for one accepted before.
+ */
+function replayedPair() {
+  const users = transcript(conversation("one", "two")).users
+  return [
+    { accept: transcript(conversation("one")).seed, messageId: "u1" },
+    { accept: followUp(users.slice(1, 2)), messageId: "u2" },
+  ]
 }
 
 /** A fixture's written pid, or `undefined` while it has not written one yet. */
@@ -134,7 +147,6 @@ describe("delivery accounting", () => {
 
   test("a recovery that cannot be recorded does not run the request", async () => {
     const storage = new MemoryStorage()
-    const users = transcript(conversation("one", "two")).users
     // A marker the reopened session can prove: the seed, then the follow-up it describes.
     storage.values.set(STORAGE_SESSION + "session-1", {
       vibeSessionId: FIRST,
@@ -142,10 +154,7 @@ describe("delivery accounting", () => {
       messages: 1,
       inflight: { ...seenOf(conversation("one", "two"), 2), messages: 1 },
     })
-    const replayed = [
-      { accept: transcript(conversation("one")).seed, messageId: "u1" },
-      { accept: followUp(users.slice(1, 2)), messageId: "u2" },
-    ]
+    const replayed = replayedPair()
     const h = harness({ load: { replay: replayed }, turns: [[{ text: "third" }]] }, { storage })
 
     // The recovery is proven but cannot be written: nothing may be sent on it. Every
@@ -235,6 +244,31 @@ describe("delivery accounting", () => {
   })
 })
 
+/**
+ * One turn whose system message is OpenCode's render of the session directory's own
+ * `AGENTS.md`, and the text Vibe actually received. The file is written before the turn,
+ * because a block is matched against what the file holds now, and `trust` scripts what the
+ * runtime answers about that directory.
+ */
+async function driveProjectBlock(trust?: string): Promise<string> {
+  const h = harness({ ...(trust === undefined ? {} : { trust }), turns: [[{ text: "a" }]] })
+  await h.ready()
+  const agents = join(h.cwd, "AGENTS.md")
+  writeFileSync(agents, "UNIQUE-PROJECT-MARKER", "utf8")
+  await driveTurn(h.sessions, {
+    prompt: [
+      { role: "system", content: `Instructions from: ${agents}
+UNIQUE-PROJECT-MARKER
+
+DATE-MARKER` },
+      { role: "user", content: [{ type: "text", text: "one" }] },
+    ],
+  })
+  const sent = h.prompts()[0]!
+  await h.dispose()
+  return sent
+}
+
 describe("A6 persistence", () => {
   test("a later turn delivers only the input it adds to the same Vibe session", async () => {
     const h = harness({ turns: [[{ text: "first" }], [{ text: "second" }]] })
@@ -266,6 +300,80 @@ describe("A6 persistence", () => {
     expect(sent).toContain("<opencode-system>")
     expect(sent).toContain("You are the research subagent.")
     expect(sent).toContain("find the spec")
+    await h.dispose()
+  })
+
+  test("Vibe receives one copy of the project instructions, not two", async () => {
+    // Trusted, so Vibe reads `<cwd>/AGENTS.md` itself and OpenCode's render is the copy
+    // that has to go (vibe/core/config/harness_files/_harness_manager.py:140-153).
+    const h = harness({ trust: "trusted", turns: [[{ text: "a" }]] })
+    await h.ready()
+    // Inside the session directory the harness reports as `directory`, which is what
+    // `instructionSources` compares against: `join(tmpdir(), "…")` would be a sibling of
+    // the harness cwd, so nothing would be stripped and the test would prove nothing. The
+    // block is dropped only where it is exactly the file's own content, so the file is
+    // written before the prompt is built.
+    const agents = join(h.cwd, "AGENTS.md")
+    writeFileSync(agents, "UNIQUE-PROJECT-MARKER", "utf8")
+    const system = `You are OpenCode.\n\nInstructions from: ${agents}\nUNIQUE-PROJECT-MARKER${
+      `\n\nInstructions from: ${join(h.dir, "AGENTS.md")}\nUNIQUE-ABOVE-MARKER`
+    }${`\n\nInstructions from: ${join(tmpdir(), "shared", "CLAUDE.md")}\nUNIQUE-CLAUDE-MARKER`}`
+    await driveTurn(h.sessions, {
+      prompt: [
+        { role: "system", content: system },
+        { role: "user", content: [{ type: "text", text: "one" }] },
+      ],
+    })
+    const sent = h.prompts()[0]!
+    // The session directory's own AGENTS.md is Vibe's, so it goes.
+    expect(sent).not.toContain("UNIQUE-PROJECT-MARKER")
+    // The one above it is not certainly Vibe's — that needs a trusted ancestor — so it stays.
+    expect(sent).toContain("UNIQUE-ABOVE-MARKER")
+    // The CLAUDE.md is not, so it stays.
+    expect(sent).toContain("UNIQUE-CLAUDE-MARKER")
+    await h.dispose()
+  })
+
+  test("an untrusted directory keeps OpenCode's copy, because Vibe never loaded its own", async () => {
+    // Task 9's loss: with the directory untrusted Vibe loads no `<cwd>/AGENTS.md`, so
+    // stripping OpenCode's block erased the project's instructions from the only copy
+    // that reached the model. Doubt goes to the model (§2.4).
+    for (const trust of ["untrusted", "session"]) {
+      const sent = await driveProjectBlock(trust)
+      expect(sent).toContain("UNIQUE-PROJECT-MARKER")
+      expect(sent).toContain("DATE-MARKER")
+    }
+  })
+
+  test("a runtime that reports no workspace trust at all keeps the copy too", async () => {
+    expect(await driveProjectBlock()).toContain("UNIQUE-PROJECT-MARKER")
+  })
+
+  test("the latest answer decides: a session/load that says untrusted replaces the new's trusted", async () => {
+    // The cancel has to hang, or the child survives it and nothing reopens. The reopen
+    // answers `untrusted` where the new said `trusted`, and the entry follows the newest
+    // answer — the status a seed is rendered under (§3.2). A load is never followed by a
+    // seed, so the note is what this asserts; the strip itself is covered above.
+    const h = harness(
+      {
+        onCancel: "hang",
+        trust: "trusted",
+        load: { trust: "untrusted" },
+        turns: [[{ text: "partial" }, { afterMs: 60_000 }], [{ text: "recovered" }]],
+      },
+      { cancelSettleMs: 200 },
+    )
+    await h.ready()
+    const abort = new AbortController()
+    const first = h.settle({ prompt: userPrompt("one"), signal: abort.signal })
+    await waitFor(() => (h.entries("recv").some((step) => step.method === "session/prompt") ? true : undefined))
+    abort.abort()
+    await first
+    const second = await h.settle({ prompt: conversation("one", "two") })
+    expect(second.error).toBeUndefined()
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    const statuses = h.events.filter((entry) => entry.event === "session.trust").map((entry) => entry.data?.status)
+    expect(statuses).toEqual(["trusted", "untrusted"])
     await h.dispose()
   })
 
@@ -584,6 +692,36 @@ describe("A10 child exit", () => {
     expect(h.prompts()).toHaveLength(2)
     expect(h.prompts()[1]).toContain("two")
     await h.dispose()
+  })
+})
+
+describe("workspace trust from the wire", () => {
+  // What `session/new` and `session/load` answers carry (vibe/acp/agent.py:1840-1851). The
+  // parser is where a status the plugin does not understand stops: it answers `undefined`,
+  // and the instruction strip then keeps the block (§3.2).
+  test("the status is read from either answer, and anything malformed is no answer", () => {
+    expect(workspaceTrust({ sessionId: "s", _meta: { workspace_trust: { status: "trusted", details: null } } })).toBe(
+      "trusted",
+    )
+    expect(workspaceTrust({ sessionId: "s", _meta: { workspace_trust: { status: "untrusted" } } })).toBe("untrusted")
+    expect(workspaceTrust({ sessionId: "s", _meta: { workspace_trust: { status: "session" } } })).toBe("session")
+    // No `_meta`, no bag, a bag that is not an object, a status that is not a string, and
+    // a word Vibe does not report: none of these is Vibe saying `trusted`.
+    for (const response of [
+      { sessionId: "s" },
+      { sessionId: "s", _meta: null },
+      { sessionId: "s", _meta: "trusted" },
+      { sessionId: "s", _meta: {} },
+      { sessionId: "s", _meta: { workspace_trust: null } },
+      { sessionId: "s", _meta: { workspace_trust: "trusted" } },
+      { sessionId: "s", _meta: { workspace_trust: { status: 1 } } },
+      { sessionId: "s", _meta: { workspace_trust: { status: "TRUSTED" } } },
+      { sessionId: "s", _meta: { workspace_trust: { status: "trusted " } } },
+      { sessionId: "s", _meta: { workspace_trust: { status: "" } } },
+      { sessionId: "s", _meta: { workspace_trust: {} } },
+    ]) {
+      expect(workspaceTrust(response)).toBeUndefined()
+    }
   })
 })
 
@@ -1157,6 +1295,22 @@ describe("session control", () => {
     await h.dispose()
   })
 
+  test("the level selector is found by its thought_level category, not by its id", async () => {
+    // Vibe 3.2.0 advertises the selector with `category: "thought_level"`. A build that
+    // keys on the id alone writes an option Vibe does not have and refuses the turn.
+    const h = harness({
+      models: [{ id: "test-model", name: "Test", thinking: ["low", "high"] }],
+      levelId: "reasoning_effort",
+      turns: [[{ text: "a" }]],
+    })
+    await driveTurn(h.sessions, { prompt: userPrompt("one"), thinking: "high" })
+    expect(selections(h)).toEqual(["model:test-model", "reasoning_effort:high", "mode:ask"])
+    // Confirmed, not assumed: the turn ran only after Vibe echoed the value back.
+    expect(writes(h, "reasoning_effort")).toEqual(["high"])
+    expect(h.prompts()).toHaveLength(1)
+    await h.dispose()
+  })
+
   test("a matching thinking level is written for the model the session runs", async () => {
     const h = harness({
       models: [{ id: "test-model", name: "Test", thinking: ["low", "high"] }],
@@ -1531,13 +1685,7 @@ describe("reconciling a stranded marker", () => {
     const storage = new MemoryStorage()
     // The session was seeded, so one user message was accepted before the marker.
     stranded(storage, 1, 2, 1)
-    // The reopened session replays what it holds: the seed, then the second message
-    // as the follow-up prompt that carried it. Two messages for one accepted before.
-    const users = transcript(conversation("one", "two")).users
-    const replayed = [
-      { accept: transcript(conversation("one")).seed, messageId: "u1" },
-      { accept: followUp(users.slice(1, 2)), messageId: "u2" },
-    ]
+    const replayed = replayedPair()
     const h = harness({ load: { replay: replayed }, turns: [[{ text: "third" }]] }, { storage })
 
     const third = await h.settle({ prompt: conversation("one", "two", "three") })
@@ -1650,6 +1798,41 @@ describe("reconciling a stranded marker", () => {
     expect(String((refused.error as Error).message)).toContain("does not contain the message")
     expect(other.prompts()).toEqual([])
     await other.dispose()
+  })
+
+  test("a marker that carried a wake commits it on a proven recovery, and leaves nothing pending", async () => {
+    const storage = new MemoryStorage()
+    const marked = conversation("one", "two")
+    // The row `mark` leaves when the host dies before the prompt was accepted: the id
+    // that request carried travels inside the marker, and is still pending because no
+    // acceptance has removed it yet.
+    storage.values.set(STORAGE_SESSION + "session-1", {
+      vibeSessionId: FIRST,
+      seen: seenOf(marked, 1),
+      messages: 1,
+      pending: ["msg_p"],
+      inflight: { ...seenOf(marked, 2), wakes: ["msg_p"], messages: 1 },
+    })
+    // The reopened session holds both user messages, so the marker's payload is proven.
+    const replayed = replayedPair()
+    const h = harness({ load: { replay: replayed }, turns: [[{ text: "third" }]] }, { hostTools: [], storage })
+
+    const third = await h.settle({ prompt: conversation("one", "two", "three") })
+    expect(third.error).toBeUndefined()
+    expect(h.prompts()).toHaveLength(1)
+    // The recovered marker committed the id it carried, and the settled row says so in
+    // one place only: the ledger. Nothing is left pending.
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toEqual({
+      vibeSessionId: FIRST,
+      seen: { count: 3, hash: expect.any(String) },
+      messages: 3,
+      wakes: ["msg_p"],
+    })
+    // Committed for good: the same id offered again is refused, not delivered twice.
+    const again = await h.settle({ prompt: conversation("one", "two", "three", "again"), wakes: ["msg_p"] })
+    expect(String(again.error)).toContain("already delivered")
+    expect(h.prompts()).toHaveLength(1)
+    await h.dispose()
   })
 })
 

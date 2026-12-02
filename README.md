@@ -4,6 +4,8 @@ Mistral Vibe as an [OpenCode](https://github.com/anomalyco/opencode) V2 provider
 **`vibe-agent`**, and each of its models is the official Mistral Vibe runtime (`vibe-acp`) driven over the Agent Client
 Protocol on stdio, authenticated by your own Vibe sign-in.
 
+![An OpenCode session on a Vibe model calling bridged host tools, loading the bundled host-tools skill, and running three subagents](https://raw.githubusercontent.com/PVLPM/opencode-vibe-agent/main/docs/media/demo.gif)
+
 It is a general-purpose provider. Any OpenCode agent, subagent or plain interactive session can select a Vibe model,
 and nothing in the package depends on a particular orchestration setup. OMO Slim is one optional way to route roles onto
 it, covered [below](#using-vibe-models-with-omo-slim-optional).
@@ -23,7 +25,10 @@ policy of its own.
 ## Requirements
 
 - **OpenCode V2**, built against `@opencode/plugin` 2.4.2 and the AI SDK `LanguageModelV3` interface.
-- **The official `vibe-acp` runtime**, 3.1.4 or compatible, installed and signed in. The plugin never downloads it.
+- **The official `vibe-acp` runtime, 3.2.0 or newer**, installed and signed in. The plugin never downloads it. A missing
+  or older runtime does not fail activation: the provider registers one placeholder model (`vibe-not-installed` /
+  `vibe-outdated`) whose reply is the command that fixes it. Keep this install your own: `uv tool install mistral-vibe`
+  puts `vibe-acp` in `~/.local/bin`, and another application's managed copy is upgraded on that application's schedule.
 - **A Vibe subscription** with pay-as-you-go **disabled** — see [Sign in](#sign-in-once).
 - **Bun** on the host that runs OpenCode. The Windows containment path uses `bun:ffi` and fails closed when the runtime
   cannot provide it.
@@ -45,7 +50,7 @@ An entry is either a bare npm specifier or an object with `options`. Both forms 
 ```json
 {
   "plugins": [
-    { "package": "opencode-vibe-agent", "options": { "binary": "C:/Users/you/.t3/tools/mistral-vibe/3.1.4/windows-x86_64/vibe-acp.exe" } }
+    { "package": "opencode-vibe-agent", "options": { "binary": "C:/Users/you/.local/bin/vibe-acp.exe" } }
   ]
 }
 ```
@@ -54,7 +59,7 @@ To stay on one release, pin the version in the specifier — OpenCode installs e
 
 ```json
 {
-  "plugins": ["opencode-vibe-agent@0.1.0"]
+  "plugins": ["opencode-vibe-agent@0.2.0"]
 }
 ```
 
@@ -65,15 +70,77 @@ restart. The provider appears as **Vibe Agent** (`vibe-agent`).
 
 | Option | Type | Meaning |
 | --- | --- | --- |
-| `binary` | absolute path | The `vibe-acp` executable. A relative path is refused. |
+| `binary` | absolute path | The `vibe-acp` executable. Must be an absolute path to an existing file; anything else is treated as no runtime found. |
 | `args` | string array | Extra arguments for `vibe-acp`. |
+| `hostTools` | string array, or `null` | On by default, and by default it exposes whatever tools OpenCode passes the provider, minus the ones Vibe already has (`bash`, `shell`, `read`, `write`, `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task`). An explicit array is an allowlist by name. `[]` or `null` turns off the bridge and only the bridge: no bridge process, no MCP server, no host-tool hooks. The AGENTS.md de-dup, the 3.2.0 floor and the `thought_level` lookup apply either way. See below. |
+| `bridgeBinary` | absolute path | The JavaScript runtime that runs the private host-tool bridge. Must be an absolute path to an existing file — anything else fails activation. Defaults to `node` on `PATH`; with no runtime at all the bridge is disabled with a `hostTools.disabled` log line and everything else keeps working. |
 
-When `binary` is unset the plugin looks, in order, at `VIBE_ACP_PATH`, the absolute entries of `PATH`,
-`~/.t3/tools/mistral-vibe/<version>/<platform>/`, and the `uv` tool directory. A candidate is accepted only when it is
-an absolute path to an existing file and `realpath` resolves it to one; a relative `PATH` entry is skipped, so nothing
-resolves against the current working directory. That is the whole check: the executable is followed to its target and no
-ownership, mode or provenance test is made, and a `PATH` entry is trusted the way any CLI trusts it. When nothing is
-found the provider stays registered with no models.
+When `binary` is unset the plugin looks, in order, at `VIBE_ACP_PATH`, the absolute entries of `PATH`, and the `uv`
+tool directory: `UV_TOOL_BIN_DIR` when it is set, else `XDG_BIN_HOME`, then `$XDG_DATA_HOME/../bin`, then
+`~/.local/bin`; and, when `UV_TOOL_DIR` is set, the tool's own environment at `UV_TOOL_DIR/mistral-vibe/bin`
+(`Scripts` on Windows). Another application's private runtime directory is never searched — a managed copy is that
+application's to upgrade, and this plugin needs a runtime it can trust to be current. The `binary` option still points
+at a managed copy. A candidate is accepted only when it is an absolute path to an existing file and `realpath`
+resolves it to one; a relative `PATH` entry is skipped, so nothing resolves against the current working directory. That
+is the whole check: the executable is followed to its target and no ownership, mode or provenance test is made, and a
+`PATH` entry is trusted the way any CLI trusts it. The resolved path and the version it reports are logged once per
+activation (`[vibe-agent] runtime.resolved … v3.2.0`). When nothing is found — or the runtime reports a version below
+3.2.0 — activation still succeeds, with exactly one placeholder model (`vibe-agent/vibe-not-installed` or
+`vibe-agent/vibe-outdated`) whose reply is the command that fixes it, and the TUI shows the same sentence at startup.
+A user with no usable runtime can still select that model and read the fix.
+
+`hostTools` is on by default and exposes whatever OpenCode passes this provider on each request, minus the tools Vibe
+already has natively: bridging `bash` or `read` would only give the model two ways to do one thing. What is left is
+reached through a private MCP server the plugin declares on every Vibe session, so Vibe can call an OpenCode native
+tool — an MCP server's, a plugin's, `todowrite`, `skill` — inside its own loop; the call is executed by OpenCode, and
+`subagent`'s background result reaches the session as a wake. The list is fixed when the Vibe session opens, because
+Vibe asks a server for its tools once and never again: a tool that appears later arrives with the next session — a
+plugin reload, or a new OpenCode session. An explicit array narrows the list to the names you give, and naming one of
+Vibe's own fails activation. A name the host does not pass is inert: the advertised set is whatever the host sends, so
+it cannot be enumerated at activation, and a typo narrows instead of failing. Two descriptors are skipped rather than
+costing the session: a name outside MCP's `^[A-Za-z0-9_-]{1,64}$`, and an `inputSchema` that is not an object schema,
+each logged once per session as `tools.skipped` with the reason. `todowrite`, `question` and `skill` are advertised with
+one leading sentence that points the model at the host's version, because those render in OpenCode's interface and read
+OpenCode's skill folders. `subagent` is advertised with one saying its child runs in the background and its result
+arrives as a new message only after the turn ends, so the model must not wait or poll for it, including with its own
+wait tool, but finish its remaining steps and end the turn. The same steer says what the call takes: `model` is
+`provider/model` or `provider/model#variant`, written exactly as the user gave it and called at once, or left out so the
+child runs on the agent's own model; `agent` takes a subagent, because a primary agent fails. Only the refusal
+`Model "<provider>/<id>" is not available.` earns a lookup, and it runs `tools.opencode.models` inside `execute`, since
+OpenCode publishes `models` as a CodeMode tool that no request carries by name. A session's first prompt opens its
+`<opencode-system>` block with one sentence saying so: the tools and skills OpenCode names there load through these
+`mcp_opencode_host` tools, and the bundled skill is named when this activation registered it.
+A request that passes no `subagent` leaves the session with no delegation tool at all, which is said once as
+`tools.no-delegation`. A policy `ask` is not a usable way to approve a bridged tool: the ask is raised while the host
+executes a call the plugin already parked, so it lands on a step whose stream has ended, and the parked MCP call has
+Vibe's fixed 60 s bound as its only clock — nothing could wait for a person, and a late answer would leave a tool that
+ran for a caller already gone. The pending request is therefore rejected immediately with a diagnostic that names the
+tool and the OpenCode permission rule to allow (for example
+`{ "permissions": [{ "action": "subagent", "resource": "general", "effect": "allow" }] }`), or the call can be run
+from OpenCode directly. Denials come back as tool errors, never as silent failures. `[]` or `null` turns off the
+bridge and only the bridge: no bridge process, no MCP server declared in a session, no host-tool hooks, nothing
+exposed. Everything else 0.2.0 changed still holds — the AGENTS.md de-duplication, the 3.2.0 runtime floor with its
+placeholder model, and the `thought_level` reasoning-level lookup.
+
+### The bundled skill
+
+The package ships one skill, `skills/vibe-agent-host-tools/SKILL.md`, and registers it on OpenCode's own skill registry
+when the plugin activates: the `skill` tool serves it beside the user's own skills, OpenCode lists it in its skill
+guidance, and it goes when the plugin is disposed. Nothing is written into a skill folder, so no machine needs write
+access to one. It is a map of the tools this bridge offers — which tool to reach for, how to delegate with `subagent`
+on a named model, and how to look a model id up through `execute` after a refusal — and it is written to stand on its
+own in a primary session, in a child session and in a setup with no other plugin installed. A host whose skill registry publishes no
+`transform` registers nothing, logs `skill.disabled` once, and keeps serving.
+
+### The startup notice
+
+When the runtime is missing or below 3.2.0, the notice is the placeholder model's reply: pick
+`vibe-agent/vibe-not-installed` or `vibe-agent/vibe-outdated` and any message returns the explanation and the command
+that fixes it. This works the same in the TUI and the desktop GUI.
+
+The package also exports a TUI entrypoint (`exports["./tui"]`, `src/tui.ts`) meant to show the same message as a
+startup toast. In OpenCode 2.4.3 that toast does not appear, in the TUI or the GUI, so do not rely on it. Making it
+appear is planned for 0.3.0 ([Planned for 0.3.0](#planned-for-030)).
 
 ### From source
 
@@ -93,7 +160,9 @@ cd opencode-vibe-agent && bun install
 
 ## Sign in (once)
 
-1. Install the official runtime so `vibe-acp` exists, for example under `~/.t3/tools/mistral-vibe/`.
+1. Install the official runtime so `vibe-acp` exists: `uv tool install mistral-vibe`, which links it into uv's
+   executable directory — `~/.local/bin` by default, on `PATH` and one of the automatic search roots.
+   `uv tool upgrade mistral-vibe` updates it.
 2. Sign in with Vibe's own setup flow, on the account that holds the Vibe subscription:
 
    ```sh
@@ -198,7 +267,7 @@ A fifth path exists — writing Vibe models into an OMO Slim preset — and it i
 
 Attach an image in OpenCode's composer and it reaches Vibe as an ACP image block, so the model sees the pixels. The
 provider advertises image input only when two answers agree: the runtime advertises that it takes image blocks
-(`agentCapabilities.promptCapabilities.image`, which `vibe-acp` 3.1.4 does), and Vibe's catalogue does not say this
+(`agentCapabilities.promptCapabilities.image`), and Vibe's catalogue does not say this
 model is text-only (`capabilities.vision`). Both are needed — `zai-glm-5-3` reports `vision: false` while its runtime
 accepts images, so the runtime alone would promise a picture to a model that cannot read one. Images travel with
 exactly the messages a prompt delivers: a follow-up sends only its own, and a restart's seed carries the images still
@@ -312,8 +381,9 @@ Configure both with Vibe's own mechanisms, in your own Vibe home — nothing is 
 - skills in `~/.vibe/skills/` (or per project); Vibe discovers them itself;
 - MCP servers in `~/.vibe/config.toml`; Vibe launches them natively.
 
-Whatever you configure applies to every Vibe-backed OpenCode agent. This provider exposes no client filesystem, terminal
-or MCP capability to Vibe, so Vibe's own tools and servers are the only ones it has.
+Whatever you configure applies to every Vibe-backed OpenCode agent. The provider advertises no ACP client filesystem or
+terminal capability, so Vibe runs its own tools and servers, plus the host tools the bridge exposes. A bridged call is
+executed by OpenCode's own tool, under OpenCode's own policy.
 
 **Skills can be advertised twice, and loaded twice.** OpenCode appends its `<available_skills>` catalogue to the system
 prompt, and this adapter forwards that prompt verbatim; Vibe in turn advertises the skills it discovers for itself.
@@ -332,6 +402,14 @@ skill_paths = ["<absolute path to .config/opencode/skills>"]
 The same double-plumbing applies to MCP servers: one declared in `~/.vibe/config.toml` runs natively inside Vibe even
 when OpenCode already runs its own copy of that server for the same session.
 
+**Instructions are sent once.** OpenCode renders each instruction file into the system prompt as an
+`Instructions from: <path>` block, and Vibe loads `AGENTS.md` itself, so the two files Vibe is certain to read are
+dropped from the forwarded prompt: the session directory's own `AGENTS.md`, and `VIBE_HOME`'s `AGENTS.md` (`~/.vibe`
+unless you set it). An `AGENTS.md` in a parent directory or in a subdirectory of the session is still forwarded — Vibe
+reads a parent's file only through its own trust store, and a subdirectory's only when the model reads a file beneath
+it — and so are `CLAUDE.md`, OpenCode's own `~/.config/opencode/AGENTS.md`, and any layout this build does not
+recognise.
+
 ## Parallel agents
 
 Each OpenCode session gets its own `vibe-acp` child and its own persistent Vibe session, so several agents run at once:
@@ -349,14 +427,15 @@ Optional, and only if you already use OMO Slim: the provider works without it, a
 own configuration appears. Vibe works with any OpenCode agent configuration; OMO Slim is one way to route roles. If you
 use it, **keep the
 orchestrator on the host provider and put Vibe on the worker roles.** The orchestrator's job is to call host tools —
-`task`, `read`, `grep`, `edit`, the skills and MCP servers OpenCode provides — and this adapter exposes none of them to
-Vibe, because Vibe runs its own tool loop. An orchestrator on `vibe-agent` would therefore drive nothing in OpenCode.
-The workers are where Vibe fits: they receive a task as text and act inside the workspace.
+`subagent`, `read`, `grep`, `edit`, the skills and MCP servers OpenCode provides — and with `hostTools` at its default
+this adapter bridges most of that list into Vibe. What it cannot do is decide when to call them the way the host's own
+loop does: Vibe's model chooses its calls, the list is frozen when the Vibe session opens, and a call for a tool that
+list does not carry is refused. The workers are where Vibe fits: they receive a task as text and act inside the
+workspace.
 
 That is a statement about the orchestrator role, not a restriction on the provider. A Vibe model works as an ordinary
-**primary** model: pick it for a session and it answers directly with its own tools. Two settings must point at a
-non-Vibe model before that is pleasant — see the next section. Full orchestration *from* a Vibe orchestrator —
-`task`-style delegation to OpenCode subagents — is not implemented.
+**primary** model: pick it for a session and it answers directly with its own tools, and it can delegate through the
+bridged `subagent`. Two settings must point at a non-Vibe model before that is pleasant — see the next section.
 
 ```json
 {
@@ -449,13 +528,40 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   registered is refused with a message saying nothing was sent. `OPENCODE_DISABLE_FILEWATCHER=1` on the OpenCode process
   avoids the reload entirely, at the cost of hot reload. Underlying host behaviour:
   [opencode#67116](https://github.com/anomalyco/opencode/issues/67116).
+- **A background result survives a plugin reload.** A bridged `subagent` notification enqueued between two requests no
+  longer disappears when the plugin reloads: its id is stored in the session row beside the committed ones. The reload's
+  first request is sent without it, because the row is read while that request is being built and the wake ids are
+  published before then, so the notification is delivered with the second request. An id leaves the pending set only
+  where an accepted prompt commits it.
 
-## Known limitations
+## Known limitations and planned work
 
-- **Host MCP tools are capped at 60 s.** Vibe 3.1.4 caps every tool call provided by an ACP *client* at 60 s. This
-  design never exposes OpenCode tools to Vibe, so the cap does not apply here; it applies to MCP servers added by the
-  *host*. Servers you configure in Vibe's own `config.toml` run natively inside Vibe and are not affected. Upstream:
+### Known limitations in 0.2.0
+
+- **The first start with an empty cache takes 20–35 s before Vibe's models appear.** Discovery reads each model's
+  reasoning levels by switching Vibe to that model, 2–4 s each. A message sent in that window fails with "Model
+  unavailable"; send it again once the models are listed. Later starts use the cached list
+  ([Models and reasoning effort](#models-and-reasoning-effort)).
+- **A session's first message waits about 8–14 s for Vibe to start.** Every OpenCode session starts its own
+  `vibe-acp` process on its first message — a subagent child on a `vibe-agent` model included — and later messages
+  in the session reuse the process ([Parallel agents](#parallel-agents)).
+- **A delegated `subagent` child runs in the background.** Its later result reaches the session as a wake, delivered
+  after Vibe ends its current turn.
+- **Host MCP tools are capped at 60 s.** Vibe caps every tool call provided by an ACP *client* at 60 s, and this
+  plugin declares its bridged tools that way, so with `hostTools` at its default every bridged call is under that cap.
+  A call that is not fails closed with an `isError` result and the step aborts, rather than hanging.
+  Servers you configure in Vibe's own `config.toml` run natively inside Vibe and are not affected. Upstream:
   [mistral-vibe#1692](https://github.com/mistralai/mistral-vibe/issues/1692).
+- **The tools offered to a Vibe session are fixed for that session.** Vibe has no per-tool switch over ACP and asks
+  a server for its tools once, so a tool that appears later arrives with the next session
+  ([Options](#options)).
+- **Title and compaction requests are not served by Vibe models.** Vibe keeps its own title and compaction, and this
+  provider serves only primary requests, so OpenCode has to be told explicitly: set `agents.title.model` and
+  `agents.compaction.model` to a non-Vibe model
+  ([Title and compaction need a non-Vibe model](#title-and-compaction-need-a-non-vibe-model)).
+- **Operations Vibe performs without asking never reach OpenCode's permission rules.** It is not a guarantee that
+  OpenCode sees everything: operations Vibe never asks about still bypass it
+  ([What OpenCode does and does not decide](#what-opencode-does-and-does-not-decide)).
 - **Approval feedback is grouped by session.** No OpenCode tool-call id reaches a provider, so OpenCode's UI attributes
   a relayed approval to the session, not to a specific message.
 - **Vibe writes to its own home.** Applying `model` and `thinking` persists them as your Vibe CLI defaults, and Vibe
@@ -486,19 +592,35 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 - **The context window is read from Vibe's catalogue, not from ACP.** A model missing from that file keeps OpenCode's
   200 000 default.
 
+### Planned for 0.3.0
+
+- Reading reasoning levels from Vibe's model catalogue instead of switching Vibe to each model, to shorten the first
+  start.
+- A Vibe process started in advance, so a new session or a subagent child does not wait for it on its first message.
+- `subagent_wait`: waiting for a child inside one tool call.
+- Host tool calls that legitimately run longer than Vibe's fixed 60 s MCP cap.
+- Delivering a message typed during a bridged call into the running turn.
+- Per-session tool toggles, if Vibe adds a switch for them.
+- An OpenCode-native mode in which Vibe's own built-in tools are off.
+- A startup toast for a missing or outdated runtime, in the TUI and the GUI app. Until then the placeholder model's
+  reply is the notice ([The startup notice](#the-startup-notice)).
+
 ### Diagnostics
 
-Set `VIBE_AGENT_DEBUG=1` in the OpenCode process environment to print one line per lifecycle event to stderr
-(`child.started`, `session.created|loaded|reused`, `permission.answered`, `turn.fenced`, `turn.orphaned`,
-`session.retired`, ...). The
-lines carry session ids, tool names, outcomes and reasons, never prompt, file or credential content. Start the server
-with `--print-logs` to see them.
+One line is printed at every activation whatever `VIBE_AGENT_DEBUG` says: `runtime.resolved <binary> v<version>`, or
+`runtime.placeholder` with the failure. Set `VIBE_AGENT_DEBUG=1` in the OpenCode process environment to print one line
+per lifecycle event to stderr as well (`child.started`, `session.created|loaded|reused`, `config.selected`,
+`permission.answered`, `turn.fenced`, `turn.orphaned`, `session.retired`, `tools.received`, `tools.advertised`,
+`tools.skipped`, `tools.no-delegation`, `wake.enqueued`, `park.injected|resolved|refused|abandoned`, ...). The lines
+carry session ids, tool names, outcomes and reasons, never prompt, file or credential content. Start the server with
+`--print-logs` to see them.
 
 ## What is written where, and rollback
 
 | Location | What | Written by |
 | --- | --- | --- |
 | OpenCode plugin storage | `opencodeSessionId → {vibeSessionId, seen, messages, inflight}`, where `seen` is a count and a hash over the delivered messages' lineage keys — their rendered text plus a fingerprint per attached image, never the text or the payload itself and `inflight` marks a request that was admitted but whose outcome was never recorded. No message text. | this plugin |
+| The OS temp directory, `opencode-vibe-agent/` | one `discovery-*` directory per catalogue refresh, removed when that refresh ends; `discovery-*` entries older than 30 minutes are swept at the next activation, at most 200 per activation. A parent that is a link, a file or another user's directory is neither entered nor swept, and discovery falls back to `vibe-agent-discovery-*` beside it. | this plugin |
 | Your Vibe home (`~/.vibe`, or your `VIBE_HOME`) | Vibe's own `config.toml` defaults (model and thinking, when a session selects them), migration notes, session logs, caches | Vibe |
 | OS keyring | the Vibe credential | Vibe's setup flow |
 

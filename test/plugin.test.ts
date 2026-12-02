@@ -17,8 +17,19 @@ import {
   PROVIDER_ID,
   ROUTE_HEADER,
   SESSION_HEADER,
+  VIBE_NOT_INSTALLED,
+  VIBE_OUTDATED,
 } from "../src/config.ts"
-import { modelInfo, modelRequest, sessionDirectory, vetRetry, type ModelRequestEvent } from "../src/plugin.ts"
+import {
+  discoveryFailureLine,
+  modelInfo,
+  modelRequest,
+  placeholders,
+  sessionDirectory,
+  vetRetry,
+  wireBridge,
+  type ModelRequestEvent,
+} from "../src/plugin.ts"
 import { VibeLanguageModel, providerOptions } from "../src/model/language-model.ts"
 import { register } from "../src/runtime/router.ts"
 import { parts, text, userPrompt, harness, type Harness } from "./lib/harness.ts"
@@ -336,5 +347,109 @@ describe("the language model's ingress", () => {
       expect(written).toEqual(mode === "accept-edits" ? [] : [mode])
       await h.dispose()
     }
+  })
+})
+
+describe("a failed discovery reports itself", () => {
+  test("a stopped discovery says nothing, so a teardown never reads as a failure", () => {
+    const stopped = new Error("vibe-agent: discovery was stopped")
+    expect(discoveryFailureLine(stopped, true)).toBeUndefined()
+  })
+
+  test("a real failure carries its cleanup cause on one line", () => {
+    const error = Object.assign(new Error("vibe-agent: discovery was stopped"), {
+      cause: new Error("EBUSY: resource busy or locked"),
+    })
+    const line = discoveryFailureLine(error, false)
+    expect(line).toContain("discovery.failed")
+    expect(line).toContain("EBUSY")
+  })
+
+  test("a value that is not an error is still reported", () => {
+    expect(discoveryFailureLine("the child refused", false)).toContain("the child refused")
+  })
+})
+
+describe("the host-tool wiring", () => {
+  const SCRIPT = "C:/plugin/src/bridge.mjs"
+
+  test("a default-on option with no runtime disables the bridge and logs it", () => {
+    const wiring = wireBridge({ mode: "default" }, undefined, SCRIPT)
+    expect(wiring.bridge).toBeUndefined()
+    expect(wiring.disabled).toContain("hostTools.disabled")
+  })
+
+  test("the default attaches the bridge with its runtime and script, and no secret in the options", () => {
+    const wiring = wireBridge({ mode: "default" }, "C:/node/node.exe", SCRIPT)
+    expect(wiring.disabled).toBeUndefined()
+    // The generation's secret and the endpoint name are the bridge's own: they are never
+    // an option, so nothing can be handed a token that outlives the process that made it.
+    expect(wiring.bridge).toEqual({ binary: "C:/node/node.exe", script: SCRIPT })
+  })
+
+  test("off attaches nothing even when a runtime exists", () => {
+    const wiring = wireBridge({ mode: "off" }, "C:/node/node.exe", SCRIPT)
+    expect(wiring.bridge).toBeUndefined()
+    expect(wiring.disabled).toBeUndefined()
+  })
+
+  test("an explicit allowlist with no runtime is also only a disable", () => {
+    const wiring = wireBridge({ mode: "allow", tools: ["todowrite"] }, undefined, SCRIPT)
+    expect(wiring.bridge).toBeUndefined()
+    expect(wiring.disabled).toContain("hostTools.disabled")
+  })
+})
+
+describe("the placeholder a resolution failure registers", () => {
+  const OUTDATED = {
+    reason: "outdated" as const,
+    version: "3.1.4",
+    error: "vibe-agent: the runtime at C:/x/vibe-acp.exe reports version 3.1.4",
+  }
+
+  test("exactly one model, and its name says what happened", () => {
+    const models = placeholders(OUTDATED)
+    expect(models).toHaveLength(1)
+    expect(models[0]!.id).toBe(VIBE_OUTDATED)
+    expect(models[0]!.name).toContain("3.1.4")
+    expect(models[0]!.name).toContain("too old")
+    // No variants: there is nothing to select a reasoning level on.
+    expect(models[0]!.thinking).toEqual([])
+    const missing = placeholders({ reason: "missing", error: "vibe-agent: no runtime" })
+    expect(missing[0]!.id).toBe(VIBE_NOT_INSTALLED)
+    expect(missing[0]!.name).toContain("not installed")
+  })
+
+  test("a request to it answers with the command and stops, instead of failing", async () => {
+    // No headers, no generation, no session: the placeholder check runs before routing,
+    // which is why this cannot spawn anything even with a real runtime installed.
+    // SAFETY: this request never reaches a prompt render; the model id refuses first.
+    const result = await new VibeLanguageModel(VIBE_NOT_INSTALLED).doStream({ prompt: [] } as never)
+    const streamed: LanguageModelV3StreamPart[] = []
+    await result.stream.pipeTo(
+      new WritableStream({ write: (part) => void streamed.push(part) }),
+    )
+    expect(streamed[0]!.type).toBe("stream-start")
+    expect(streamed.map((part) => part.type)).toContain("text-delta")
+    const text = streamed
+      .filter((part): part is Extract<LanguageModelV3StreamPart, { type: "text-delta" }> => part.type === "text-delta")
+      .map((part) => part.delta)
+      .join("")
+    expect(text).toContain("uv tool install mistral-vibe")
+    expect(text).toContain("VIBE_ACP_PATH")
+    // SAFETY: the placeholder answer is one text block and one finish, in that order.
+    const finish = streamed.at(-1) as Extract<LanguageModelV3StreamPart, { type: "finish" }>
+    expect(finish.type).toBe("finish")
+    // Clean, not an error: `error` is what makes one surface show a failed step.
+    expect(finish.finishReason.unified).toBe("stop")
+  })
+
+  test("a real model id is untouched by the placeholder path", async () => {
+    // No headers and no live generation: the ordinary refusal, not a placeholder answer.
+    // SAFETY: the answer comes from the placeholder table, before any prompt is rendered.
+    const result = await new VibeLanguageModel("deepseek-v4-1-flash-1017").doStream({ prompt: [] } as never)
+    const types: string[] = []
+    await result.stream.pipeTo(new WritableStream({ write: (part) => void types.push(part.type) }))
+    expect(types).toContain("error")
   })
 })

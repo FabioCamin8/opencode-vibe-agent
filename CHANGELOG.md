@@ -4,6 +4,115 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] — 2026-12-02
+
+### Added
+
+- Host-tool bridge: the `hostTools` plugin option (on by default in 0.2.0; `[]` or `null` turns off only the bridge —
+  no bridge process, no MCP server, no host-tool hooks — while the rest of 0.2.0 still applies)
+  exposes OpenCode native tools — whatever the host passes, minus the ones Vibe already has — inside Vibe-hosted
+  sessions through a private per-session MCP server. Parked calls are executed by the native tool inside the running
+  turn, denials and refusals return as `isError` tool results, a policy ask for a bridged tool is rejected as
+  published with a diagnostic naming the OpenCode permission rule to allow, and the child's later result is
+  delivered as a wake (one prompt per drained batch, committed notification ids persisted and never replayed). The
+  `bridgeBinary` option selects the JavaScript runtime for the bridge (default: `node` on `PATH`); an explicit value
+  must be an absolute path to an existing file and anything else fails activation.
+- A TUI entrypoint (`exports["./tui"]`, `src/tui.ts`) meant to show a missing or too-old runtime as a toast at
+  startup. In OpenCode 2.4.3 the toast does not appear; see Known limitations.
+- A bundled skill, `vibe-agent-host-tools`, registered on OpenCode's skill registry when the plugin activates rather
+  than written into a skill folder: the bridged `skill` tool serves it beside the user's own skills, OpenCode lists it
+  in its skill guidance, and it goes away with the plugin. It maps the bridged host tools — which tool to reach for,
+  how to delegate with `subagent` on a named model, and how to look a model id up through `execute` after a refusal.
+- A session's first prompt opens its `<opencode-system>` block with one sentence: the tools and skills OpenCode names
+  there load through `mcp_opencode_host`, and the bundled skill is named once it registered. Without it, a model reads
+  a skill id in that block, finds it in no tool of its own, and concludes the skill does not exist.
+
+### Changed
+
+- `hostTools` is **on by default**. Absent means automatic: each session advertises whatever tools OpenCode passes the
+  provider, minus the ones Vibe already has natively (`bash`, `shell`, `read`, `write`, `edit`, `patch`, `multiedit`,
+  `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task`). `[]` or `null` is the off switch: no bridge
+  process, no MCP server declared in a session, no host-tool hooks, nothing exposed. The AGENTS.md de-duplication, the
+  3.2.0 runtime floor and the `thought_level` lookup apply regardless, so the switch turns off the bridge, not the rest
+  of 0.2.0. A host with no JavaScript runtime for the bridge is a logged disable (`hostTools.disabled`), not a failed
+  activation.
+- The Vibe runtime is discovered independently of T3 Code: `binary`, `VIBE_ACP_PATH`, `PATH`, then the `uv` tool
+  directory. `~/.t3/tools/mistral-vibe/<version>/<platform>` is no longer searched, and the README now recommends a
+  separate, user-owned install (`uv tool install mistral-vibe`).
+- The minimum runtime is **3.2.0**, and a missing or older runtime no longer takes activation down. The resolved path
+  and version are logged once per activation; a runtime below the floor or none at all registers one placeholder model
+  (`vibe-agent/vibe-not-installed` / `vibe-agent/vibe-outdated`) whose reply carries `uv tool install mistral-vibe`,
+  `uv tool upgrade mistral-vibe`, and the `binary` / `VIBE_ACP_PATH` escape hatch. An unparsed `--version` is logged and accepted.
+- The reasoning-level selector is resolved by its ACP `thought_level` category instead of the literal `thinking` id,
+  which Vibe 3.2.0 moved to that category while keeping the id (`vibe/acp/utils.py:212-224`).
+- `subagent`'s advertised description now carries what a first call needs. `model` is `provider/model` or
+  `provider/model#variant`, written exactly as the user gave it and called at once, or left out so the child runs on the
+  agent's own model; `agent` takes a subagent, because a primary agent fails. Only the refusal
+  `Model "<provider>/<id>" is not available.` earns a lookup, which runs `tools.opencode.models` inside `execute` —
+  the only reachable form of OpenCode's `models` tool, which is published as CodeMode and never travels as a tool of
+  its own. The `skill` steer says the skills OpenCode lists load through the bridged tool.
+
+### Fixed
+
+- The project's `AGENTS.md` reached Vibe twice: OpenCode renders instruction files into the system prompt as
+  `Instructions from: <path>` blocks, and Vibe loads the same files itself. Only the blocks Vibe loads are dropped
+  now — `AGENTS.md` in `VIBE_HOME`, and `AGENTS.md` at the session directory — and the directory's own only when that
+  session's `session/new` or `session/load` answer reported the directory `trusted` in `_meta.workspace_trust`, because
+  an untrusted directory means Vibe read no project file at all and stripping the block would delete the project's
+  instructions rather than de-duplicate them. Any other status, a missing `_meta` and a session with no answer yet keep
+  the block. An `AGENTS.md` in a parent or subdirectory, `CLAUDE.md`, OpenCode's own `~/.config/opencode/AGENTS.md` and
+  anything outside the tree still travel, and a layout this build does not recognise is forwarded unchanged. A block
+  is removed only where the text is the header followed by exactly what that file holds now, so the date, the
+  environment and the selected agent's instructions OpenCode appends after the last file block all reach Vibe; a render
+  whose content does not match is forwarded untouched.
+- A background notification enqueued between two requests no longer disappears on a reload: the pending notification
+  id set is persisted in the session row by every writer, and an id leaves it only where an accepted prompt commits it.
+  A restored id is published from the second request after the reload, because the row is read while the first one is
+  being built.
+- A completed bridged round no longer swallows later messages. The host replays the injected host call and its native
+  result in every later request, and continuation matching scanned the whole prompt, so after one completed round the
+  next user message matched the retired park and was answered `abandoned` without ever reaching Vibe, forever.
+  Continuation matching now reads only the request's last `role: "tool"` message, wherever it sits — a steer promoted into
+  the running turn is recorded as a user message after the just-written tool result, so the result need not be the
+  request's last message — and takes the native result from that same message; a park still leaves the registry when its
+  continuation resolves it or when it is abandoned, so a replayed historical result never matches a live park. A
+  steer-carrying continuation resolves the park and sends the steer to Vibe within the same request instead of queueing
+  behind the blocked turn, where the parked call's own 60 s MCP cap would abandon it after the tool had run. A second
+  bridged call while one is still outstanding in the same turn is refused with an `isError` result instead of being
+  injected after the first finish, a stream shape the host is not promised to consume; once the first park resolves, a
+  later call in the same turn is parked and served normally.
+
+- Discovery scratch directories no longer pile up in the OS temp directory. They live under `opencode-vibe-agent/`,
+  and each activation sweeps entries older than 30 minutes. A parent that is a link or belongs to another user is
+  neither entered nor swept. The test suite runs inside one temp root that removes itself, including after a killed
+  run.
+- The `vibe-acp --version` probe runs as an asynchronous child instead of a synchronous one, so activation and TUI
+  startup no longer freeze the host's event loop for up to its 15 s bound. The outcomes are unchanged: below 3.2.0 is
+  outdated, nothing found is missing, and an unparsed or absent banner is accepted without a version.
+
+### Known limitations
+
+- A POSIX host that crashes while its bridge is listening leaves the socket file behind, under the temp directory or
+  the `/tmp` fallback. It is litter, not a conflict: the next activation binds a different random endpoint, and the
+  leftover is inert once its process is gone.
+- The startup toast for a missing or outdated runtime does not appear in OpenCode 2.4.3, in the TUI or the GUI. The
+  placeholder model's reply is the notice.
+
+### Deferred to 0.3.0
+
+- Catalogue-based reasoning levels: reading each model's levels from Vibe's model catalogue instead of switching Vibe
+  to that model, which is what makes a first start with an empty cache take tens of seconds.
+- A Vibe process started in advance, so a new session's or a subagent child's first message does not wait for one.
+- The steer change: a message typed while a bridged call runs is delivered, but not folded into the running turn.
+- `subagent_wait`: waiting on a child inside one tool call, bounded by the tool's own semantics rather than a plugin
+  deadline.
+- Per-session tool toggles: Vibe has no ACP switch for a tool and does not handle `notifications/tools/list_changed`, so
+  the advertised tool list is fixed per Vibe session.
+- An "OpenCode-native mode" that turns Vibe's own built-in tools off, so only the host's tools are reachable.
+- Generic tool calls that legitimately run longer than Vibe's fixed 60 s MCP cap.
+- The startup toast, in the TUI and the GUI. A GUI entrypoint is a separate prebuilt `gui-experimental` CommonJS
+  bundle, and the TUI entrypoint that ships in 0.2.0 does not show its toast in OpenCode 2.4.3.
+
 ## [0.1.1] — 2026-11-30
 
 ### Fixed
@@ -69,5 +178,6 @@ First public release.
 - The provider serves primary requests only, and OpenCode's provider interface carries one `tokens` object, so
   accumulated input cannot be reported beside context occupancy.
 
+[0.2.0]: https://github.com/PVLPM/opencode-vibe-agent/releases/tag/v0.2.0
 [0.1.1]: https://github.com/PVLPM/opencode-vibe-agent/releases/tag/v0.1.1
 [0.1.0]: https://github.com/PVLPM/opencode-vibe-agent/releases/tag/v0.1.0

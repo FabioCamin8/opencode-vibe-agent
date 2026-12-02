@@ -16,11 +16,13 @@
 // evaluates rules itself.
 
 import { randomUUID } from "node:crypto"
+import { fileURLToPath } from "node:url"
 import { Model, Plugin, Provider } from "@opencode/plugin/effect"
 import { Effect, Stream } from "effect"
 import {
   AGENT_HEADER,
   DEFAULT_APPROVAL_MODE,
+  decideHostTools,
   KIND_HEADER,
   PACKAGE_NAME,
   PLUGIN_ID,
@@ -29,12 +31,28 @@ import {
   PROVIDER_PACKAGE,
   ROUTE_HEADER,
   STORAGE_CATALOG,
+  VIBE_NOT_INSTALLED,
+  VIBE_OUTDATED,
+  WAKE_CHANNEL,
+  type HostToolsDecision,
 } from "./config.ts"
-import { Sessions, type DirectorySource, type SessionStore } from "./acp/sessions.ts"
+import {
+  Sessions,
+  type DirectorySource,
+  type SessionStore,
+} from "./acp/sessions.ts"
+import type { BridgeOptions } from "./acp/bridge.ts"
 import { discover, strongest, type CatalogModel } from "./catalog.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { readLimits } from "./model/limits.ts"
-import { locate } from "./runtime/locate.ts"
+import { sanitize } from "./redact.ts"
+import { bundledSkill, registerSkill } from "./skill.ts"
+import {
+  canonicalPath,
+  locateNode,
+  resolveRuntime,
+  type RuntimeFailure,
+} from "./runtime/locate.ts"
 import { register, retire } from "./runtime/router.ts"
 
 const PROVIDER = Provider.ID.make(PROVIDER_ID)
@@ -63,7 +81,20 @@ export default Plugin.define({
   effect: (ctx) =>
     Effect.gen(function* () {
       const options = ctx.options as Record<string, unknown>
-      const binary = locate({ binary: stringOption(options.binary) })
+      // The `--version` probe runs inside Effect.promise: awaited, never blocking the
+      // host's event loop while the runtime answers.
+      const resolved = yield* Effect.promise(() => resolveRuntime({ binary: stringOption(options.binary) }))
+      // One line per activation, before anything else can fail: which runtime this
+      // process runs on, or why there is none. A support report starts with this line.
+      console.error(
+        resolved.runtime === undefined
+          ? `[vibe-agent] runtime.placeholder ${resolved.error}`
+          : `[vibe-agent] runtime.resolved ${resolved.runtime.binary}` +
+              (resolved.runtime.version === undefined ? " (version unparsed)" : ` v${resolved.runtime.version}`),
+      )
+      // Soft on purpose (D8): a missing or too-old runtime is a model that explains the
+      // fix, never a failed activation. Only a broken option fails activation.
+      const binary = resolved.runtime?.binary
       const args = argsOption(options.args)
       const env = process.env
 
@@ -83,8 +114,21 @@ export default Plugin.define({
       // This activation's identity. It is what the `model.request` hook writes, so
       // a cached language model resolves this runtime and never a disposed one.
       const generation = randomUUID()
+      // The host-tool bridge (ARCHITECTURE §4.6): on by default, off for `null` and `[]`.
+      // An explicit array is an allowlist; absent is automatic, and automatic means the
+      // empty array — the session advertises what each request actually carried.
+      const decision = decideHostTools(options.hostTools)
+      const wiring = wireBridge(
+        decision,
+        decision.mode === "off" ? undefined : bridgeBinaryOption(options.bridgeBinary, env),
+        fileURLToPath(new URL("./bridge.mjs", import.meta.url)),
+      )
+      if (wiring.disabled !== undefined) console.error(wiring.disabled)
+      const bridge = wiring.bridge
+      const hostTools =
+        bridge === undefined ? undefined : decision.mode === "allow" ? [...decision.tools] : []
       const sessions = new Sessions({
-        launcher: { binary, ...(args ? { args } : {}), env },
+        launcher: { binary, args, env },
         store,
         // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content)
         // on stderr, which OpenCode's server log captures.
@@ -95,7 +139,57 @@ export default Plugin.define({
         // The public Effect assertion: the session owns the fiber that runs it.
         assert: (input) =>
           ctx.permission.assert(input as unknown as Parameters<typeof ctx.permission.assert>[0]),
+        ...(hostTools === undefined ? {} : { hostTools }),
+        ...(bridge === undefined ? {} : { bridge }),
+        // The permission surface, used only to reject the one request an unattended ask
+        // for a bridged tool published, as soon as it is published.
+        ...(bridge === undefined
+          ? {}
+          : {
+              permissionWatch: {
+                reply: async (sessionID: string, requestID: string, decision: "reject", message?: string) => {
+                  await Effect.runPromise(
+                    ctx.permission.reply({
+                      sessionID,
+                      requestID,
+                      decision,
+                      ...(message === undefined ? {} : { message }),
+                    } as unknown as Parameters<typeof ctx.permission.reply>[0]),
+                  )
+                },
+              },
+            }),
       })
+      // The listener binds before anything is registered. A bridge that cannot bind is a
+      // logged disable, exactly like a missing JavaScript runtime (§2.4): the provider
+      // keeps serving, and no session declares a server nothing is listening on.
+      let hostBridge = bridge !== undefined
+      if (bridge !== undefined) {
+        const failure = yield* Effect.promise(() => sessions.ready())
+        if (failure !== undefined) {
+          console.error(`[vibe-agent] hostTools.disabled ${failure}`)
+          hostBridge = false
+        }
+      }
+      // The skill this package ships (§4.6): registered on the host's own registry, so
+      // every session this activation hosts can load it with `skill`, and disposed when
+      // the activation is. A host whose skill domain has no `transform`, or a package
+      // that lost the file, is one logged line and nothing else (§2.4).
+      const bundled = bundledSkill()
+      if ("failure" in bundled) {
+        console.error(`[vibe-agent] skill.disabled ${bundled.failure}`)
+      } else {
+        const registration = yield* registerSkill(ctx.skill, bundled.skill)
+        if (registration === undefined) {
+          console.error("[vibe-agent] skill.disabled the host's skill registry publishes no `transform`")
+        } else {
+          yield* Effect.addFinalizer(() => registration.dispose)
+          // The seed's bridge note names this skill, so the sessions know it is servable
+          // before the first turn renders one (§4.6).
+          sessions.skillRegistered(bundled.skill.id)
+          console.error(`[vibe-agent] skill.registered ${bundled.skill.id}`)
+        }
+      }
       register(generation, sessions)
       // Registered here, before anything else can fail: an activation that dies
       // during the rest of setup must not leave its runtime in the router.
@@ -110,8 +204,11 @@ export default Plugin.define({
         }),
       )
 
-      const cached = yield* Effect.promise(() => readCache(ctx))
-      let catalog: CatalogModel[] = [...(cached?.models ?? [])]
+      // A placeholder catalogue is never read from the cache and never written to it:
+      // the cache belongs to a runtime that exists, and a failed resolution must not
+      // overwrite what a working install discovered.
+      const cached = resolved.runtime === undefined ? undefined : yield* Effect.promise(() => readCache(ctx))
+      let catalog: CatalogModel[] = resolved.runtime === undefined ? placeholders(resolved) : [...(cached?.models ?? [])]
       // What this runtime accepts, as its own `initialize` reported it. A cache
       // written before the flag existed is text-only until discovery runs again.
       let image = cached?.image === true
@@ -160,6 +257,77 @@ export default Plugin.define({
           ),
       )
 
+      // With the bridge up, a `permission.asked` for one of our bridged calls is
+      // unattended by definition (a Vibe-hosted session has no OpenCode UI), so
+      // it is rejected as soon as it is published and the park fails with the
+      // diagnostic (ARCHITECTURE §4.6). With the bridge off — the option off, no
+      // runtime, or a listener that could not bind — nothing subscribes and no
+      // ask is ever touched.
+      if (hostBridge) {
+        yield* Effect.forkScoped(
+          ctx.event
+            .subscribe({ types: ["permission.asked"] })
+            .pipe(
+              Stream.runForEach((event) =>
+                Effect.promise(async () => {
+                  // The request's own id and the tool call it belongs to: the plugin rejects
+                  // exactly that request, and only when the call is a park it injected.
+                  const data = (event as {
+                    data?: {
+                      id?: string
+                      sessionID?: string
+                      action?: string
+                      resources?: ReadonlyArray<string>
+                      source?: { id?: string }
+                    }
+                  }).data
+                  if (data?.sessionID === undefined || data.action === undefined) return
+                  await sessions.permissionAsked({
+                    sessionID: data.sessionID,
+                    action: data.action,
+                    resources: data.resources,
+                    requestID: data.id,
+                    toolCallId: data.source?.id,
+                  })
+                }),
+              ),
+              Effect.catchCause(() => Effect.void),
+            ),
+        )
+
+        // The wake channel (§3.9): a subagent background notification is enqueued
+        // on the bus before the request that carries it is built, and the ids
+        // cannot travel in the prompt itself — core strips them — so the
+        // `context` hook intersects the pending set with the request's message
+        // ids and publishes them as a provider option the model reads back in
+        // `doStream`. With the bridge off neither hook nor subscription exists.
+        yield* ctx.session.hook(
+          "context",
+          (event) =>
+            Effect.sync(() => {
+              const ids = sessions.wakeIdsFor(
+                event.sessionID,
+                event.messages.map((message) => message.id),
+              )
+              if (ids.length > 0) event.options[WAKE_CHANNEL] = { notifications: ids }
+            }),
+          { providerID: PROVIDER_ID },
+        )
+        yield* Effect.forkScoped(
+          ctx.event
+            .subscribe({ types: ["session.inbox.enqueued"] })
+            .pipe(
+              Stream.runForEach((event) =>
+                Effect.promise(async () => {
+                  const data = (event as { data?: unknown }).data
+                  if (data !== undefined) sessions.inboxEnqueued(data)
+                }),
+              ),
+              Effect.catchCause(() => Effect.void),
+            ),
+        )
+      }
+
       // A refresh that starts after teardown must not spawn a child, so the
       // controller is aborted by the finalizer above (which also joins it).
       const refresh = Effect.gen(function* () {
@@ -171,7 +339,19 @@ export default Plugin.define({
             env,
             limits: readLimits({ env }),
             signal: discovery.signal,
-          }),
+          })
+            // A refresh that fails publishes no provider and therefore no route, and
+            // the catch below is silent by design, so these two lines are the only
+            // trace such an activation leaves (ARCHITECTURE §3.7).
+            .then((found) => {
+              if (found.warning) console.error(`[vibe-agent] discovery.cleanup ${sanitize(found.warning)}`)
+              return found
+            })
+            .catch((error: unknown) => {
+              const line = discoveryFailureLine(error, discovery.signal.aborted)
+              if (line) console.error(line)
+              throw error
+            }),
         )
         if (discovered.models.length === 0) return
         if (JSON.stringify([discovered.models, discovered.image]) === JSON.stringify([catalog, image])) return
@@ -188,6 +368,21 @@ export default Plugin.define({
 
     }).pipe(Effect.orDie),
 })
+
+/**
+ * What a refresh reports when discovery fails (ARCHITECTURE §3.7). A refresh aborted
+ * by teardown is rejected with the same shape as a broken child — the finalizer aborts
+ * the signal and discovery throws "stopped" — so a stopped discovery reports nothing:
+ * an expected shutdown must never read as a failure in the host's log. Anything else
+ * is reported with its cleanup cause, because a failed refresh publishes no provider
+ * and therefore leaves no other trace.
+ */
+export function discoveryFailureLine(error: unknown, stopped: boolean): string | undefined {
+  if (stopped) return undefined
+  const reason = error instanceof Error ? error.message : String(error)
+  const cause = (error as { cause?: { message?: string } }).cause?.message
+  return `[vibe-agent] discovery.failed ${sanitize(cause ? `${reason} <- ${cause}` : reason)}`
+}
 
 /**
  * The `model.request` handoff (ARCHITECTURE §3.3): the request kind, so a title,
@@ -276,6 +471,22 @@ export function modelInfo(model: CatalogModel, image = false): Model.Info {
   } as unknown as Model.Info
 }
 
+/**
+ * The catalogue a resolution failure registers (D8): exactly one model, whose own name
+ * carries the state so the picker says what happened before anything is selected. Its
+ * answer comes from `PLACEHOLDER_TEXT` when a request reaches it, so no child, session
+ * or discovery is involved — and `refresh` below returns immediately with no `binary`,
+ * so nothing is discovered and no cache is written over the user's.
+ */
+export function placeholders(failure: RuntimeFailure): CatalogModel[] {
+  const id = failure.reason === "missing" ? VIBE_NOT_INSTALLED : VIBE_OUTDATED
+  const name =
+    failure.reason === "missing"
+      ? "Vibe not installed — select for the fix"
+      : `Vibe ${failure.version ?? "below 3.2.0"} is too old — select for the fix`
+  return [{ id, name, thinking: [] }]
+}
+
 async function readCache(ctx: Plugin.Context): Promise<CatalogCache | undefined> {
   const value = (await Effect.runPromise(ctx.storage.get(STORAGE_CATALOG))) as CatalogCache | undefined
   if (!value || !Array.isArray(value.models) || value.v !== CATALOG_VERSION) return undefined
@@ -290,4 +501,55 @@ function argsOption(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined
   const args = value.filter((entry): entry is string => typeof entry === "string")
   return args.length > 0 ? args : undefined
+}
+
+/**
+ * What activation does with a `hostTools` decision (ARCHITECTURE §4.6). A default-on
+ * option must never fail activation for a user who has no JavaScript runtime: the
+ * bridge is a capability, not a precondition, so a missing runtime is a logged
+ * disable. An explicit `bridgeBinary` that is not an existing file still throws,
+ * before this is called — that is a configuration error, not a missing dependency.
+ *
+ * The generation decides the endpoint name, which is random and carries no secret;
+ * that name travels in the bridge's argv, so Vibe's descriptor cache — which keys on
+ * argv and not on env values — always spawns a fresh process instead of attaching a
+ * stale one to a new generation. The token that authenticates a session's pipe is
+ * derived from that same generation inside `Bridge` and travels only in the entry's
+ * environment, where it is not public.
+ */
+export function wireBridge(
+  decision: HostToolsDecision,
+  binary: string | undefined,
+  script: string,
+): { readonly bridge?: BridgeOptions; readonly disabled?: string } {
+  if (decision.mode === "off") return {}
+  if (binary === undefined) {
+    return {
+      disabled:
+        "[vibe-agent] hostTools.disabled no JavaScript runtime for the private host bridge; " +
+        "set the plugin option `bridgeBinary` to node, or put `node` on PATH",
+    }
+  }
+  return { bridge: { binary, script } }
+}
+
+/**
+ * The `bridgeBinary` plugin option (ARCHITECTURE §4.6): absent means `node` on
+ * `PATH`. An explicit value goes through the same `canonicalPath` check as
+ * `binary` — a relative or nonexistent path fails this activation loudly, not a
+ * spawn deep in a session. The running process's own executable is never a
+ * candidate: in a packaged host it is the host binary and cannot run a script.
+ */
+export function bridgeBinaryOption(value: unknown, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const explicit = stringOption(value)
+  if (explicit === undefined) return locateNode({ env })
+  const resolved = canonicalPath(explicit)
+  if (resolved === undefined) {
+    throw new Error(
+      `vibe-agent: the \`bridgeBinary\` plugin option ${JSON.stringify(explicit)} is not an absolute path to an ` +
+        "existing file, so activation is refused; point it at a JavaScript runtime (for example node), or leave " +
+        "it unset to use `node` on PATH",
+    )
+  }
+  return resolved
 }

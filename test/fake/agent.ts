@@ -27,7 +27,11 @@
 //                                      // every prompt as `user_message_chunk` before it
 //                                      // runs anything, and only a silent fake can model
 //                                      // the window where no acceptance evidence exists
-//     "load": { "error": "…", "replay": [ step, ... ], "usageAfterReply": true },
+//     "trust": "trusted",              // `_meta.workspace_trust.status` on session/new and
+//                                      // session/load (`"session"`, `"untrusted"`, …);
+//                                      // absent leaves `_meta` off entirely
+//     "load": { "error": "…", "replay": [ step, ... ], "usageAfterReply": true,
+//               "trust": "untrusted" },  // the load's own status, when it differs
 //     "turns": [[ step, ... ], ...]   // one step list per session/prompt, in order
 //   }
 //
@@ -44,14 +48,23 @@
 //   { "permission": { "id": "c1", "scope": ["outside_directory"] } }
 //   { "permissions": [{ "id": "c1" }, { "id": "c2" }] }   // concurrent asks
 //   { "backgroundPermission": { "id": "c1" } }            // ask, without waiting
+//   { "mcpCall": { "server": "opencode-host", "tool": "subagent", "input": {…} } }
+//                                  // send tools/call to a spawned MCP server and
+//                                  // await its answer (blocks the step, as Vibe's
+//                                  // own bridged call blocks its turn)
+//   { "mcpCallAsync": { … } }       // the same, without awaiting
+//   { "mcpKill": true | "name" }    // kill the spawned MCP server, closing its
+//                                  // transport to the plugin mid-call
 //   { "failPrompt": "message", "failCode": -32603 }  // answer the in-flight prompt with
 //                                  // an error carrying that code (default -32000)
 //   { "spawnDescendant": "pid-file" }  // start a grandchild that outlives this one
 //   { "exit": 1 }                   // die now, as a crashed runtime does
+//   { "gate": "turn-may-end" }      // hold here until the test writes that marker
+//                                     // under the state directory, then continue
 //   { "afterMs": 20 } | { "stop": "cancelled" }
 
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { isAbsolute, join } from "node:path"
 
 /** One `session/request_permission` the script asks for. */
 interface Ask {
@@ -59,6 +72,159 @@ interface Ask {
   readonly options?: ReadonlyArray<{ readonly optionId: string; readonly kind?: string; readonly name?: string }>
   /** Scopes put on the grant options' `_meta.required_permissions`, as Vibe does. */
   readonly scope?: ReadonlyArray<string>
+}
+
+/** One `tools/call` the script sends to an MCP server spawned from `mcpServers`. */
+interface McpCall {
+  readonly server?: string
+  readonly tool: string
+  readonly input?: unknown
+}
+
+/** An MCP server the fake spawns from a session's `mcpServers`, as Vibe does. */
+interface McpChild {
+  readonly name: string
+  readonly child: ReturnType<typeof Bun.spawn>
+  readonly stdin: { write(chunk: string): unknown }
+  readonly waiting: Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>
+  nextId: number
+  buffer: string
+}
+
+const mcps = new Map<string, McpChild>()
+
+/** Sends one JSON-RPC request to a spawned MCP server and awaits its answer. */
+function mcpRequest(mcp: McpChild, method: string, params: unknown): Promise<unknown> {
+  const id = mcp.nextId++
+  mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n")
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      mcp.waiting.delete(id)
+      reject(new Error(`${method} timed out`))
+    }, 20_000)
+    timer.unref?.()
+    mcp.waiting.set(id, {
+      resolve: (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      reject: (error) => {
+        clearTimeout(timer)
+        reject(error)
+      },
+    })
+  })
+}
+
+function mcpNotify(mcp: McpChild, method: string, params: unknown): void {
+  mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n")
+}
+
+/**
+ * Spawns every server a `session/new` / `session/load` declares and runs the
+ * MCP handshake Vibe runs: `initialize`, `notifications/initialized`,
+ * `tools/list`. The tools the bridge advertises are logged, so a test can
+ * prove what Vibe was offered.
+ */
+function mcpSpawnAll(servers: unknown): void {
+  if (!Array.isArray(servers)) return
+  for (const server of servers as ReadonlyArray<Record<string, unknown>>) {
+    const name = String(server.name ?? "mcp")
+    if (mcps.has(name)) continue
+    const command = String(server.command ?? "")
+    const args = Array.isArray(server.args) ? server.args.map(String) : []
+    const env: Record<string, string> = { ...process.env } as Record<string, string>
+    if (Array.isArray(server.env)) {
+      for (const entry of server.env as ReadonlyArray<Record<string, unknown>>) {
+        env[String(entry.name)] = String(entry.value)
+      }
+    }
+    const child = Bun.spawn([command, ...args], { cwd: stateDir, env, stdio: ["pipe", "pipe", "pipe"] })
+    const stdin = child.stdin
+    if (!stdin || typeof stdin === "number") {
+      log({ ev: "mcp-error", name, error: "the spawned server has no stdin pipe" })
+      continue
+    }
+    const mcp: McpChild = { name, child, stdin, waiting: new Map(), nextId: 1, buffer: "" }
+    mcps.set(name, mcp)
+    log({ ev: "mcp-spawn", name, command, args, pid: child.pid })
+    void (async () => {
+      try {
+        const decoder = new TextDecoder()
+        for await (const chunk of child.stdout) {
+          mcp.buffer += decoder.decode(chunk, { stream: true })
+          let index = mcp.buffer.indexOf("\n")
+          while (index >= 0) {
+            const line = mcp.buffer.slice(0, index).trim()
+            mcp.buffer = mcp.buffer.slice(index + 1)
+            if (line.length > 0) {
+              let message: Record<string, unknown>
+              try {
+                message = JSON.parse(line) as Record<string, unknown>
+              } catch {
+                message = {}
+              }
+              const id = message.id
+              if (typeof id === "number" && (message.result !== undefined || message.error !== undefined)) {
+                const waiter = mcp.waiting.get(id)
+                mcp.waiting.delete(id)
+                if (waiter) {
+                  if (message.error !== undefined) waiter.reject(new Error(JSON.stringify(message.error)))
+                  else waiter.resolve(message.result)
+                }
+              }
+            }
+            index = mcp.buffer.indexOf("\n")
+          }
+        }
+      } catch {
+        // The server died; its pending calls time out.
+      }
+    })()
+    void (async () => {
+      const decoder = new TextDecoder()
+      for await (const chunk of child.stderr) {
+        appendFileSync(join(stateDir, `mcp-${name}.stderr.log`), decoder.decode(chunk, { stream: true }))
+      }
+    })().catch(() => {})
+    void (async () => {
+      try {
+        await mcpRequest(mcp, "initialize", {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "fake-vibe", version: "0.0.0" },
+        })
+        mcpNotify(mcp, "notifications/initialized", {})
+        // SAFETY: the MCP `tools/list` answer is the `{ tools: [...] }` this server wrote.
+        const tools = (await mcpRequest(mcp, "tools/list", {})) as
+          | { tools?: ReadonlyArray<{ name?: string; description?: string; inputSchema?: unknown }> }
+          | undefined
+        log({
+          ev: "mcp-tools",
+          name,
+          tools: (tools?.tools ?? []).map((tool) => String(tool.name)),
+          // The description each tool carries, so a test can prove how the bridge
+          // introduces a tool to the model, not only that it is listed.
+          descriptions: Object.fromEntries(
+            (tools?.tools ?? [])
+              .filter((tool) => typeof tool.description === "string")
+              .map((tool) => [String(tool.name), String(tool.description)]),
+          ),
+          // The schema each tool was listed with: what the model calls it through, so a
+          // test can prove the host's own schema survived the crossing.
+          schemas: Object.fromEntries((tools?.tools ?? []).map((tool) => [String(tool.name), tool.inputSchema])),
+        })
+      } catch (error) {
+        log({ ev: "mcp-error", name, error: String(error) })
+      }
+    })()
+  }
+}
+
+/** The one MCP server to call, by name or the only one spawned. */
+function mcpPick(server: string | undefined): McpChild | undefined {
+  if (server !== undefined) return mcps.get(server)
+  return mcps.values().next().value as McpChild | undefined
 }
 
 interface Step {
@@ -91,11 +257,23 @@ interface Step {
   readonly permission?: Ask
   readonly permissions?: ReadonlyArray<Ask>
   readonly backgroundPermission?: Ask
+  /** A `tools/call` sent to a spawned MCP server; awaited, like Vibe's bridged call. */
+  readonly mcpCall?: McpCall
+  /** The same call, started without awaiting it. */
+  readonly mcpCallAsync?: McpCall
+  /** Kill a spawned MCP server, closing its transport to the plugin. */
+  readonly mcpKill?: string | boolean
   readonly failPrompt?: string
   /** The code `failPrompt` answers with; `-32000` unless a test needs another one. */
   readonly failCode?: number
   /** Start a grandchild that outlives this process, writing its pid there. */
   readonly spawnDescendant?: string
+  /**
+   * Hold the script here until the test writes that marker, resolved against the
+   * state directory. A turn must not end on a guess at how long a loaded machine
+   * needs to reach the state the next step depends on.
+   */
+  readonly gate?: string
   /** Exit with this code now, as a crashed runtime does. */
   readonly exit?: number
   readonly afterMs?: number
@@ -123,11 +301,20 @@ interface Script {
   /** One `PromptResponse.usage` per prompt, in order; overrides `usage`. */
   readonly usages?: ReadonlyArray<Record<string, number> | null>
   readonly stallInitializeMs?: number
+  /**
+   * `_meta.workspace_trust.status` on `session/new`, and on `session/load` unless that
+   * names its own: what Vibe says about the session directory's trust, which decides
+   * whether it loads `<cwd>/AGENTS.md` itself (vibe/acp/agent.py:1840-1851). Absent
+   * sends no `_meta` at all, as a runtime that reports nothing.
+   */
+  readonly trust?: string
   readonly load?: {
     readonly error?: string
     readonly replay?: ReadonlyArray<Step>
     /** Send the cumulative counters after the reply instead of before it. */
     readonly usageAfterReply?: boolean
+    /** The load's own trust status, when it differs from `trust`. */
+    readonly trust?: string
   }
   /** Answer a mode write with an error, as a runtime that refuses it does. */
   readonly rejectMode?: boolean
@@ -142,6 +329,12 @@ interface Script {
   readonly inheritForeign?: { readonly model?: string; readonly thinking?: string }
   /** Answer a config write with no `configOptions`, so its effect is unverified. */
   readonly omitConfigOptions?: boolean
+  /**
+   * The id the level selector is advertised under. Vibe 3.2.0 keeps `thinking`; a test
+   * renames it to prove the client resolves the selector by its `thought_level`
+   * category rather than by that id (vibe/acp/utils.py:212-224).
+   */
+  readonly levelId?: string
   /** Advertise `promptCapabilities.image` on `initialize`; absent is text only. */
   readonly imageCapability?: boolean
   readonly turns?: ReadonlyArray<ReadonlyArray<Step>>
@@ -269,6 +462,15 @@ async function waitForFile(path: string, capMs: number): Promise<boolean> {
   }
 }
 
+/**
+ * The `_meta` a `session/new` or `session/load` reply carries: Vibe reports the
+ * directory's trust there (`workspace_trust`), and nothing at all when the script
+ * names no status — which is how a runtime that reports nothing is modelled.
+ */
+function trustMeta(status: string | undefined): Record<string, unknown> {
+  return status === undefined ? {} : { _meta: { workspace_trust: { status, details: null } } }
+}
+
 /** The `configOptions` Vibe advertises: model, thinking and the session mode. */
 function configOptions(): unknown[] {
   const model = models.find((candidate) => candidate.id === currentModel) ?? models[0]!
@@ -292,9 +494,10 @@ function configOptions(): unknown[] {
   if (thinking.length > 0) {
     options.push({
       type: "select",
-      id: "thinking",
+      id: script.levelId ?? "thinking",
       name: "Thinking",
-      category: "thinking",
+      // ACP's category for this selector; Vibe 3.2.0 sets it (vibe/acp/utils.py:219).
+      category: "thought_level",
       currentValue: currentThinking ?? thinking[0],
       options: thinking.map((level) => ({ value: level, name: level })),
     })
@@ -326,6 +529,9 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
         stdout: "ignore",
         stderr: "ignore",
         stdin: "ignore",
+        // The suite's own environment, so a grandchild that needs a temp directory lands
+        // in the run root: `Bun.spawn` otherwise starts it from Bun's startup snapshot.
+        env: process.env,
       })
       // Wait for the pid the grandchild writes instead of for a guess at how long
       // its cold start takes. This process must not exit, and let the containment
@@ -337,6 +543,19 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
       // The rest of the step still runs, so a script's own `afterMs` is the window
       // in which the grandchild is observably alive: a fixed sleep here would be
       // one more guess at a timing the filesystem already answered.
+    }
+    if (step.gate !== undefined) {
+      // The next step happens when the test writes the marker, not after a guess at
+      // how long a loaded machine needs to reach it. A fixed `afterMs` here races the
+      // test's own `waitFor`: the turn ends before the park it waits for exists, and
+      // the bridged call arrives at a turn that is already over.
+      const gate = isAbsolute(step.gate) ? step.gate : join(stateDir, step.gate)
+      if (!(await waitForFile(gate, 10_000))) {
+        log({ ev: "gate-timeout", gate: step.gate })
+        return "cancelled"
+      }
+      log({ ev: "gate-open", gate: step.gate })
+      continue
     }
     if (step.exit !== undefined) {
       log({ ev: "exit", code: step.exit })
@@ -438,6 +657,42 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
       // Deliberately not awaited: the ask must still be outstanding when the next
       // step ends the prompt, which is the overlap under test.
       void ask(step.backgroundPermission, sessionId)
+      continue
+    }
+    if (step.mcpCall !== undefined || step.mcpCallAsync !== undefined) {
+      const call = (step.mcpCall ?? step.mcpCallAsync) as McpCall
+      const mcp = mcpPick(call.server)
+      const send = () => {
+        if (!mcp) {
+          log({ ev: "mcp-error", error: "no MCP server was spawned" })
+          return Promise.resolve(undefined)
+        }
+        return mcpRequest(mcp, "tools/call", { name: call.tool, arguments: call.input ?? {} }).then(
+          (result) => {
+            log({ ev: "mcp-result", server: mcp.name, result })
+            return result
+          },
+          (error: unknown) => {
+            log({ ev: "mcp-error", server: mcp.name, error: String(error) })
+            return undefined
+          },
+        )
+      }
+      if (step.mcpCall !== undefined) await send()
+      else void send()
+      continue
+    }
+    if (step.mcpKill !== undefined) {
+      const name = step.mcpKill === true ? undefined : String(step.mcpKill)
+      const mcp = mcpPick(name)
+      if (mcp) {
+        log({ ev: "mcp-kill", name: mcp.name })
+        try {
+          mcp.child.kill()
+        } catch {
+          // Already gone.
+        }
+      }
       continue
     }
     if (step.failPrompt !== undefined) {
@@ -557,16 +812,19 @@ async function handle(line: string): Promise<void> {
       cancelled = false
       const sessionId = nextSessionId()
       log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
+      // Vibe spawns every declared MCP server when the session opens.
+      mcpSpawnAll(params.mcpServers)
       // A new session starts on Vibe's own default mode, not on this provider's.
       currentMode = "accept-edits"
       update({ sessionUpdate: "usage_update", used: 0, size: 200_000, _meta: { promptTokens: 0, completionTokens: 0 } }, sessionId)
-      send({ id, result: { sessionId, configOptions: configOptions() } })
+      send({ id, result: { sessionId, configOptions: configOptions(), ...trustMeta(script.trust) } })
       return
     }
     case "session/load": {
       cancelled = false
       const sessionId = String(params.sessionId)
-      log({ ev: "recv", method, cwd: params.cwd, sessionId })
+      log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
+      mcpSpawnAll(params.mcpServers)
       if (script.load?.error) {
         send({ id, error: { code: -32000, message: script.load.error } })
         return
@@ -600,7 +858,7 @@ async function handle(line: string): Promise<void> {
           )
         }
       }
-      send({ id, result: { configOptions: configOptions() } })
+      send({ id, result: { configOptions: configOptions(), ...trustMeta(script.load?.trust ?? script.trust) } })
       if (script.load?.usageAfterReply === true) usage()
       return
     }
@@ -615,7 +873,8 @@ async function handle(line: string): Promise<void> {
         currentThinking = models.find((model) => model.id === value)?.thinking?.[0]
         wroteModel.add(sessionId)
       }
-      if (configId === "thinking") {
+      const levelId = script.levelId ?? "thinking"
+      if (configId === levelId) {
         currentThinking = value
         wroteThinking.add(sessionId)
       }
@@ -639,7 +898,7 @@ async function handle(line: string): Promise<void> {
       if (foreign?.model !== undefined && configId !== "model" && !wroteModel.has(sessionId)) {
         currentModel = foreign.model
         currentThinking = models.find((model) => model.id === currentModel)?.thinking?.[0]
-      } else if (foreign?.thinking !== undefined && configId !== "thinking" && !wroteThinking.has(sessionId)) {
+      } else if (foreign?.thinking !== undefined && configId !== levelId && !wroteThinking.has(sessionId)) {
         currentThinking = foreign.thinking
       }
       send({ id, result: script.omitConfigOptions === true ? {} : { configOptions: configOptions() } })

@@ -7,20 +7,43 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import type {
+  LanguageModelV3CallOptions,
+  LanguageModelV3FunctionTool,
+  LanguageModelV3Prompt,
+  LanguageModelV3StreamPart,
+} from "@ai-sdk/provider"
 import { Effect } from "effect"
 import {
   Sessions,
   type DirectorySource,
+  type PermissionWatch,
   type RunInput,
   type SessionStore,
 } from "../../src/acp/sessions.ts"
 import type { Assert, AssertRequest } from "../../src/acp/permission.ts"
+import { toolSpecs } from "../../src/model/language-model.ts"
 import { make as converter, type TurnEvent } from "../../src/model/convert.ts"
 import type { SessionKind } from "../../src/config.ts"
 import type { SpawnSeam } from "../../src/runtime/process.ts"
 
 export const AGENT = join(import.meta.dir, "..", "fake", "agent.ts")
+
+/**
+ * The tool set every test request carries unless it says otherwise. `subagent` is the
+ * real OpenCode 2.4.x tool name for delegation, so this is the shape a live request has.
+ */
+export const PASSED_TOOLS: readonly LanguageModelV3FunctionTool[] = [
+  {
+    type: "function",
+    name: "subagent",
+    description: "Spawns an agent in a child session to work on the specified task.",
+    inputSchema: { type: "object", properties: { agent: { type: "string" }, prompt: { type: "string" } } },
+  },
+]
+
+/** The private bridge script the harness points `mcpServers` at. */
+export const BRIDGE_SCRIPT = join(import.meta.dir, "..", "..", "src", "bridge.mjs")
 
 export interface LogEntry {
   readonly t: number
@@ -126,6 +149,18 @@ export interface HarnessOptions {
   readonly directory?: DirectorySource
   /** How long a cancel gets before the tree is retired. */
   readonly cancelSettleMs?: number
+  /**
+   * The host tools to bridge: absent leaves the bridge unattached, `[]` attaches it
+   * automatic (whatever the request carried, minus Vibe's native equivalents), and a
+   * non-empty array is an allowlist.
+   */
+  readonly hostTools?: readonly string[]
+  /** The runtime that runs the bridge script; defaults to this process's own. */
+  readonly bridgeBinary?: string
+  /** A fixed endpoint name, so a test can occupy the path first. Absent means random. */
+  readonly bridgeName?: string
+  /** The host's pending-permission surface, for the unattended-ask path. */
+  readonly permissionWatch?: PermissionWatch
 }
 
 export interface Harness {
@@ -142,9 +177,15 @@ export interface Harness {
   prompts(): string[]
   /** The environment the child received, for the named variables only. */
   childEnv(): Record<string, string | null>
+  /** Binds the bridge listener, when the harness has one, and reports a failed bind. */
+  ready(): Promise<string | undefined>
+  /** Opens a script `gate` step: the marker the fake holds on. */
+  open(gate: string): void
   drive(options: DriveOptions): Promise<LanguageModelV3StreamPart[]>
   /** Runs one turn and returns the parts it emitted, even when the turn throws. */
   settle(options: DriveOptions): Promise<Settled>
+  /** Runs one turn while exposing its parts as they arrive. */
+  driveLive(options: DriveOptions): LiveTurn
   dispose(): Promise<void>
 }
 
@@ -158,6 +199,24 @@ export interface DriveOptions {
   readonly thinking?: string
   readonly mode?: "ask" | "accept-edits" | "smart-approve" | "auto-approve"
   readonly signal?: AbortSignal
+  /** The background-notification ids this request carries (§3.9). */
+  readonly wakes?: readonly string[]
+  /** The tools the host passes this request, as OpenCode's `options.tools` does. */
+  readonly tools?: LanguageModelV3CallOptions["tools"]
+}
+
+/** One turn driven live: its parts so far, and its settled result. */
+export interface LiveTurn {
+  readonly parts: LanguageModelV3StreamPart[]
+  readonly done: Promise<Settled>
+}
+
+/** A permission surface a test controls, as `ctx.permission` would be. */
+export class MemoryPermissionWatch implements PermissionWatch {
+  readonly replies: Array<{ sessionID: string; requestID: string; decision: string; message?: string }> = []
+  async reply(sessionID: string, requestID: string, decision: "reject", message?: string): Promise<void> {
+    this.replies.push({ sessionID, requestID, decision, ...(message === undefined ? {} : { message }) })
+  }
 }
 
 export function harness(script: unknown, options: HarnessOptions = {}): Harness {
@@ -176,6 +235,8 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     ...process.env,
     MISTRAL_API_KEY: "synthetic-not-a-real-key",
   }
+  // `[]` means automatic: a bridge is attached and advertises what the request carried.
+  const hostTools = options.hostTools === undefined ? undefined : options.hostTools
   const sessions = new Sessions({
     launcher: {
       binary: process.execPath,
@@ -187,6 +248,17 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     assert: options.assert ?? allowing(assertions),
     directory: options.directory ?? (async () => cwd),
     ...(options.cancelSettleMs === undefined ? {} : { cancelSettleMs: options.cancelSettleMs }),
+    ...(hostTools === undefined ? {} : { hostTools }),
+    ...(hostTools === undefined
+      ? {}
+      : {
+          bridge: {
+            binary: options.bridgeBinary ?? process.execPath,
+            script: BRIDGE_SCRIPT,
+            ...(options.bridgeName === undefined ? {} : { name: options.bridgeName }),
+          },
+        }),
+    ...(options.permissionWatch === undefined ? {} : { permissionWatch: options.permissionWatch }),
     note: (event, data) => events.push(data === undefined ? { event } : { event, data }),
   })
 
@@ -218,8 +290,15 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
       const path = join(dir, "child-env.json")
       return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Record<string, string | null>) : {}
     },
+    ready: () => sessions.ready(),
+    open: (gate) => writeFileSync(join(dir, gate), "open", "utf8"),
     drive: async (drive) => driveTurn(sessions, { ...drive, directory: drive.directory ?? cwd }),
     settle: (drive) => settleTurn(sessions, { ...drive, directory: drive.directory ?? cwd }),
+    driveLive: (drive) => {
+      const parts: LanguageModelV3StreamPart[] = []
+      const done = settleTurn(sessions, { ...drive, directory: drive.directory ?? cwd }, parts)
+      return { parts, done }
+    },
     dispose: async () => {
       await sessions.dispose()
       clearInterval(host)
@@ -241,8 +320,12 @@ export async function driveTurn(sessions: Sessions, options: DriveOptions): Prom
 }
 
 /** Runs one turn without throwing, so a failed turn's stream can be inspected. */
-export async function settleTurn(sessions: Sessions, options: DriveOptions): Promise<Settled> {
-  const parts: LanguageModelV3StreamPart[] = []
+export async function settleTurn(
+  sessions: Sessions,
+  options: DriveOptions,
+  sink?: LanguageModelV3StreamPart[],
+): Promise<Settled> {
+  const parts: LanguageModelV3StreamPart[] = sink ?? []
   const convert = converter()
   const input: RunInput = {
     sessionID: options.sessionID ?? "session-1",
@@ -252,7 +335,9 @@ export async function settleTurn(sessions: Sessions, options: DriveOptions): Pro
     ...(options.thinking === undefined ? {} : { thinking: options.thinking }),
     ...(options.mode === undefined ? {} : { mode: options.mode }),
     prompt: options.prompt,
+    tools: toolSpecs(options.tools ?? [...PASSED_TOOLS]),
     signal: options.signal ?? new AbortController().signal,
+    ...(options.wakes === undefined ? {} : { wakes: options.wakes }),
     emit: (event: TurnEvent) => {
       for (const part of convert(event)) parts.push(part)
     },

@@ -16,10 +16,11 @@ Out of the box: ordinary plugin install, provider registration, dynamic model an
 Vibe authentication and allowance, direct assignment to OMO Slim agents, parallel independent sessions and worktrees,
 streaming, available usage, cancellation, reliable Windows process cleanup.
 
-Not in v0.1.0 (documented): enforced read-only roles (§4.5); OpenCode native-tool parity (§4.3); skills/MCP bridges or
-imports; configuration sync or management; title/compaction/generate served by Vibe (§3.3); fork and provider switching
-with shared native history; crash recovery beyond `session/load`; OMO host tools (e.g. `task_report`) inside Vibe;
-managed/organisation deployments; client fs/terminal capabilities.
+Not in v0.2.0 (documented): enforced read-only roles (§4.5); OpenCode native-tool parity for what the bridge does not
+carry — Vibe's own native equivalents, a name MCP cannot publish, and a tool the host starts passing after the Vibe
+session opened (§4.3, §4.6); skills/MCP bridges or imports; configuration sync or management; title/compaction/generate
+served by Vibe (§3.3); fork and provider switching with shared native history; crash recovery beyond `session/load`; OMO
+host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; client fs/terminal capabilities.
 
 ## 2. Principles
 
@@ -36,6 +37,22 @@ managed/organisation deployments; client fs/terminal capabilities.
 ### 3.1 Process and session
 - One `vibe-acp` child per OpenCode session, spawned lazily, kept alive across turns, inside a Windows Job Object
   (kill-on-close) or a POSIX process group assigned before the first ACP byte.
+
+  The runtime itself is resolved once per activation: the `binary` option, `VIBE_ACP_PATH`, the absolute entries of
+  `PATH`, then the `uv` tool directory: uv's executable directory (`UV_TOOL_BIN_DIR` when set, else `XDG_BIN_HOME`,
+  `$XDG_DATA_HOME/../bin`, `~/.local/bin`) and, when `UV_TOOL_DIR` is set, `UV_TOOL_DIR/mistral-vibe/bin`
+  (`Scripts` on Windows) — the environment uv gives the tool, never the tool's root. Another application's private
+  runtime directory is deliberately not searched — it is that application's to upgrade, and pinning this plugin to it
+  would make this plugin's floor that application's release schedule; the `binary` option still points at it. The
+  resolved path and the version it reports (`vibe-acp --version`) are logged once. A runtime below `MIN_VIBE_VERSION`
+  (3.2.0, the release whose reasoning-level selector and host-tool descriptor this build is written against) is a
+  *resolution failure* whose message names `uv tool upgrade mistral-vibe`, as finding none names `uv tool install
+  mistral-vibe` — and neither throws. Activation still succeeds: the provider publishes exactly one
+  placeholder model (`vibe-agent/vibe-not-installed` or `vibe-agent/vibe-outdated`), discovery and the catalogue cache
+  are skipped, and a request to that model streams that message as ordinary assistant text and finishes with `stop`, so
+  the fix reads the same in the TUI and the GUI. A TUI entrypoint (§3.10) is meant to toast the same sentence at startup; in OpenCode 2.4.3 it does not. Neither
+  message downloads anything. An unparsed version is logged and accepted: §2.4 fails closed for credentials and
+  containment, not for a fact the runtime reports about itself.
 - One persistent ACP session per OpenCode session (`session/new`, `cwd` = the session directory).
   `clientCapabilities` advertises no fs or terminal, so Vibe keeps its native tools.
 - The child uses the user's ordinary Vibe home (`~/.vibe`, or the user's `VIBE_HOME`). No generated home, no tool
@@ -71,11 +88,33 @@ managed/organisation deployments; client fs/terminal capabilities.
   Vibe keeps both in the shared user configuration, so an unwritten value is another session's pick and can become this
   one's effective value before the turn runs. A write leaves the session owning the model, and the level only for the
   model it landed on; a model switch, `session/load` and an unsolicited `config_option_update` write the level again,
-  while later turns that repeat the same values skip both. `mode` is the session's own and stays conditional. Vibe
-  persists model and thinking as the user's defaults (documented, §6).
+  while later turns that repeat the same values skip both. `mode` is the session's own and stays conditional. The
+  reasoning level is written to the config option ACP categorises as `thought_level`, whatever id that option holds,
+  and falls back to `thinking` when the snapshot carries no such option: Vibe keeps the historical id today, so the
+  lookup is by category rather than by name. Vibe persists model and thinking as the user's defaults (documented, §6).
 - The first prompt of a Vibe session carries the OpenCode system/role instructions for the task, followed by the user
   input. Later prompts carry every user input admitted since the last delivered one, in order (normally one message).
-  Vibe keeps the history, so the provider-side prefix cache is reused.
+  Vibe keeps the history, so the provider-side prefix cache is reused. The forwarded instructions omit the
+  `Instructions from: <path>` blocks for the two `AGENTS.md` files Vibe loads itself — the session directory's own, and
+  `VIBE_HOME`'s — because OpenCode renders each instruction file into that prompt and Vibe reads the same files itself.
+  The directory's own file is dropped only when that session's latest `session/new` or `session/load` answer reported
+  `_meta.workspace_trust.status === "trusted"` (vibe/acp/agent.py:1840-1851): Vibe builds its whole project layer from a
+  trusted cwd (vibe/core/config/harness_files/_harness_manager.py:140-153), so an untrusted directory means it read no
+  project file at all, and stripping the block there deletes the project's instructions instead of de-duplicating them —
+  the loss a live run on an untrusted session measured. Any other status, a missing or malformed `_meta`, and a session
+  that has not answered yet all keep the block, and the seed is rendered once the session is open so a first prompt is
+  decided by the `session/new` answer and a reopened one by the `load`'s. `session` trust also loads the file
+  (vibe/core/trusted_folders.py:359-374) and the block is kept anyway: only the durable `trusted` word is taken as proof,
+  which can cost a duplicate but never a loss. `VIBE_HOME`'s file is not trust-gated — `load_user_doc` reads it whenever
+  the `user` source is on (same file, 274-282), and `vibe-acp` always initialises that manager with `("user", "project")`
+  (vibe/acp/entrypoint.py:124) — so its block goes on the content match alone. A block has no delimiter of its own —
+  OpenCode joins the parts of that system message with a blank line and puts the date, the environment and the selected
+  agent's instructions after the last file block — so its extent is the header followed by exactly what the file holds
+  now, compared with line endings and a leading byte-order mark treated as equal because the read path in between may
+  normalise them. Anything else at that position is content the plugin cannot vouch for, and it travels unchanged. A
+  parent directory's `AGENTS.md` and a subdirectory's still travel: Vibe reads a parent's only through its own trust
+  store, and a subdirectory's only when the model opens a file beneath it. `CLAUDE.md`, OpenCode's own config
+  `AGENTS.md` and any block this build does not recognise travel unchanged.
 - Attached images are prompt content, not filenames. `initialize` records
   `agentCapabilities.promptCapabilities.image`; the model advertises `input: ["text", "image"]` only when it is true, and
   a prompt carries the image blocks of exactly the messages it delivers, beside their rendered text. The text render
@@ -92,7 +131,7 @@ managed/organisation deployments; client fs/terminal capabilities.
   one the host has already dropped from that history.
 
 ### 3.3 Utility requests
-OpenCode `title`, `compaction` and `generate` requests are not served by Vibe in v0.1.0. The `model.request` hook marks
+OpenCode `title`, `compaction` and `generate` requests are not served by Vibe. The `model.request` hook marks
 the request kind in a request header; a non-primary request reaching the provider fails with a clear error naming the
 OpenCode setting to change. The same hook writes the effective agent and the serving plugin generation, which is what a
 cached language model routes by (§3.8). The README configures OpenCode's title and compaction agents to a non-Vibe
@@ -152,7 +191,19 @@ failure — no file, unreadable, malformed, unusable size — leaves OpenCode's 
 is inferred. Output metadata is OpenCode's default 32 000 because Vibe publishes no cap; no officially verified Vibe output limit
 exists, so the figure is metadata for the host, never a capability claim. Advertised thinking levels are exactly the
 ones Vibe reports, with `Default` meaning no variant. `CATALOG_VERSION` is bumped whenever the shape changes, so a cache
-written without limits is discarded instead of served.
+written without limits is discarded instead of served. A refresh that fails publishes no provider and therefore no route,
+and the refresh itself is silent, so it reports `discovery.failed` with the failure and its cleanup cause — the only trace
+such an activation leaves. A scratch directory that cannot be removed is reported as `discovery.cleanup` and costs no
+catalogue: on Windows a background child that inherited the directory as its cwd makes the removal throw `EBUSY`, and the
+directory is left in place either way, so withholding the catalogue would only turn a hygiene failure into no provider.
+Every discovery scratch directory lives under one parent, `<os temp>/opencode-vibe-agent/`, which is used only when it is
+provably this plugin's own: created 0700, a plain directory rather than a link, and on POSIX owned by this user with no
+group or other write bits. An activation sweeps that parent's `discovery-*` entries older than 30 minutes — at most 200, one
+removal attempt each, best effort, never a reason to withhold a catalogue, and reported as one note in the same line. A
+parent that is a link, a file or another user's is neither swept nor entered, and discovery falls back to the plain
+`vibe-agent-discovery-*` directory 0.1.1 created, so an unusable parent never costs a provider. A host that exited
+mid-refresh therefore costs one empty directory, and only until the next refresh. Removing that directory retries,
+because Bun's `fs.rmSync` ignores `maxRetries` and `retryDelay` (`src/temp.ts`).
 
 ### 3.8 Plugin reload and generation routing
 OpenCode caches one language model per location and serves it again after this plugin's hooks are replaced, so a model
@@ -165,6 +216,43 @@ sessions isolated. A request that no live generation backs is refused with a mes
 Each generation still owns its children, permissions and storage. Disposal retires the generation before it disposes
 the runtime, and a stale finalizer cannot remove a newer registration of the same id. A reload still ends a turn that
 was running: the models are routed, the interrupted stream is not resumed.
+
+### 3.9 Wake delivery (host-tool bridge only)
+With `hostTools` off this section does nothing: no hook is registered, no ids are tracked and `input.wakes` is ignored.
+With it on, a background child's result reaches the parent as a durable `session.inbox.enqueued` notification; the
+plugin keeps a per-session pending set of `notificationID`s (filtered to synthetic subagent items), and the `context`
+hook intersects it with the ids of the messages the reopened session replays, publishing the intersection as
+`event.options["wakes"]`. `doStream` reads that back as `providerOptions["vibe-agent"]["wakes"]`, so one drained
+batch becomes exactly one `session/prompt` carrying every pending block in order — one message per turn, advancing
+the §3.1 arithmetic by exactly one. Identity is the `notificationID` alone: never the child session id, state or text,
+so repeat rounds of the same child and several notifications arriving together each deliver as their own message.
+Committed ids are persisted in the session row (and inside the in-flight marker, so a proven §3.1 recovery commits
+them); a request carrying an already-committed id is refused rather than replayed, and delivery is idempotent across
+reloads. Nothing is deduplicated by content. The pending set travels in the session row beside the committed ids —
+every row writer stores it — so a notification enqueued between two requests survives a reload and is delivered
+afterwards; it leaves the set only where an accepted prompt commits it (`commitWakes`) or where a proven §3.1 recovery
+does (`confirm`), never at admission, because an id deleted before Vibe accepted the prompt could never be delivered
+again. A row written by an older plugin has no such field and is read as an empty set, so an upgrade neither invents a
+wake nor drops a committed one. The restore is not immediate, and cannot be: the row is read in `restore()`, which only
+`turn()` calls, while the `context` hook that publishes the ids runs before the request reaches `turn()`. A restored id
+is therefore published from the *second* request after a reload — the reload's first request loads the row and is sent
+without that wake.
+
+### 3.10 TUI entrypoint
+The package's `exports["./tui"]` names `src/tui.ts`. The host resolves a plugin's `tui` entry through that subpath and
+the TUI loads it for every installed plugin that has one, so the toast needs nothing in a user's configuration: the
+plugin entry that registers the provider brings it too. `startupToast` runs the same `resolveRuntime` activation runs,
+reading the same `binary` option, and returns nothing when a runtime at or above the floor resolves — one bounded
+`vibe-acp --version` spawn at startup is the whole cost, and a usable install is silent. On a resolution failure it
+shows an `error` toast titled `Vibe Agent` for 20 seconds, carrying the failure's own message and the sentence that
+follows it: the provider stays registered with one placeholder model, and selecting that model gives the full steps.
+The server part has no surface for this — its Effect context carries `event` and `rpc`, no UI — which is why the notice
+is a second entrypoint rather than a log line. The GUI has none: a GUI entrypoint would be a prebuilt CommonJS
+`gui-experimental` bundle, so in the desktop app the placeholder model's reply is the notice.
+
+Status in 0.2.0: in a manual check against OpenCode 2.4.3 with an unresolvable `binary`, the placeholder model and its
+reply appeared and no toast did, in the TUI or the GUI. Until the cause is found (0.3.0), the placeholder model's
+reply is the only notice this design can rely on.
 
 ## 4. Permissions
 
@@ -201,6 +289,108 @@ Vibe-backed agents are coding and research agents. There are no enforced read-on
 Vibe in `ask` mode with OpenCode `edit` and `shell` deny rules; that refuses the edits and commands Vibe asks about,
 but it is not a read-only guarantee (§4.3) and is labelled so in the README.
 
+### 4.6 Host-tool bridge (on by default)
+
+The `hostTools` plugin option defaults to automatic: each Vibe session advertises the tools the host passed that
+request in `LanguageModelV3CallOptions.tools`, in the host's order, minus the closed `NATIVE_TOOL_NAMES` set — `bash`,
+`shell`, `read`, `write`, `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`,
+`task` —
+because a bridged duplicate would give the model two ways to do one thing. `subagent` is an ordinary member of that
+list: OpenCode executes it, and its background child's result arrives as a wake (§3.9). An explicit array is an
+allowlist by name, and `[]` or `null` is the off switch: no bridge process, no MCP server declared in a session, no
+host-tool hooks. The AGENTS.md de-duplication (§3.2), the 3.2.0 runtime floor and the `thought_level` lookup hold
+either way, so the switch turns off the bridge, not the rest of 0.2.0. Naming a native duplicate fails activation. A
+name the host does not pass is silently inert, which is the one footgun this
+replaces the old closed-set error with: the set is no longer enumerable at activation, so a typo narrows rather than
+throws. A call for a tool the session does not advertise is refused with an `isError` result and a diagnostic, so a
+stale `tools/list` fails closed. Two descriptors are skipped rather than failing the session, each noted once per
+session as `tools.skipped` with its reason: a name outside MCP's `^[A-Za-z0-9_-]{1,64}$`, and an `inputSchema` that is
+not an object schema. `todowrite`, `question` and `skill` are advertised with one leading sentence of their description
+pointing the model at the host's version, because those render in OpenCode's interface and read OpenCode's skill
+folders, so they stay bridged although Vibe has a tool by each name; `subagent` is advertised with one saying its child
+runs in the background and its result arrives as a new message only after the turn ends, so the model must not wait or
+poll for it, including with its own wait tool, but finish its remaining steps and end the turn. That steer also states
+what the call takes, because the host's own schema sends the model looking for a `models` tool this request cannot
+carry: `model` is `provider/model` or `provider/model#variant`, passed as given or omitted; `agent` must be a subagent,
+and a primary agent is refused with `Agent <name> cannot run as a subagent` (`tool/plugin/subagent.ts:130`); and a model
+the user names is passed as written and called at once, with `tools.opencode.models` inside `execute` only as the retry
+that refusal earns. That last route is the only way in: OpenCode publishes `models` as a CodeMode tool (`options: {
+namespace: "opencode", codemode: true }`, `tool/plugin/opencode.ts:234-238`), so it never travels as a tool of its own,
+and a guessed id earns the host's own `Model "<provider>/<id>" is not available.` (`tool/plugin/subagent.ts:88`).
+A session's first prompt opens its `<opencode-system>` block with one sentence saying that the tools and skills OpenCode
+names there load through these `mcp_opencode_host` tools, and naming the bundled skill when this activation registered
+it: the block is where the model first reads a skill id, so a note that arrives only in a tool description arrives
+after the model has already decided the skill does not exist.
+
+With the bridge on, each session's `session/new`/`session/load` declares one private stdio MCP server
+(`opencode-host`): a small bridge script spawned *by Vibe* that parks each call over a per-generation pipe to the
+plugin, which holds the park bound to the served session, execution and generation. The endpoint is a named pipe on
+Windows; elsewhere it is a unix socket under the platform's temp directory when the whole path fits `sun_path` (103
+bytes, macOS's limit), and otherwise under `/tmp` inside a directory created 0700 and removed with it — a path the
+kernel truncates would leave a bridge nothing can connect to. That name is random for each generation and carries no
+secret, because a pipe name is listable; the name is in the bridge's argv, so a descriptor cached from an older
+generation never attaches a stale process. A listener that cannot bind is not a failed activation: it is a
+`hostTools.disabled` line naming the endpoint and the platform's error, the bridge is closed, no session declares the
+server, and the provider keeps serving ordinary requests (§2.4). The token that authenticates a connection is
+HMAC-SHA256 of the session id under a per-generation secret, and it travels only in the environment of that session's
+MCP server entry — never in argv, which a process listing shows. A `hello` that names another session is refused and
+the connection is closed before it is bound, so one session's bridge speaks for that session alone.
+Vibe announces the tools under the prefix it derives from the server name — `mcp_`, then that name with every
+character outside `[A-Za-z0-9_]` replaced by `_`, so `mcp_opencode_host.<tool>` for `opencode-host`; the relay admits
+exactly that group by answering the ask `allow_once` with zero policy reads — admission is not authorization, the
+native tool's own assert on the decoded input is the single authority — and refuses anything else. The parked call is
+injected into the running turn as a tool-call part without `providerExecuted` and resolved by an in-turn continuation
+that never re-enters the serialised queue and sends no new prompt for the result itself (a steer the same request also
+carries is sent once the running turn has settled); denials
+and refusals cross the MCP boundary as `isError:true` results, never JSON-RPC errors, because a JSON-RPC error becomes
+`mcp_transport_failed` and the text is dropped.
+
+A request is that continuation when its **last `role: "tool"` message**, wherever it sits in the prompt, carries the park's
+injected id — the host does not promise that the result is the request's last message, because a steer promoted into the
+running turn is recorded as a user message after the just-written tool result — and the native result is read from that same
+message. The host keeps the injected call and its native result in session history and replays them in every later request,
+so a tool result in any earlier tool message is history, never a continuation, and a follow-up message is a new prompt
+that reaches Vibe normally. A continuation that also carries a user message the session has not delivered yet (the steer)
+resolves the park and then sends that message to Vibe within the same request, once the running turn has settled. A request
+whose last message answers a host call that is no longer parked is a late result:
+it is discarded with an `abandoned` finish and never replayed. A park leaves the registry the moment its continuation
+resolves it or it is abandoned, so the registry holds only injected parks and never grows without bound. One park may be
+outstanding per turn: a second bridged call while one is still parked is refused with an `isError` result, because
+a second host-call would be emitted after the first finish, a stream shape the host is not promised to consume; once the
+first park resolves, a later call in the same turn is parked and served normally.
+
+The provider stream that carried the injection ends at the park: the request's stream is closed at the injected
+`finish` whose reason is `tool-calls`, and the turn keeps running detached inside `session/prompt` instead of holding
+that stream open. Holding it open deadlocks, because the host ends the step only when the stream closes, the stream
+waits on the ACP turn, the turn waits on the MCP call, and that call waits on a continuation the closed step has not
+been asked for yet. Events the detached turn emits between the hand-off and the continuation are dropped; the
+continuation request's stream becomes the sink, and the turn's real finish and its usage are re-derived onto it, so
+each request's stream is well formed on its own. With no continuation the park is bounded by the abandonment paths
+below, never by another timer.
+
+A policy `ask` cannot approve a bridged tool. The ask is raised while the host executes the call a park injected, on
+the step whose stream the plugin closed at the park, and the parked `tools/call` carries Vibe's fixed 60 s bound as
+its only clock — no prompt tells a person that clock is running, and the ask has no answer path that resumes a step
+that has ended. So an `ask` rule on a bridged tool is not a usable way to allow it: `allow` in policy is. The
+`permission.asked` event is tied to the park by the tool call it belongs to (`source.id`, which is the call the
+plugin injected), and that one request is rejected as published — `permission.reply` on the event's own `id`, since
+`permission.allows` is not forwarded to plugins — and the park fails with an `isError` diagnostic naming the tool and
+telling the operator to allow it in OpenCode policy (e.g.
+`{permissions:[{action:"subagent",resource:"general",effect:"allow"}]}`) or run it from OpenCode directly. That is a
+refusal with an explanation, never a silent deny, and it never touches another call's ask, a tool that is not
+bridged, or a session this registry does not serve. An ask that names no call at all is left alone too: it is not
+evidence that the parked call is the one being asked about. There is no parked-call deadline anywhere: Vibe's own
+fixed 60 s MCP bound is the only clock. Abandonment (transport close,
+cancel, step abort, turn end, dispose) fails the park closed with an `isError` result and discards any late native
+result — a tool that may have executed is never replayed. The child's later result arrives as a wake (§3.9).
+
+The bridge also ships its own map. `skills/vibe-agent-host-tools/SKILL.md` is registered on OpenCode's skill domain
+with `ctx.skill.transform` when the plugin activates and disposed with it, so `skill` serves it beside the user's own
+skills, the host lists it in the skill guidance it renders (`skill/instructions.ts`), and nothing is written into a
+skill folder. The entry is the frontmatter split off the body, the pairing the host's own scanner makes
+(`config/plugin/skill-file.ts`): the id is the directory name and `path` is the file. A domain that publishes no
+`transform` registers nothing, logs `skill.disabled` once, and leaves the bridge working (§2.4).
+
 ## 5. Credentials and billing
 
 - Authentication stays inside the official runtime; the plugin never reads, stores or forwards a credential.
@@ -231,3 +421,23 @@ the interrupted answer is not continued. Reconciliation is positive-only — a r
 payload keeps the session refused rather than risk a second execution (§3.1). A request served while no plugin
 generation is registered, as when the plugin fails to load, is refused with a message stating that nothing was sent;
 reloading the location or restarting OpenCode recovers it (§3.8).
+
+Unverified against the host: four bridge integration points are exercised in the suite only against the fake ACP
+agent, never against a live OpenCode — the `context` hook publishing `event.options["wakes"]` that core wraps into
+`providerOptions["vibe-agent"]` (§3.9), the `session.inbox.enqueued` payload whose `inboxID` must equal the message id
+of the request that carries it (§3.9), the `permission.asked` payload's `sessionID`/`action`/`resources`/`id` and its
+`source.id` (§4.6), and the continuation request's shape: that the parked call's native result sits in the request's
+last `role: "tool"` message, however the host orders the messages around it — a steer typed while the native tool
+runs is promoted into the running turn and recorded as a user message after the just-written tool result, so the
+result need not be the request's last message (§4.6). The mitigation in code reads only the last tool message and
+takes the result from it, and park retirement keeps a replayed historical result from matching a live park. A live
+OpenCode run with `hostTools` on confirms each: a
+subagent wake arriving inside the model's provider options, an enqueued notification id matching a later request's
+message id, a policy ask for a bridged tool publishing the event with those fields, and a steer typed during a bridged call
+showing the next request carrying the native result in its last tool message.
+
+The minimum runtime is 3.2.0 (§3.1), and a runtime whose `--version` cannot be parsed is accepted with a logged line
+rather than refused. The bridged tool list is fixed when a Vibe session opens: Vibe asks a server for its tools once and
+does not handle `notifications/tools/list_changed` — the bridge publishes `capabilities.tools.listChanged: false` for
+that reason — so a tool added to OpenCode mid-session is reachable after the next session (a plugin reload or a new
+OpenCode session), never inside the current one.

@@ -16,3 +16,7 @@ package-artifacts/
 
 # Scratch directories from manual package inspection
 pkgcheck/
+
+# Internal working docs: plans, research notes and live-run evidence stay local
+docs/research/
+docs/superpowers/
