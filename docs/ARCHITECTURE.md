@@ -305,11 +305,13 @@ server, and the provider keeps serving ordinary requests (§2.4). The token that
 HMAC-SHA256 of the session id under a per-generation secret, and it travels only in the environment of that session's
 MCP server entry — never in argv, which a process listing shows. A `hello` that names another session is refused and
 the connection is closed before it is bound, so one session's bridge speaks for that session alone.
-Vibe announces the tools as `mcp_opencode-host.<tool>`; the relay admits that group by answering the ask `allow_once`
-with zero policy reads — admission is not authorization, the native tool's own assert on the decoded input is the
-single authority — and refuses anything else. The parked call is injected into the running turn as a tool-call part without
-`providerExecuted` and resolved by an in-turn continuation that never re-enters the serialised queue and sends no new
-prompt for the result itself (a steer the same request also carries is sent once the running turn has settled); denials
+Vibe announces the tools under the prefix it derives from the server name — `mcp_`, then that name with every
+character outside `[A-Za-z0-9_]` replaced by `_`, so `mcp_opencode_host.<tool>` for `opencode-host`; the relay admits
+exactly that group by answering the ask `allow_once` with zero policy reads — admission is not authorization, the
+native tool's own assert on the decoded input is the single authority — and refuses anything else. The parked call is
+injected into the running turn as a tool-call part without `providerExecuted` and resolved by an in-turn continuation
+that never re-enters the serialised queue and sends no new prompt for the result itself (a steer the same request also
+carries is sent once the running turn has settled); denials
 and refusals cross the MCP boundary as `isError:true` results, never JSON-RPC errors, because a JSON-RPC error becomes
 `mcp_transport_failed` and the text is dropped.
 
