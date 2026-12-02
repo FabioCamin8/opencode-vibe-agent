@@ -64,16 +64,15 @@ const ALLOWED_MODELS = {
       // Leg B: this plugin — Vibe delegating to a second Vibe session.
       ["vibe-agent/deepseek-v4-1-flash-1017", new Set(["low", "medium"])],
       // Leg C: a direct-API provider with no agent runtime in between, in fallback order.
+      ["openrouter/baidu/ernie-5.5-flash-preview:free", new Set([ANY_VARIANT])],
       ["opencode/deepseek-v4.1-flash-free", new Set([ANY_VARIANT])],
       ["opencode/mimo-v2.6-flash-free", new Set([ANY_VARIANT])],
-      ["openrouter/particle-ai/particle-1:free", new Set([ANY_VARIANT])],
-      ["openrouter/baidu/ernie-5.5-flash-preview:free", new Set([ANY_VARIANT])],
     ]),
   },
 }
 
 /** The id OpenCode's own config and agents are pinned to when the run does not set one. */
-const UTILITY_MODEL = "opencode/deepseek-v4.1-flash-free"
+const UTILITY_MODEL = "openrouter/baidu/ernie-5.5-flash-preview:free"
 
 class ModelBudgetRefused extends Error {
   constructor(message) {
@@ -320,7 +319,7 @@ async function main() {
   for (const key of required) if (!args[key]) throw new Error(`--${key} is required`)
   // A single-purpose run (the instructions leg) needs no child; the leg-C primary stands in
   // so the general agent still has an allowed model if the prompt happens to delegate.
-  args.childModel ??= "opencode/deepseek-v4.1-flash-free"
+  args.childModel ??= "openrouter/baidu/ernie-5.5-flash-preview:free"
 
   // Before anything else runs: the budget decides whether this run may happen at all.
   const sessionModel = assertModelBudget("session", args.model)
