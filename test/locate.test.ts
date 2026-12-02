@@ -130,6 +130,43 @@ describe("lookup roots", () => {
     }
   })
 
+  test("uv's own directories are searched where uv puts the executable, in uv's order", () => {
+    const root = mkdtempSync(join(tmpdir(), "vibe-locate-uv-"))
+    try {
+      const home = join(root, "home")
+      // uv keeps a tool's executables inside that tool's environment, never at the tool
+      // root (`reference/storage.md`): <UV_TOOL_DIR>/mistral-vibe/bin on POSIX, \Scripts on
+      // Windows. The root this replaced was `<UV_TOOL_DIR>/mistral-vibe`, which never holds
+      // one, so the documented root could never match.
+      const toolDir = join(root, "uv-tools")
+      const toolBin = join(toolDir, "mistral-vibe", process.platform === "win32" ? "Scripts" : "bin")
+      mkdirSync(toolBin, { recursive: true })
+      const inTool = fake(toolBin)
+      expect(locate({ env: { PATH: "", UV_TOOL_DIR: toolDir }, home })).toBe(realpathSync(inTool))
+
+      // The tool root alone is not a candidate: nothing is installed there.
+      const bare = join(root, "uv-tools-bare", "mistral-vibe")
+      mkdirSync(bare, { recursive: true })
+      fake(bare)
+      expect(locate({ env: { PATH: "", UV_TOOL_DIR: join(root, "uv-tools-bare") }, home })).toBeUndefined()
+
+      // uv's executable directory starts at XDG_BIN_HOME when it is set.
+      const xdg = join(root, "xdg-bin")
+      mkdirSync(xdg, { recursive: true })
+      const inXdg = fake(xdg)
+      expect(locate({ env: { PATH: "", XDG_BIN_HOME: xdg }, home })).toBe(realpathSync(inXdg))
+
+      // UV_TOOL_BIN_DIR replaces that chain rather than adding to it, as `uv tool dir
+      // --bin` does, so it is the one searched when it is set.
+      const bin = join(root, "uv-bin")
+      mkdirSync(bin, { recursive: true })
+      const inBin = fake(bin)
+      expect(locate({ env: { PATH: "", XDG_BIN_HOME: xdg, UV_TOOL_BIN_DIR: bin }, home })).toBe(realpathSync(inBin))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test("another tool's private runtime directory is not searched", () => {
     const home = mkdtempSync(join(tmpdir(), "vibe-locate-home-"))
     try {

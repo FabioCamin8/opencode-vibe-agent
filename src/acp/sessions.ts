@@ -36,6 +36,8 @@ import {
   type PermissionRequest,
   type PromptResponse,
   type SessionResponse,
+  type WorkspaceTrust,
+  workspaceTrust,
 } from "./client.ts"
 import {
   Bridge,
@@ -141,25 +143,17 @@ export interface SessionOptions {
   /** How the private bridge is run; required when `hostTools` is set. */
   readonly bridge?: BridgeOptions
   /**
-   * The host's pending-permission surface (`ctx.permission.list` / `reply`),
-   * used to reject an unattended ask for a bridged tool as soon as it is
+   * The host's permission surface (`ctx.permission.reply`), used to reject the
+   * one request an ask on a parked bridged call published, as soon as it is
    * published (ARCHITECTURE §4.6). `permission.allows` is not forwarded to
-   * plugins, so this is the only way to see a pending request.
+   * plugins, and the event names the request it is about, so nothing else is
+   * needed to answer exactly that one.
    */
   readonly permissionWatch?: PermissionWatch
 }
 
-/** One pending permission request, as `permission.list` reports it. */
-export interface PendingPermission {
-  readonly id: string
-  readonly sessionID: string
-  readonly action: string
-  readonly resources?: ReadonlyArray<string>
-}
-
 /** The forwarded slice of the host's permission domain. */
 export interface PermissionWatch {
-  list(sessionID: string): Promise<ReadonlyArray<PendingPermission>>
   reply(sessionID: string, requestID: string, decision: "reject", message?: string): Promise<void>
 }
 
@@ -282,6 +276,13 @@ interface Entry {
   readonly sessionID: string
   /** The session directory; the child's cwd and the resource base. */
   cwd: string
+  /**
+   * `_meta.workspace_trust.status` from this session's latest `session/new` or
+   * `session/load` answer (ARCHITECTURE §3.2): only `"trusted"` lets the instruction
+   * strip drop `<cwd>/AGENTS.md`, because only then does Vibe read it itself. Absent
+   * until an answer carries it, and cleared by an answer that carries none.
+   */
+  trust?: WorkspaceTrust
   child?: AcpClient
   /** The retirement of the child this entry last owned, joined before a respawn. */
   closing?: Promise<void>
@@ -396,7 +397,12 @@ function objectSchema(schema: unknown): boolean {
 interface Plan {
   readonly seedSession: boolean
   readonly restart: boolean
-  readonly seed: string
+  /**
+   * The seed of a new session, rendered when it is sent: the instruction strip depends on
+   * a trust status only the `session/new` answer carries (§3.2), so it cannot be decided
+   * before the session is open.
+   */
+  readonly seed: () => string
   /** Every user message of this request, which becomes the new `seen`. */
   readonly all: ReadonlyArray<string>
   /** The images those messages carry, parallel to `all`. */
@@ -566,8 +572,10 @@ export class Sessions {
    * The private host-tool bridge, only when `hostTools` is non-empty. It lives
    * here, on the generation's own registry, never module-global, so a reload
    * never inherits another generation's parks or pipe (ARCHITECTURE §4.6, §3.8).
+   * Cleared when the listener cannot bind: a bridge it cannot have is a disabled
+   * capability, and no session may declare a server nothing is listening on.
    */
-  private readonly bridge?: Bridge
+  private bridge?: Bridge
   /** Parked bridged calls, keyed `sessionID|rpcId`. */
   private readonly parks = new Map<string, Park>()
   private parkSeq = 0
@@ -601,9 +609,25 @@ export class Sessions {
     this.options.note?.(event, data)
   }
 
-  /** Binds the bridge listener; activation fails loudly when it cannot bind. */
-  ready(): Promise<void> {
-    return this.bridge ? this.bridge.start() : Promise.resolve()
+  /**
+   * Binds the bridge listener. One that cannot bind is a disabled capability, not a
+   * failed activation (ARCHITECTURE §2.4): the reason comes back for the caller to log,
+   * the bridge is closed, and nothing declares its server again.
+   */
+  async ready(): Promise<string | undefined> {
+    const bridge = this.bridge
+    if (bridge === undefined) return undefined
+    try {
+      await bridge.start()
+      return undefined
+    } catch (error) {
+      this.bridge = undefined
+      await bridge.stop()
+      return (
+        `the private host bridge could not listen on ${bridge.path} ` +
+        `(${error instanceof Error ? error.message : String(error)}), so host tools are off for this activation`
+      )
+    }
   }
 
   /**
@@ -718,14 +742,20 @@ export class Sessions {
       )
     }
     const entry = this.entry(sessionID, cwd)
-    const rendered = transcript(input.prompt, instructionSources(this.options.launcher.env, cwd))
+    // The system prompt is rendered once the session is open, because whether Vibe reads
+    // `<cwd>/AGENTS.md` itself is only known from that answer (§3.2). Everything else this
+    // request decides — which user messages it carries, in which order, with which lineage
+    // keys — is read here, before anything is spawned.
+    const visible = transcript(input.prompt)
+    const sources = (trust: WorkspaceTrust | undefined) =>
+      instructionSources(this.options.launcher.env, cwd, trust)
     await this.restore(entry)
     // A row left behind by a host that died mid-request is checked against the
     // reopened session's replay, never resumed blindly — and a request that cannot
     // reconstruct the marker's payload cannot be checked at all. That row keeps the
     // safe refusal, and the turn stops here: no child is spawned, and the input is
     // not silently dropped either. See `confirm` for the reconcilable case.
-    if (entry.unverified !== undefined && !extendsDelivered(entry.unverified.inflight, rendered.keys)) {
+    if (entry.unverified !== undefined && !extendsDelivered(entry.unverified.inflight, visible.keys)) {
       entry.stale = CANNOT_RESUME
     }
     if (entry.stale !== undefined) throw new Refused(entry.stale)
@@ -755,15 +785,15 @@ export class Sessions {
     // session may already hold, so that row keeps its own session and `confirm`
     // decides, after the replay, what was delivered.
     const unverified = entry.unverified !== undefined
-    const restart = !unverified && entry.vibeSessionId !== undefined && !extendsDelivered(entry.seen, rendered.keys)
+    const restart = !unverified && entry.vibeSessionId !== undefined && !extendsDelivered(entry.seen, visible.keys)
     const seedSession = !unverified && (entry.vibeSessionId === undefined || restart)
     const plan: Plan = {
       seedSession,
       restart,
-      seed: rendered.seed,
-      all: rendered.users,
-      images: rendered.userImages,
-      keys: rendered.keys,
+      seed: () => transcript(input.prompt, sources(entry.trust)).seed,
+      all: visible.users,
+      images: visible.userImages,
+      keys: visible.keys,
     }
 
     let abandon = () => {}
@@ -1141,7 +1171,7 @@ export class Sessions {
       // What is still undelivered is derived here, not in `turn`: `confirm` can move
       // the delivered count after that plan was made.
       const delivered = entry.seen?.count ?? 0
-      const text = plan.seedSession ? plan.seed : followUp(plan.all.slice(delivered))
+      const text = plan.seedSession ? plan.seed() : followUp(plan.all.slice(delivered))
       // The images of exactly the messages this prompt delivers, and only when the
       // runtime advertised that it takes them (ARCHITECTURE §3.2). It is the same
       // slice as the text above: a new session carries the images of the messages that
@@ -1340,6 +1370,17 @@ export class Sessions {
   }
 
   /**
+   * Records what a `session/new` or `session/load` answer said about the directory's
+   * trust, and says it once so the instruction strip's decision is traceable (§3.2). The
+   * answer replaces the one before it, including with `undefined`: a later answer that
+   * reports nothing is not the earlier answer's status carried forward.
+   */
+  private trust(entry: Entry, response: SessionResponse): void {
+    entry.trust = workspaceTrust(response)
+    this.note("session.trust", { sessionID: entry.sessionID, status: entry.trust ?? "unreported" })
+  }
+
+  /**
    * Opens the ACP session: `session/new` for a session this plugin has not seen,
    * `session/load` for one it has (ARCHITECTURE §3.1). The replay a load carries is
    * suppressed; its cumulative usage becomes the baseline (§3.6).
@@ -1357,6 +1398,7 @@ export class Sessions {
       // the wire is exactly what it always was: `mcpServers: []`.
       const servers = this.bridge?.servers(entry.sessionID) ?? []
       const created = await client.newSession(entry.cwd, servers)
+      this.trust(entry, created)
       entry.vibeSessionId = created.sessionId
       // A new session has consumed nothing and accepted nothing: those are known
       // zeros, not unknowns, so the first call still has a bracket to measure
@@ -1379,6 +1421,9 @@ export class Sessions {
     entry.pinned = undefined
     try {
       const loaded = await client.loadSession(sessionId, entry.cwd, this.bridge?.servers(entry.sessionID) ?? [])
+      // The latest answer is the word, whether or not it reports anything: a load that
+      // carries no `_meta` clears a status an earlier answer gave (§3.2).
+      this.trust(entry, loaded)
       entry.options = loaded.configOptions ?? []
       // The whole history is replayed, one user message per accepted prompt, so it is
       // also the count — the only place a row written before the count was kept can
@@ -2026,51 +2071,57 @@ export class Sessions {
   }
 
   /**
-   * A `permission.asked` event for a bridged tool (ARCHITECTURE §4.6). A
-   * Vibe-hosted session never has an OpenCode UI attached, so a pending ask for
-   * one of our parks is by definition unattended: the request is rejected as
-   * soon as it is published and the park is failed with a diagnostic that names
-   * the tool and the policy fix. Asks for tools that are not bridged, or for
-   * sessions this registry is not serving, are never touched.
+   * A `permission.asked` event for one of our bridged calls (ARCHITECTURE §4.6). The
+   * ask is raised while the host executes the call a park injected, on a step whose
+   * stream the plugin closed at the park, and the parked `tools/call` carries Vibe's
+   * fixed 60 s bound as its only clock: no answer, a person's included, could resume
+   * it. That request is rejected as soon as it is published and the park is failed
+   * with a diagnostic that names the tool and the policy fix. The ask is tied to the
+   * park by the call it belongs to — the host stamps the call it is executing in
+   * `source.id`, and the park knows the id it injected — so an ask for another call,
+   * even one with the same action and resources, is left alone: rejecting it would
+   * answer somebody else's prompt for them.
    */
-  async permissionAsked(data: { sessionID: string; action: string; resources?: ReadonlyArray<string> }): Promise<void> {
-    if (this.bridge === undefined) return
+  async permissionAsked(data: {
+    readonly sessionID: string
+    readonly action: string
+    readonly resources?: ReadonlyArray<string>
+    /** The pending request's own id (`permission.asked`'s `id`), which is what gets rejected. */
+    readonly requestID?: string
+    /** The tool call it belongs to (`source.id`), which is what ties it to a park. */
+    readonly toolCallId?: string
+  }): Promise<void> {
+    if (this.bridge === undefined || data.toolCallId === undefined) return
     const entry = this.entries.get(data.sessionID)
     const live = entry?.live
     if (!entry || !live || live.fenced.value) return
     const park = [...this.parks.values()].find(
-      // At most one park of this session is ever injected — `onBridgeCall` refuses a
-      // second — so this is the park the ask belongs to, whatever action it named.
-      // Matching on the action would miss every tool whose native action is not its own
-      // name and leave that ask to Vibe's 60 s cap instead of rejecting it.
-      (candidate) => candidate.sessionID === data.sessionID && candidate.state === "injected",
+      (candidate) =>
+        candidate.sessionID === data.sessionID &&
+        candidate.state === "injected" &&
+        candidate.toolCallId === data.toolCallId,
     )
     if (!park) return
     const resources = data.resources ?? park.resources
     const watch = this.options.permissionWatch
-    if (watch !== undefined) {
+    if (watch !== undefined && data.requestID !== undefined) {
       try {
-        const pending = await watch.list(data.sessionID)
-        const request =
-          pending.find(
-            (item) => item.action === data.action && sameResources(item.resources, resources),
-          ) ?? pending.find((item) => item.action === data.action)
-        if (request !== undefined) {
-          await watch.reply(
-            data.sessionID,
-            request.id,
-            "reject",
-            `vibe-agent: unattended ask for the bridged tool ${park.tool} in a Vibe-hosted session`,
-          )
-        }
+        await watch.reply(
+          data.sessionID,
+          data.requestID,
+          "reject",
+          `vibe-agent: unattended ask for the bridged tool ${park.tool} in a Vibe-hosted session`,
+        )
       } catch {
         // Fail closed below regardless of what the host answered.
       }
     }
     const diagnostic =
       `vibe-agent: OpenCode's policy asks for approval of the bridged tool \`${park.tool}\` ` +
-      `(action \`${data.action}\`, resources ${JSON.stringify(resources)}), but a Vibe-hosted session has no ` +
-      "OpenCode UI attached to answer it, so the pending request was rejected and nothing ran. Allow it in " +
+      `(action \`${data.action}\`, resources ${JSON.stringify(resources)}), but the ask belongs to a call ` +
+      "the plugin already parked: that step's stream ended at the park, and Vibe bounds the parked MCP " +
+      "call at a fixed 60 s, so no answer could resume it. The pending request was rejected and " +
+      "nothing ran. Allow it in " +
       `OpenCode's policy — for example {permissions:[{action:${JSON.stringify(data.action)},resource:${JSON.stringify(resources[0])},effect:"allow"}]} ` +
       `in opencode.json — or run the ${park.tool} call from OpenCode directly.`
     this.onAbandon(park, "unattended permission ask", diagnostic)
@@ -2175,7 +2226,10 @@ export class Sessions {
       // settled, so the undelivered message is sent now, in this same request —
       // queueing it behind the finished turn would leave the parked call to its
       // own MCP cap and abandon it with a "nothing ran" answer after it ran.
-      const rendered = transcript(input.prompt, instructionSources(this.options.launcher.env, entry?.cwd))
+      const rendered = transcript(
+        input.prompt,
+        instructionSources(this.options.launcher.env, entry?.cwd, entry?.trust),
+      )
       if (
         entry?.seen !== undefined &&
         rendered.users.length > entry.seen.count &&
@@ -2476,11 +2530,6 @@ function valueOf(rawInput: unknown, field: string): string | undefined {
 }
 
 /** Whether two resource lists name the same thing, order-insensitively. */
-function sameResources(left: ReadonlyArray<string> | undefined, right: ReadonlyArray<string>): boolean {
-  if (left === undefined) return true
-  return left.length === right.length && left.every((resource) => right.includes(resource))
-}
-
 /** Whether a stored value is an array of strings. */
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((entry) => typeof entry === "string")

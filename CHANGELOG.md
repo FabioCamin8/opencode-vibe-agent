@@ -8,11 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
-- Host-tool bridge: the `hostTools` plugin option (on by default in 0.2.0; `[]` or `null` is byte-identical to 0.1.1)
+- Host-tool bridge: the `hostTools` plugin option (on by default in 0.2.0; `[]` or `null` turns off only the bridge —
+  no bridge process, no MCP server, no host-tool hooks — while the rest of 0.2.0 still applies)
   exposes OpenCode native tools — whatever the host passes, minus the ones Vibe already has — inside Vibe-hosted
   sessions through a private per-session MCP server. Parked calls are executed by the native tool inside the running
-  turn, denials and refusals return as `isError` tool results, an unattended policy ask for a bridged tool is rejected
-  as published with a diagnostic naming the OpenCode permission rule to allow, and the child's later result is
+  turn, denials and refusals return as `isError` tool results, a policy ask for a bridged tool is rejected as
+  published with a diagnostic naming the OpenCode permission rule to allow, and the child's later result is
   delivered as a wake (one prompt per drained batch, committed notification ids persisted and never replayed). The
   `bridgeBinary` option selects the JavaScript runtime for the bridge (default: `node` on `PATH`); an explicit value
   must be an absolute path to an existing file and anything else fails activation.
@@ -24,9 +25,11 @@ All notable changes to this project are documented here. The format follows
 
 - `hostTools` is **on by default**. Absent means automatic: each session advertises whatever tools OpenCode passes the
   provider, minus the ones Vibe already has natively (`bash`, `shell`, `read`, `write`, `edit`, `patch`, `multiedit`,
-  `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task`). `[]` or `null` is the off switch and is
-  byte-identical to 0.1.1 — no bridge process, no hooks. A host with no JavaScript runtime for the bridge is a logged
-  disable (`hostTools.disabled`), not a failed activation.
+  `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task`). `[]` or `null` is the off switch: no bridge
+  process, no MCP server declared in a session, no host-tool hooks, nothing exposed. The AGENTS.md de-duplication, the
+  3.2.0 runtime floor and the `thought_level` lookup apply regardless, so the switch turns off the bridge, not the rest
+  of 0.2.0. A host with no JavaScript runtime for the bridge is a logged disable (`hostTools.disabled`), not a failed
+  activation.
 - The Vibe runtime is discovered independently of T3 Code: `binary`, `VIBE_ACP_PATH`, `PATH`, then the `uv` tool
   directory. `~/.t3/tools/mistral-vibe/<version>/<platform>` is no longer searched, and the README now recommends a
   separate, user-owned install (`uv tool install mistral-vibe`).
@@ -41,10 +44,16 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 
 - The project's `AGENTS.md` reached Vibe twice: OpenCode renders instruction files into the system prompt as
-  `Instructions from: <path>` blocks, and Vibe loads the same files itself. Only the blocks Vibe loads — `AGENTS.md` in
-  `VIBE_HOME`, and `AGENTS.md` at the session directory — are dropped now; an `AGENTS.md` in a parent or
-  subdirectory, `CLAUDE.md`, OpenCode's own `~/.config/opencode/AGENTS.md` and anything outside the tree still travel,
-  and a layout this build does not recognise is forwarded unchanged.
+  `Instructions from: <path>` blocks, and Vibe loads the same files itself. Only the blocks Vibe loads are dropped
+  now — `AGENTS.md` in `VIBE_HOME`, and `AGENTS.md` at the session directory — and the directory's own only when that
+  session's `session/new` or `session/load` answer reported the directory `trusted` in `_meta.workspace_trust`, because
+  an untrusted directory means Vibe read no project file at all and stripping the block would delete the project's
+  instructions rather than de-duplicate them. Any other status, a missing `_meta` and a session with no answer yet keep
+  the block. An `AGENTS.md` in a parent or subdirectory, `CLAUDE.md`, OpenCode's own `~/.config/opencode/AGENTS.md` and
+  anything outside the tree still travel, and a layout this build does not recognise is forwarded unchanged. A block
+  is removed only where the text is the header followed by exactly what that file holds now, so the date, the
+  environment and the selected agent's instructions OpenCode appends after the last file block all reach Vibe; a render
+  whose content does not match is forwarded untouched.
 - A background notification enqueued between two requests no longer disappears on a reload: the pending notification
   id set is persisted in the session row by every writer, and an id leaves it only where an accepted prompt commits it.
   A restored id is published from the second request after the reload, because the row is read while the first one is
@@ -66,6 +75,12 @@ All notable changes to this project are documented here. The format follows
   and each activation sweeps entries older than 30 minutes. A parent that is a link or belongs to another user is
   neither entered nor swept. The test suite runs inside one temp root that removes itself, including after a killed
   run.
+
+### Known limitations
+
+- A POSIX host that crashes while its bridge is listening leaves the socket file behind, under the temp directory or
+  the `/tmp` fallback. It is litter, not a conflict: the next activation binds a different random endpoint, and the
+  leftover is inert once its process is gone.
 
 ### Deferred to 0.3.0
 

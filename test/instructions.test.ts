@@ -1,52 +1,193 @@
 // OpenCode's instruction files reach Vibe twice unless one copy is removed: OpenCode
 // renders them into the system prompt, and Vibe loads the same AGENTS.md files itself
-// (ARCHITECTURE §3.2). Only the files Vibe loads are dropped, and a shape this build
-// does not recognise is forwarded unchanged.
+// (ARCHITECTURE §3.2). Only the files Vibe loads are dropped, and only where the text
+// is exactly the file's own content, so nothing OpenCode appends after the last file
+// block can be lost. A shape this build does not recognise is forwarded unchanged.
 
 import { describe, expect, test } from "bun:test"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { instructionSources, stripLoadedInstructions } from "../src/model/instructions.ts"
 import { transcript } from "../src/model/prompt.ts"
 
-const CWD = join(tmpdir(), "vibe-project", "app")
-const SOURCES = {
-  cwd: CWD,
-  vibeHome: join(tmpdir(), "vibe-home"),
-  opencodeConfig: join(tmpdir(), "xdg", "opencode"),
+// Real files in the run's temp root (`test/lib/temp-root.ts` redirects `tmpdir()`):
+// the strip compares against what is on disk now, so there is nothing to fake.
+const ROOT = mkdtempSync(join(tmpdir(), "vibe-instructions-"))
+const CWD = join(ROOT, "app")
+const VIBE_HOME = join(ROOT, "vibe-home")
+const OPENCODE = join(ROOT, "xdg", "opencode")
+// The session directory is trusted here, because that is the only status under which
+// Vibe reads `<cwd>/AGENTS.md` itself (ARCHITECTURE §3.2).
+const SOURCES = { cwd: CWD, vibeHome: VIBE_HOME, opencodeConfig: OPENCODE, projectTrusted: true }
+const UNTRUSTED = { ...SOURCES, projectTrusted: false }
+
+/** Writes a file the strip may read, creating its directory. */
+function write(path: string, content: string): void {
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, content, "utf8")
 }
 
 function block(path: string, content: string): string {
   return `Instructions from: ${path}\n${content}`
 }
 
-/** What OpenCode's renderer produces: blocks joined with a blank line. */
-function system(...blocks: string[]): string {
-  return ["You are OpenCode, an agent.", ...blocks].join("\n\n")
+/** What OpenCode's `Instructions.join` produces: the parts, joined with a blank line. */
+function system(...parts: string[]): string {
+  return parts.join("\n\n")
+}
+
+// The shape OpenCode 2.4.2 renders, in order (`session/context.ts:211-224`): the global
+// instruction file, then the project's, then the date, the environment and — last, with
+// no header of its own — the selected agent's instructions.
+const DATE = "Today's date: 2026-12-01."
+const ENVIRONMENT =
+  "Here is some useful information about the environment you are running in:\n" +
+  "<env>\n" +
+  `  Working directory: ${CWD}\n` +
+  "  Platform: win32\n" +
+  "</env>"
+const AGENT = "You are the oracle agent. Follow these instructions while you are the oracle agent:\n\nNEVER EDIT FILES."
+
+/** The project block exactly as OpenCode renders it from the file on disk. */
+function projectBlock(): string {
+  return block(join(CWD, "AGENTS.md"), "PROJECT RULES")
 }
 
 describe("instruction de-duplication", () => {
-  test("the project AGENTS.md is dropped and everything else is kept byte for byte", () => {
+  test("the project AGENTS.md is dropped and the date, environment and agent text after it survive", () => {
+    write(join(OPENCODE, "AGENTS.md"), "GLOBAL RULES")
+    write(join(CWD, "AGENTS.md"), "PROJECT RULES")
     const text = system(
-      block(join(CWD, "AGENTS.md"), "PROJECT RULES"),
-      block(join(tmpdir(), "notes", "CLAUDE.md"), "CLAUDE RULES"),
-      block(join(SOURCES.opencodeConfig, "AGENTS.md"), "OPENCODE GLOBAL"),
-      block(join(tmpdir(), "shared", "AGENTS.md"), "ELSEWHERE"),
+      block(join(OPENCODE, "AGENTS.md"), "GLOBAL RULES"),
+      projectBlock(),
+      DATE,
+      ENVIRONMENT,
+      AGENT,
     )
     const stripped = stripLoadedInstructions(text, SOURCES)
+    // Exactly the input minus the one block and its joining blank line: every byte
+    // OpenCode appended after the last file block is still there.
+    expect(stripped).toBe(system(block(join(OPENCODE, "AGENTS.md"), "GLOBAL RULES"), DATE, ENVIRONMENT, AGENT))
     expect(stripped).not.toContain("PROJECT RULES")
-    // Anthropic-style CLAUDE.md, OpenCode's own config home and a file outside the
-    // tree are never loaded by Vibe, so they stay.
-    expect(stripped).toContain("CLAUDE RULES")
-    expect(stripped).toContain("OPENCODE GLOBAL")
-    expect(stripped).toContain("ELSEWHERE")
-    expect(stripped.startsWith("You are OpenCode, an agent.")).toBe(true)
+    expect(stripped).toContain(AGENT)
+  })
+
+  test("a block whose text is not the file's content now is forwarded unchanged", () => {
+    write(join(CWD, "AGENTS.md"), "CURRENT CONTENT")
+    // A stale render: the file changed between the render and this request.
+    const text = system(block(join(CWD, "AGENTS.md"), "STALE CONTENT"), DATE, ENVIRONMENT, AGENT)
+    expect(stripLoadedInstructions(text, SOURCES)).toBe(text)
+  })
+
+  test("the project block goes only when Vibe reported the directory trusted", () => {
+    write(join(CWD, "AGENTS.md"), "PROJECT RULES")
+    const text = system(projectBlock(), DATE, AGENT)
+    expect(stripLoadedInstructions(text, SOURCES)).toBe(system(DATE, AGENT))
+    // Every other answer — `untrusted`, `session`, a status this build does not know, or
+    // no answer at all — keeps the block: Vibe then never read the file, so the copy
+    // OpenCode rendered is the only copy (ARCHITECTURE §3.2). A duplicate costs tokens; a
+    // wrong drop loses the project's instructions, which is the failure Task 9 measured.
+    expect(stripLoadedInstructions(text, UNTRUSTED)).toBe(text)
+  })
+
+  test("the user doc is dropped whatever the directory's trust says", () => {
+    // `load_user_doc` reads `<VIBE_HOME>/AGENTS.md` whenever the `user` source is on
+    // (vibe/core/config/harness_files/_harness_manager.py:274-282), and `vibe-acp`
+    // initialises that manager with `("user", "project")` (vibe/acp/entrypoint.py:124).
+    // Trust gates the project layer, never the user doc.
+    write(join(VIBE_HOME, "AGENTS.md"), "USER DOC")
+    const text = system(block(join(VIBE_HOME, "AGENTS.md"), "USER DOC"), DATE)
+    expect(stripLoadedInstructions(text, UNTRUSTED)).toBe(DATE)
+  })
+
+  test("an unreadable file is forwarded unchanged", () => {
+    // The file is gone between OpenCode's render and this request, so there is nothing
+    // to compare the block against.
+    rmSync(join(CWD, "AGENTS.md"), { force: true })
+    const text = system(projectBlock(), DATE, AGENT)
+    expect(stripLoadedInstructions(text, SOURCES)).toBe(text)
+  })
+
+  test("content with blank lines and a line starting `Instructions from: ` is one block", () => {
+    // The project file itself quotes the header format after a blank line. The block's
+    // extent comes from the file's own content, so the quote cannot cut it short.
+    const content = [
+      "Line one",
+      "",
+      `Instructions from: ${join(CWD, "AGENTS.md")}`,
+      "more text",
+      "",
+      "after a blank line",
+    ].join("\n")
+    write(join(CWD, "AGENTS.md"), content)
+    expect(
+      stripLoadedInstructions(system(block(join(CWD, "AGENTS.md"), content), DATE, AGENT), SOURCES),
+    ).toBe(system(DATE, AGENT))
+
+    // The same quoted header inside a block that is kept deletes nothing after it: the
+    // text there does not equal that file's content.
+    write(join(CWD, "other", "AGENTS.md"), content)
+    const kept = block(join(CWD, "other", "AGENTS.md"), `first line\n\nInstructions from: ${join(CWD, "AGENTS.md")}\nAFTER-THE-QUOTE`)
+    expect(stripLoadedInstructions(system(kept, DATE, AGENT), SOURCES)).toBe(system(kept, DATE, AGENT))
+  })
+
+  test("a block that reaches the end of the text takes its joining blank line with it", () => {
+    write(join(CWD, "AGENTS.md"), "PROJECT RULES")
+    expect(stripLoadedInstructions(system(DATE, projectBlock()), SOURCES)).toBe(DATE)
+    // Nothing but the block: no text is left to forward, so the caller drops the message.
+    expect(stripLoadedInstructions(projectBlock(), SOURCES)).toBe("")
   })
 
   test("the user doc is dropped: the one AGENTS.md Vibe reads outside the tree", () => {
-    const text = system(block(join(SOURCES.vibeHome, "AGENTS.md"), "USER DOC"))
-    expect(stripLoadedInstructions(text, SOURCES)).toBe("You are OpenCode, an agent.")
+    write(join(VIBE_HOME, "AGENTS.md"), "USER DOC")
+    expect(stripLoadedInstructions(system(block(join(VIBE_HOME, "AGENTS.md"), "USER DOC")), SOURCES)).toBe("")
+    // Configured as an instruction file, the project's own file is dropped as well.
+    write(join(CWD, "AGENTS.md"), "PROJECT RULES")
+    expect(stripLoadedInstructions(system(projectBlock(), DATE, AGENT), SOURCES)).toBe(system(DATE, AGENT))
+  })
+
+  test("a CRLF file is dropped whether the render kept its endings or normalised them", () => {
+    // OpenCode reads the file and joins it verbatim, but a runtime in the middle may
+    // normalise line endings. Both describe the same instructions, so either matches;
+    // the span removed is the one that was actually in the text.
+    const crlf = "PROJECT RULES\r\nSECOND LINE\r\n"
+    write(join(CWD, "AGENTS.md"), crlf)
+    expect(stripLoadedInstructions(system(block(join(CWD, "AGENTS.md"), crlf), DATE, AGENT), SOURCES)).toBe(
+      system(DATE, AGENT),
+    )
+    const lf = "PROJECT RULES\nSECOND LINE\n"
+    expect(stripLoadedInstructions(system(block(join(CWD, "AGENTS.md"), lf), DATE, AGENT), SOURCES)).toBe(
+      system(DATE, AGENT),
+    )
+    // A line ending is not whitespace to be skipped: every other difference is a
+    // mismatch, and a mismatch is forwarded.
+    const other = "PROJECT RULES\r\nSECOND LINE # changed\r\n"
+    expect(stripLoadedInstructions(system(block(join(CWD, "AGENTS.md"), other), DATE, AGENT), SOURCES)).toBe(
+      system(block(join(CWD, "AGENTS.md"), other), DATE, AGENT),
+    )
+  })
+
+  test("a file without a trailing newline matches the block without one", () => {
+    write(join(CWD, "AGENTS.md"), "PROJECT RULES")
+    expect(stripLoadedInstructions(system(projectBlock(), DATE), SOURCES)).toBe(DATE)
+    // A render carrying one extra newline still starts with exactly the file's content, so
+    // the block goes; that newline is text after the block, and it stays.
+    expect(stripLoadedInstructions(system(block(join(CWD, "AGENTS.md"), "PROJECT RULES\n"), DATE), SOURCES)).toBe(
+      `\n${DATE}`,
+    )
+    // A file whose own content ends with that newline renders the same text, and the
+    // trailing block case removes it with the block.
+    write(join(CWD, "AGENTS.md"), "PROJECT RULES\n")
+    expect(stripLoadedInstructions(system(DATE, block(join(CWD, "AGENTS.md"), "PROJECT RULES\n")), SOURCES)).toBe(DATE)
+  })
+
+  test("an empty instruction file is dropped with its header", () => {
+    write(join(CWD, "AGENTS.md"), "")
+    expect(stripLoadedInstructions(system(block(join(CWD, "AGENTS.md"), ""), DATE, AGENT), SOURCES)).toBe(
+      system(DATE, AGENT),
+    )
   })
 
   test("an ancestor's AGENTS.md is kept, because Vibe reads one only when it is trusted", () => {
@@ -54,28 +195,26 @@ describe("instruction de-duplication", () => {
     // (_harness_manager.py:335-351): a parent file is read only when an explicitly trusted
     // ancestor exists in Vibe's own trust store, which this plugin cannot see. Forwarding a
     // duplicate costs tokens; dropping a file Vibe never read changes behaviour.
-    const text = system(
-      block(join(CWD, "AGENTS.md"), "PROJECT RULES"),
-      block(join(tmpdir(), "vibe-project", "AGENTS.md"), "ABOVE CWD"),
-    )
-    const stripped = stripLoadedInstructions(text, SOURCES)
-    expect(stripped).not.toContain("PROJECT RULES")
-    expect(stripped).toContain("ABOVE CWD")
+    write(join(CWD, "AGENTS.md"), "PROJECT RULES")
+    write(join(ROOT, "AGENTS.md"), "ABOVE CWD")
+    const text = system(projectBlock(), block(join(ROOT, "AGENTS.md"), "ABOVE CWD"), DATE)
+    expect(stripLoadedInstructions(text, SOURCES)).toBe(system(block(join(ROOT, "AGENTS.md"), "ABOVE CWD"), DATE))
   })
 
   test("a subdirectory AGENTS.md is kept, because Vibe injects those on a read, not at start", () => {
-    const text = system(block(join(CWD, "packages", "api", "AGENTS.md"), "NESTED"))
+    const nested = join(CWD, "packages", "api", "AGENTS.md")
+    write(nested, "NESTED")
+    const text = system(block(nested, "NESTED"), DATE)
     expect(stripLoadedInstructions(text, SOURCES)).toBe(text)
   })
 
   test("another AGENTS.md under VIBE_HOME is kept: only the home's own file is the user doc", () => {
-    const text = system(
-      block(join(SOURCES.vibeHome, "skills", "AGENTS.md"), "VIBE SKILLS"),
-      block(join(SOURCES.vibeHome, "AGENTS.md"), "USER DOC"),
-    )
+    const skills = join(VIBE_HOME, "skills", "AGENTS.md")
+    write(skills, "VIBE SKILLS")
+    write(join(VIBE_HOME, "AGENTS.md"), "USER DOC")
+    const text = system(block(skills, "VIBE SKILLS"), block(join(VIBE_HOME, "AGENTS.md"), "USER DOC"))
     const stripped = stripLoadedInstructions(text, SOURCES)
-    expect(stripped).not.toContain("USER DOC")
-    expect(stripped).toContain("VIBE SKILLS")
+    expect(stripped).toBe(block(skills, "VIBE SKILLS"))
   })
 
   test("a prompt with no header, or a header that is not an absolute path, is unchanged", () => {
@@ -88,50 +227,10 @@ describe("instruction de-duplication", () => {
     expect(stripLoadedInstructions(empty, SOURCES)).toBe(empty)
   })
 
-  test("a header-shaped line inside a kept block is content, not a header", () => {
-    // A `CLAUDE.md` may quote this very format. The line only starts a block at line 0
-    // or after a blank line, so the project block below is dropped and the quoted one
-    // is kept with every line that follows it.
-    const quoted = block(join(tmpdir(), "notes", "CLAUDE.md"), [
-      "When you write instruction files, use this shape:",
-      `Instructions from: ${join(CWD, "AGENTS.md")}`,
-      "FOLLOWED-BY-TEXT",
-    ].join("\n"))
-    const text = system(block(join(CWD, "AGENTS.md"), "PROJECT RULES"), quoted)
-    const stripped = stripLoadedInstructions(text, SOURCES)
-    expect(stripped).not.toContain("PROJECT RULES")
-    expect(stripped).toContain("When you write instruction files, use this shape:")
-    // The quoted header itself is kept, because it is not where a block starts…
-    expect(stripped).toContain(`Instructions from: ${join(CWD, "AGENTS.md")}`)
-    // …so the line after it is not eaten.
-    expect(stripped).toContain("FOLLOWED-BY-TEXT")
-  })
-
-  test("a header-shaped line after a blank line still cuts, and the text behind it goes too", () => {
-    // The accepted cost of ruling 3. A header counts at line 0 or directly after an empty
-    // line, because that is the only shape OpenCode writes — which also means a kept block
-    // that quotes the format after a blank line cannot be told apart from a real block. The
-    // text after the quoted header is dropped with it. Both directions are wrong for
-    // somebody, and dropping instructions the model would have read is the side this
-    // chooses, once, here, so a later reader does not "fix" the range arithmetic.
-    const quoted = block(join(tmpdir(), "notes", "CLAUDE.md"), [
-      "When you write instruction files, use this shape:",
-      "",
-      `Instructions from: ${join(CWD, "AGENTS.md")}`,
-      "AFTER-THE-QUOTE",
-    ].join("\n"))
-    const text = system(quoted, block(join(tmpdir(), "shared", "AGENTS.md"), "NEIGHBOUR"))
-    const stripped = stripLoadedInstructions(text, SOURCES)
-    expect(stripped.startsWith("You are OpenCode, an agent.")).toBe(true)
-    expect(stripped).toContain("When you write instruction files, use this shape:")
-    expect(stripped).not.toContain("AFTER-THE-QUOTE")
-    expect(stripped).toContain("NEIGHBOUR")
-  })
-
   test("a system message that strips to nothing is not forwarded at all", () => {
-    // Nothing but the block, so the strip leaves no text to forward.
+    write(join(CWD, "AGENTS.md"), "PROJECT RULES")
     const prompt: LanguageModelV3Prompt = [
-      { role: "system", content: block(join(CWD, "AGENTS.md"), "PROJECT RULES") },
+      { role: "system", content: projectBlock() },
       { role: "user", content: [{ type: "text", text: "hello" }] },
     ]
     const rendered = transcript(prompt, SOURCES)
@@ -163,9 +262,9 @@ describe("instruction de-duplication", () => {
   })
 
   test("without sources nothing is stripped, so the 0.1.1 render is unchanged", () => {
-    const text = system(block(join(CWD, "AGENTS.md"), "PROJECT RULES"))
+    write(join(CWD, "AGENTS.md"), "PROJECT RULES")
     const prompt: LanguageModelV3Prompt = [
-      { role: "system", content: text },
+      { role: "system", content: system(projectBlock(), DATE) },
       { role: "user", content: [{ type: "text", text: "hello" }] },
     ]
     expect(transcript(prompt).seed).toContain("PROJECT RULES")
@@ -178,9 +277,11 @@ describe("instruction de-duplication", () => {
     // plugin spawns the child in. Compared unexpanded, the user doc would be forwarded a
     // second time — the fail-safe direction, at the cost of saying everything twice.
     const tilde = instructionSources({ VIBE_HOME: "~/.vibe-other" }, CWD)!
+    write(join(tilde.vibeHome, "AGENTS.md"), "USER DOC")
     expect(tilde.vibeHome).toBe(resolve(homedir(), ".vibe-other"))
     expect(stripLoadedInstructions(block(join(tilde.vibeHome, "AGENTS.md"), "USER DOC"), tilde)).toBe("")
     const relative = instructionSources({ VIBE_HOME: "local-vibe" }, CWD)!
+    write(join(relative.vibeHome, "AGENTS.md"), "USER DOC")
     expect(relative.vibeHome).toBe(resolve(CWD, "local-vibe"))
     expect(stripLoadedInstructions(block(join(relative.vibeHome, "AGENTS.md"), "USER DOC"), relative)).toBe("")
     // A bare `~` is the home itself, and an empty value is unset, as Vibe reads it.
@@ -195,6 +296,7 @@ describe("instruction de-duplication", () => {
       cwd: CWD,
       vibeHome: custom,
       opencodeConfig: join("C:/xdg", "opencode"),
+      projectTrusted: false,
     })
     // No cwd is no session to compare against: nothing is stripped.
     expect(instructionSources({}, undefined)).toBeUndefined()
@@ -203,6 +305,15 @@ describe("instruction de-duplication", () => {
       cwd: CWD,
       vibeHome: join(homedir(), ".vibe"),
       opencodeConfig: join(homedir(), ".config", "opencode"),
+      projectTrusted: false,
     })
+    // Only Vibe's own `trusted` loads the project layer: `session` (an in-memory decision
+    // for this run) and `untrusted` do not reach this comparison, and an answer that never
+    // came is not evidence either. The conservative side is keeping the block.
+    expect(instructionSources({}, CWD, "trusted")!.projectTrusted).toBe(true)
+    for (const status of ["session", "untrusted"] as const) {
+      expect(instructionSources({}, CWD, status)!.projectTrusted).toBe(false)
+    }
+    expect(instructionSources({}, CWD, undefined)!.projectTrusted).toBe(false)
   })
 })

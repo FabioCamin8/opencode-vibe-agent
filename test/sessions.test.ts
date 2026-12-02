@@ -7,7 +7,7 @@
 
 import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { mkdtempSync, readFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { AGENT_HEADER, KIND_HEADER, ROUTE_HEADER, SESSION_HEADER, STORAGE_SESSION } from "../src/config.ts"
@@ -15,6 +15,7 @@ import { NOTICE, followUp, transcript } from "../src/model/prompt.ts"
 import { VibeLanguageModel } from "../src/model/language-model.ts"
 import { running } from "../src/runtime/process.ts"
 import { register, retire } from "../src/runtime/router.ts"
+import { workspaceTrust } from "../src/acp/client.ts"
 import {
   MemoryStorage,
   alive,
@@ -243,6 +244,31 @@ describe("delivery accounting", () => {
   })
 })
 
+/**
+ * One turn whose system message is OpenCode's render of the session directory's own
+ * `AGENTS.md`, and the text Vibe actually received. The file is written before the turn,
+ * because a block is matched against what the file holds now, and `trust` scripts what the
+ * runtime answers about that directory.
+ */
+async function driveProjectBlock(trust?: string): Promise<string> {
+  const h = harness({ ...(trust === undefined ? {} : { trust }), turns: [[{ text: "a" }]] })
+  await h.ready()
+  const agents = join(h.cwd, "AGENTS.md")
+  writeFileSync(agents, "UNIQUE-PROJECT-MARKER", "utf8")
+  await driveTurn(h.sessions, {
+    prompt: [
+      { role: "system", content: `Instructions from: ${agents}
+UNIQUE-PROJECT-MARKER
+
+DATE-MARKER` },
+      { role: "user", content: [{ type: "text", text: "one" }] },
+    ],
+  })
+  const sent = h.prompts()[0]!
+  await h.dispose()
+  return sent
+}
+
 describe("A6 persistence", () => {
   test("a later turn delivers only the input it adds to the same Vibe session", async () => {
     const h = harness({ turns: [[{ text: "first" }], [{ text: "second" }]] })
@@ -278,12 +304,17 @@ describe("A6 persistence", () => {
   })
 
   test("Vibe receives one copy of the project instructions, not two", async () => {
-    const h = harness({ turns: [[{ text: "a" }]] })
+    // Trusted, so Vibe reads `<cwd>/AGENTS.md` itself and OpenCode's render is the copy
+    // that has to go (vibe/core/config/harness_files/_harness_manager.py:140-153).
+    const h = harness({ trust: "trusted", turns: [[{ text: "a" }]] })
     await h.ready()
     // Inside the session directory the harness reports as `directory`, which is what
     // `instructionSources` compares against: `join(tmpdir(), "…")` would be a sibling of
-    // the harness cwd, so nothing would be stripped and the test would prove nothing.
+    // the harness cwd, so nothing would be stripped and the test would prove nothing. The
+    // block is dropped only where it is exactly the file's own content, so the file is
+    // written before the prompt is built.
     const agents = join(h.cwd, "AGENTS.md")
+    writeFileSync(agents, "UNIQUE-PROJECT-MARKER", "utf8")
     const system = `You are OpenCode.\n\nInstructions from: ${agents}\nUNIQUE-PROJECT-MARKER${
       `\n\nInstructions from: ${join(h.dir, "AGENTS.md")}\nUNIQUE-ABOVE-MARKER`
     }${`\n\nInstructions from: ${join(tmpdir(), "shared", "CLAUDE.md")}\nUNIQUE-CLAUDE-MARKER`}`
@@ -300,6 +331,49 @@ describe("A6 persistence", () => {
     expect(sent).toContain("UNIQUE-ABOVE-MARKER")
     // The CLAUDE.md is not, so it stays.
     expect(sent).toContain("UNIQUE-CLAUDE-MARKER")
+    await h.dispose()
+  })
+
+  test("an untrusted directory keeps OpenCode's copy, because Vibe never loaded its own", async () => {
+    // Task 9's loss: with the directory untrusted Vibe loads no `<cwd>/AGENTS.md`, so
+    // stripping OpenCode's block erased the project's instructions from the only copy
+    // that reached the model. Doubt goes to the model (§2.4).
+    for (const trust of ["untrusted", "session"]) {
+      const sent = await driveProjectBlock(trust)
+      expect(sent).toContain("UNIQUE-PROJECT-MARKER")
+      expect(sent).toContain("DATE-MARKER")
+    }
+  })
+
+  test("a runtime that reports no workspace trust at all keeps the copy too", async () => {
+    expect(await driveProjectBlock()).toContain("UNIQUE-PROJECT-MARKER")
+  })
+
+  test("the latest answer decides: a session/load that says untrusted replaces the new's trusted", async () => {
+    // The cancel has to hang, or the child survives it and nothing reopens. The reopen
+    // answers `untrusted` where the new said `trusted`, and the entry follows the newest
+    // answer — the status a seed is rendered under (§3.2). A load is never followed by a
+    // seed, so the note is what this asserts; the strip itself is covered above.
+    const h = harness(
+      {
+        onCancel: "hang",
+        trust: "trusted",
+        load: { trust: "untrusted" },
+        turns: [[{ text: "partial" }, { afterMs: 60_000 }], [{ text: "recovered" }]],
+      },
+      { cancelSettleMs: 200 },
+    )
+    await h.ready()
+    const abort = new AbortController()
+    const first = h.settle({ prompt: userPrompt("one"), signal: abort.signal })
+    await waitFor(() => (h.entries("recv").some((step) => step.method === "session/prompt") ? true : undefined))
+    abort.abort()
+    await first
+    const second = await h.settle({ prompt: conversation("one", "two") })
+    expect(second.error).toBeUndefined()
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    const statuses = h.events.filter((entry) => entry.event === "session.trust").map((entry) => entry.data?.status)
+    expect(statuses).toEqual(["trusted", "untrusted"])
     await h.dispose()
   })
 
@@ -618,6 +692,36 @@ describe("A10 child exit", () => {
     expect(h.prompts()).toHaveLength(2)
     expect(h.prompts()[1]).toContain("two")
     await h.dispose()
+  })
+})
+
+describe("workspace trust from the wire", () => {
+  // What `session/new` and `session/load` answers carry (vibe/acp/agent.py:1840-1851). The
+  // parser is where a status the plugin does not understand stops: it answers `undefined`,
+  // and the instruction strip then keeps the block (§3.2).
+  test("the status is read from either answer, and anything malformed is no answer", () => {
+    expect(workspaceTrust({ sessionId: "s", _meta: { workspace_trust: { status: "trusted", details: null } } })).toBe(
+      "trusted",
+    )
+    expect(workspaceTrust({ sessionId: "s", _meta: { workspace_trust: { status: "untrusted" } } })).toBe("untrusted")
+    expect(workspaceTrust({ sessionId: "s", _meta: { workspace_trust: { status: "session" } } })).toBe("session")
+    // No `_meta`, no bag, a bag that is not an object, a status that is not a string, and
+    // a word Vibe does not report: none of these is Vibe saying `trusted`.
+    for (const response of [
+      { sessionId: "s" },
+      { sessionId: "s", _meta: null },
+      { sessionId: "s", _meta: "trusted" },
+      { sessionId: "s", _meta: {} },
+      { sessionId: "s", _meta: { workspace_trust: null } },
+      { sessionId: "s", _meta: { workspace_trust: "trusted" } },
+      { sessionId: "s", _meta: { workspace_trust: { status: 1 } } },
+      { sessionId: "s", _meta: { workspace_trust: { status: "TRUSTED" } } },
+      { sessionId: "s", _meta: { workspace_trust: { status: "trusted " } } },
+      { sessionId: "s", _meta: { workspace_trust: { status: "" } } },
+      { sessionId: "s", _meta: { workspace_trust: {} } },
+    ]) {
+      expect(workspaceTrust(response)).toBeUndefined()
+    }
   })
 })
 

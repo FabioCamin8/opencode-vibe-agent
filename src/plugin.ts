@@ -39,7 +39,6 @@ import {
 import {
   Sessions,
   type DirectorySource,
-  type PendingPermission,
   type SessionStore,
 } from "./acp/sessions.ts"
 import type { BridgeOptions } from "./acp/bridge.ts"
@@ -122,7 +121,6 @@ export default Plugin.define({
         decision,
         decision.mode === "off" ? undefined : bridgeBinaryOption(options.bridgeBinary, env),
         fileURLToPath(new URL("./bridge.mjs", import.meta.url)),
-        generation,
       )
       if (wiring.disabled !== undefined) console.error(wiring.disabled)
       const bridge = wiring.bridge
@@ -142,16 +140,12 @@ export default Plugin.define({
           ctx.permission.assert(input as unknown as Parameters<typeof ctx.permission.assert>[0]),
         ...(hostTools === undefined ? {} : { hostTools }),
         ...(bridge === undefined ? {} : { bridge }),
-        // The pending-permission surface, used only to reject an unattended ask
-        // for a bridged tool as soon as it is published.
+        // The permission surface, used only to reject the one request an unattended ask
+        // for a bridged tool published, as soon as it is published.
         ...(bridge === undefined
           ? {}
           : {
               permissionWatch: {
-                list: async (sessionID: string) =>
-                  (await Effect.runPromise(
-                    ctx.permission.list({ sessionID } as unknown as Parameters<typeof ctx.permission.list>[0]),
-                  )) as ReadonlyArray<PendingPermission>,
                 reply: async (sessionID: string, requestID: string, decision: "reject", message?: string) => {
                   await Effect.runPromise(
                     ctx.permission.reply({
@@ -165,9 +159,17 @@ export default Plugin.define({
               },
             }),
       })
-      // The bridge listener binds before anything is registered, so an
-      // activation that cannot serve its host tools fails loudly here.
-      if (bridge !== undefined) yield* Effect.promise(() => sessions.ready())
+      // The listener binds before anything is registered. A bridge that cannot bind is a
+      // logged disable, exactly like a missing JavaScript runtime (§2.4): the provider
+      // keeps serving, and no session declares a server nothing is listening on.
+      let hostBridge = bridge !== undefined
+      if (bridge !== undefined) {
+        const failure = yield* Effect.promise(() => sessions.ready())
+        if (failure !== undefined) {
+          console.error(`[vibe-agent] hostTools.disabled ${failure}`)
+          hostBridge = false
+        }
+      }
       register(generation, sessions)
       // Registered here, before anything else can fail: an activation that dies
       // during the rest of setup must not leave its runtime in the router.
@@ -238,20 +240,35 @@ export default Plugin.define({
       // With the bridge up, a `permission.asked` for one of our bridged calls is
       // unattended by definition (a Vibe-hosted session has no OpenCode UI), so
       // it is rejected as soon as it is published and the park fails with the
-      // diagnostic (ARCHITECTURE §4.6). With the bridge off — the option off, or
-      // no runtime — nothing subscribes and no ask is ever touched.
-      if (bridge !== undefined) {
+      // diagnostic (ARCHITECTURE §4.6). With the bridge off — the option off, no
+      // runtime, or a listener that could not bind — nothing subscribes and no
+      // ask is ever touched.
+      if (hostBridge) {
         yield* Effect.forkScoped(
           ctx.event
             .subscribe({ types: ["permission.asked"] })
             .pipe(
               Stream.runForEach((event) =>
                 Effect.promise(async () => {
+                  // The request's own id and the tool call it belongs to: the plugin rejects
+                  // exactly that request, and only when the call is a park it injected.
                   const data = (event as {
-                    data?: { sessionID?: string; action?: string; resources?: ReadonlyArray<string> }
+                    data?: {
+                      id?: string
+                      sessionID?: string
+                      action?: string
+                      resources?: ReadonlyArray<string>
+                      source?: { id?: string }
+                    }
                   }).data
-                  if (!data?.sessionID || typeof data.action !== "string") return
-                  await sessions.permissionAsked({ sessionID: data.sessionID, action: data.action, resources: data.resources })
+                  if (data?.sessionID === undefined || data.action === undefined) return
+                  await sessions.permissionAsked({
+                    sessionID: data.sessionID,
+                    action: data.action,
+                    resources: data.resources,
+                    requestID: data.id,
+                    toolCallId: data.source?.id,
+                  })
                 }),
               ),
               Effect.catchCause(() => Effect.void),
@@ -473,15 +490,17 @@ function argsOption(value: unknown): string[] | undefined {
  * disable. An explicit `bridgeBinary` that is not an existing file still throws,
  * before this is called — that is a configuration error, not a missing dependency.
  *
- * The generation token travels in the bridge's argv, never in env: Vibe's descriptor
- * cache keys on argv but not on env values, so an env-carried token could attach a
- * stale spawn to a new generation.
+ * The generation decides the endpoint name, which is random and carries no secret;
+ * that name travels in the bridge's argv, so Vibe's descriptor cache — which keys on
+ * argv and not on env values — always spawns a fresh process instead of attaching a
+ * stale one to a new generation. The token that authenticates a session's pipe is
+ * derived from that same generation inside `Bridge` and travels only in the entry's
+ * environment, where it is not public.
  */
 export function wireBridge(
   decision: HostToolsDecision,
   binary: string | undefined,
   script: string,
-  token: string,
 ): { readonly bridge?: BridgeOptions; readonly disabled?: string } {
   if (decision.mode === "off") return {}
   if (binary === undefined) {
@@ -491,7 +510,7 @@ export function wireBridge(
         "set the plugin option `bridgeBinary` to node, or put `node` on PATH",
     }
   }
-  return { bridge: { binary, script, token } }
+  return { bridge: { binary, script } }
 }
 
 /**

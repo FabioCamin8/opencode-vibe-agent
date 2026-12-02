@@ -374,25 +374,27 @@ describe("the host-tool wiring", () => {
   const SCRIPT = "C:/plugin/src/bridge.mjs"
 
   test("a default-on option with no runtime disables the bridge and logs it", () => {
-    const wiring = wireBridge({ mode: "default" }, undefined, SCRIPT, "gen-1")
+    const wiring = wireBridge({ mode: "default" }, undefined, SCRIPT)
     expect(wiring.bridge).toBeUndefined()
     expect(wiring.disabled).toContain("hostTools.disabled")
   })
 
-  test("the default attaches the bridge with the generation token", () => {
-    const wiring = wireBridge({ mode: "default" }, "C:/node/node.exe", SCRIPT, "gen-1")
+  test("the default attaches the bridge with its runtime and script, and no secret in the options", () => {
+    const wiring = wireBridge({ mode: "default" }, "C:/node/node.exe", SCRIPT)
     expect(wiring.disabled).toBeUndefined()
-    expect(wiring.bridge).toEqual({ binary: "C:/node/node.exe", script: SCRIPT, token: "gen-1" })
+    // The generation's secret and the endpoint name are the bridge's own: they are never
+    // an option, so nothing can be handed a token that outlives the process that made it.
+    expect(wiring.bridge).toEqual({ binary: "C:/node/node.exe", script: SCRIPT })
   })
 
   test("off attaches nothing even when a runtime exists", () => {
-    const wiring = wireBridge({ mode: "off" }, "C:/node/node.exe", SCRIPT, "gen-1")
+    const wiring = wireBridge({ mode: "off" }, "C:/node/node.exe", SCRIPT)
     expect(wiring.bridge).toBeUndefined()
     expect(wiring.disabled).toBeUndefined()
   })
 
   test("an explicit allowlist with no runtime is also only a disable", () => {
-    const wiring = wireBridge({ mode: "allow", tools: ["todowrite"] }, undefined, SCRIPT, "gen-1")
+    const wiring = wireBridge({ mode: "allow", tools: ["todowrite"] }, undefined, SCRIPT)
     expect(wiring.bridge).toBeUndefined()
     expect(wiring.disabled).toContain("hostTools.disabled")
   })

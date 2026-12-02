@@ -7,11 +7,16 @@
 // provider-owned tools already removed. Those tools keep their real native names
 // and schemas, so Vibe's model calls them like any other tool. A `tools/call` is
 // NEVER answered here: it is parked and sent to the plugin over a local pipe
-// (argv `--socket`, authenticated by the generation token in argv `--token`, never
-// in env), which makes OpenCode execute the real native tool canonically and sends
-// the correlated result back. Denials and refusals come back as an MCP *result*
-// with `isError: true` — never a JSON-RPC error, which Vibe would flatten into an
-// indistinguishable `mcp_transport_failed` and drop the text.
+// (argv `--socket`), which makes OpenCode execute the real native tool canonically
+// and sends the correlated result back. Denials and refusals come back as an MCP
+// *result* with `isError: true` — never a JSON-RPC error, which Vibe would flatten
+// into an indistinguishable `mcp_transport_failed` and drop the text.
+//
+// The pipeline is authenticated by the token in `VIBE_AGENT_BRIDGE_TOKEN`, put
+// there by the descriptor's `env`: it is HMAC-SHA256 of this session's id under a
+// secret only the plugin holds, so the plugin binds the connection to that one
+// session and closes it on any other. It is never in argv, which process listings
+// show, and the pipe name is random and carries no secret at all.
 //
 // Frames on the plugin pipe are newline-delimited JSON:
 //   bridge -> plugin: { kind: "hello", token, session, pid }
@@ -23,7 +28,7 @@
 //                     (only an explicit `ok: true` is a success: a frame that omits
 //                      `ok`, or carries it as a non-boolean, is answered as a refusal)
 //
-// Usage: node bridge.mjs --socket=<pipe> --token=<generation> --session=<opencodeSessionID>
+// Usage: VIBE_AGENT_BRIDGE_TOKEN=<token> node bridge.mjs --socket=<pipe> --session=<opencodeSessionID>
 
 import fs from "node:fs"
 import net from "node:net"
@@ -38,7 +43,7 @@ function arg(name) {
 }
 
 const SOCKET = arg("socket")
-const TOKEN = arg("token")
+const TOKEN = process.env.VIBE_AGENT_BRIDGE_TOKEN
 const SESSION = arg("session")
 
 // The identity this server reports is the package it ships in: a release bump is the

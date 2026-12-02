@@ -17,6 +17,8 @@ import { tmpdir } from "node:os"
 
 import { join } from "node:path"
 
+import { createInterface } from "node:readline"
+
 import { locateNode } from "../src/runtime/locate.ts"
 
 import { BRIDGE_SCRIPT, waitFor } from "./lib/harness.ts"
@@ -48,24 +50,23 @@ const spawnBridge = async () => {
   let plugin: Socket | undefined
   const server: Server = createServer((socket: Socket) => {
     plugin = socket
-    let buffer = ""
-    socket.setEncoding("utf8")
-    socket.on("data", (chunk) => {
-      buffer += chunk
-      let index
-      while ((index = buffer.indexOf("\n")) >= 0) {
-        const line = buffer.slice(0, index).trim()
-        buffer = buffer.slice(index + 1)
-        if (line.length > 0) frames.push(line)
-      }
+    // One frame per line, as the plugin reads them; `readline` keeps the splitting out of
+    // this test, which is about what crosses the pipe, not how a buffer is cut.
+    const reader = createInterface({ input: socket })
+    reader.on("line", (line) => {
+      const frame = line.trim()
+      if (frame.length > 0) frames.push(frame)
     })
   })
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject)
     server.listen(socketPath, resolve)
   })
-  const child = spawn(node!, [BRIDGE_SCRIPT, `--socket=${socketPath}`, "--token=tok", "--session=session-1"], {
+  // The token arrives in the environment of the MCP server entry, never in argv, which
+  // a process listing would show.
+  const child = spawn(node!, [BRIDGE_SCRIPT, `--socket=${socketPath}`, "--session=session-1"], {
     stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, VIBE_AGENT_BRIDGE_TOKEN: "tok" },
   })
   let stdout = ""
   child.stdout!.setEncoding("utf8")

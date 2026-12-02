@@ -27,7 +27,11 @@
 //                                      // every prompt as `user_message_chunk` before it
 //                                      // runs anything, and only a silent fake can model
 //                                      // the window where no acceptance evidence exists
-//     "load": { "error": "…", "replay": [ step, ... ], "usageAfterReply": true },
+//     "trust": "trusted",              // `_meta.workspace_trust.status` on session/new and
+//                                      // session/load (`"session"`, `"untrusted"`, …);
+//                                      // absent leaves `_meta` off entirely
+//     "load": { "error": "…", "replay": [ step, ... ], "usageAfterReply": true,
+//               "trust": "untrusted" },  // the load's own status, when it differs
 //     "turns": [[ step, ... ], ...]   // one step list per session/prompt, in order
 //   }
 //
@@ -297,11 +301,20 @@ interface Script {
   /** One `PromptResponse.usage` per prompt, in order; overrides `usage`. */
   readonly usages?: ReadonlyArray<Record<string, number> | null>
   readonly stallInitializeMs?: number
+  /**
+   * `_meta.workspace_trust.status` on `session/new`, and on `session/load` unless that
+   * names its own: what Vibe says about the session directory's trust, which decides
+   * whether it loads `<cwd>/AGENTS.md` itself (vibe/acp/agent.py:1840-1851). Absent
+   * sends no `_meta` at all, as a runtime that reports nothing.
+   */
+  readonly trust?: string
   readonly load?: {
     readonly error?: string
     readonly replay?: ReadonlyArray<Step>
     /** Send the cumulative counters after the reply instead of before it. */
     readonly usageAfterReply?: boolean
+    /** The load's own trust status, when it differs from `trust`. */
+    readonly trust?: string
   }
   /** Answer a mode write with an error, as a runtime that refuses it does. */
   readonly rejectMode?: boolean
@@ -447,6 +460,15 @@ async function waitForFile(path: string, capMs: number): Promise<boolean> {
     if (Date.now() >= until) return false
     await delay(5)
   }
+}
+
+/**
+ * The `_meta` a `session/new` or `session/load` reply carries: Vibe reports the
+ * directory's trust there (`workspace_trust`), and nothing at all when the script
+ * names no status — which is how a runtime that reports nothing is modelled.
+ */
+function trustMeta(status: string | undefined): Record<string, unknown> {
+  return status === undefined ? {} : { _meta: { workspace_trust: { status, details: null } } }
 }
 
 /** The `configOptions` Vibe advertises: model, thinking and the session mode. */
@@ -795,7 +817,7 @@ async function handle(line: string): Promise<void> {
       // A new session starts on Vibe's own default mode, not on this provider's.
       currentMode = "accept-edits"
       update({ sessionUpdate: "usage_update", used: 0, size: 200_000, _meta: { promptTokens: 0, completionTokens: 0 } }, sessionId)
-      send({ id, result: { sessionId, configOptions: configOptions() } })
+      send({ id, result: { sessionId, configOptions: configOptions(), ...trustMeta(script.trust) } })
       return
     }
     case "session/load": {
@@ -836,7 +858,7 @@ async function handle(line: string): Promise<void> {
           )
         }
       }
-      send({ id, result: { configOptions: configOptions() } })
+      send({ id, result: { configOptions: configOptions(), ...trustMeta(script.load?.trust ?? script.trust) } })
       if (script.load?.usageAfterReply === true) usage()
       return
     }

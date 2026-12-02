@@ -312,9 +312,40 @@ export class AcpClient {
   }
 }
 
+/**
+ * The trust statuses Vibe 3.2.0 reports for a session directory
+ * (vibe/core/trusted_folders.py:33-36). A status outside this set is not one of them and
+ * is read as no answer.
+ */
+export type WorkspaceTrust = "trusted" | "session" | "untrusted"
+
+/** ACP's `_meta` bag as this plugin reads it: Vibe reports the directory's trust there. */
+interface SessionMeta {
+  readonly workspace_trust?: { readonly status?: unknown }
+}
+
 export interface SessionResponse {
   readonly sessionId: string
   readonly configOptions?: ReadonlyArray<ConfigOption> | null
+  /** ACP's extension bag, unvalidated: `workspaceTrust` is what makes it speak (§3.2). */
+  readonly _meta?: unknown
+}
+
+/**
+ * `_meta.workspace_trust.status` from a `session/new` or `session/load` answer, when it is
+ * one of the three Vibe reports, or `undefined` (ARCHITECTURE §3.2). Vibe builds the project
+ * layer from a `trusted` cwd alone, so this is the only evidence the plugin can have that
+ * Vibe read `<cwd>/AGENTS.md` itself; anything else — another status, a malformed bag, no
+ * `_meta` at all — is not evidence, and the caller keeps the block.
+ */
+export function workspaceTrust(response: SessionResponse): WorkspaceTrust | undefined {
+  // SAFETY: `_meta` is an untyped extension bag. A value that is not an object carries no
+  // `workspace_trust`, and a property read on a primitive answers `undefined` rather than
+  // throwing, so the narrow shape below is a claim about names alone — `status` stays
+  // `unknown` and is narrowed by the comparison.
+  const meta = response._meta as SessionMeta | null | undefined
+  const status = meta?.workspace_trust?.status
+  return status === "trusted" || status === "session" || status === "untrusted" ? status : undefined
 }
 
 export interface SetConfigResponse {

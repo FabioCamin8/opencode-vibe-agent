@@ -1,6 +1,6 @@
 // Find the installed `vibe-acp`. Never downloads anything (ARCHITECTURE §3).
 //
-// Order: option → VIBE_ACP_PATH → PATH → uv tool dir. Everything is injectable so
+// Order: option → VIBE_ACP_PATH → PATH → uv's directories. Everything is injectable so
 // tests stay on the local filesystem.
 //
 // The explicit option and `VIBE_ACP_PATH` are the operator's own choice. The
@@ -59,13 +59,37 @@ function fromPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | u
   return undefined
 }
 
+/**
+ * uv's executable directory, in uv's own order (`reference/storage.md`): `UV_TOOL_BIN_DIR`
+ * replaces the chain when it is set, and otherwise it is `XDG_BIN_HOME`,
+ * `$XDG_DATA_HOME/../bin`, then `~/.local/bin`.
+ */
+function uvExecutableDirectories(home: string, env: NodeJS.ProcessEnv): string[] {
+  const candidates = env.UV_TOOL_BIN_DIR
+    ? [env.UV_TOOL_BIN_DIR]
+    : [
+        env.XDG_BIN_HOME,
+        env.XDG_DATA_HOME ? join(env.XDG_DATA_HOME, "..", "bin") : undefined,
+        join(home, ".local", "bin"),
+      ]
+  return candidates.filter((value): value is string => typeof value === "string" && value.length > 0)
+}
+
+/**
+ * One tool's own `bin` (POSIX) or `Scripts` (Windows), inside the environment uv creates for
+ * it — never the tool's root, which holds no executable. Only a `UV_TOOL_DIR` that is set
+ * names one: the default lives under uv's data directory, and its executables are already in
+ * the executable directory above.
+ */
+function uvToolBin(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | undefined {
+  if (!env.UV_TOOL_DIR) return undefined
+  return join(env.UV_TOOL_DIR, "mistral-vibe", platform === "win32" ? "Scripts" : "bin")
+}
+
 function fromUv(home: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | undefined {
   const names = platform === "win32" ? [EXE, "vibe-acp"] : ["vibe-acp"]
-  const directories = [
-    join(home, ".local", "bin"),
-    env.UV_TOOL_BIN_DIR,
-    env.UV_TOOL_DIR ? join(env.UV_TOOL_DIR, "mistral-vibe") : undefined,
-  ].filter((value): value is string => typeof value === "string" && value.length > 0)
+  const toolBin = uvToolBin(env, platform)
+  const directories = [...uvExecutableDirectories(home, env), ...(toolBin === undefined ? [] : [toolBin])]
   for (const directory of directories) {
     if (!isAbsolute(directory)) continue
     for (const name of names) {

@@ -4,7 +4,6 @@
 // Everything is deterministic: the fake agent answers from its script, the
 // permission assertion is a fake Effect, and no model or network is involved.
 
-import { randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -18,7 +17,6 @@ import { Effect } from "effect"
 import {
   Sessions,
   type DirectorySource,
-  type PendingPermission,
   type PermissionWatch,
   type RunInput,
   type SessionStore,
@@ -159,6 +157,8 @@ export interface HarnessOptions {
   readonly hostTools?: readonly string[]
   /** The runtime that runs the bridge script; defaults to this process's own. */
   readonly bridgeBinary?: string
+  /** A fixed endpoint name, so a test can occupy the path first. Absent means random. */
+  readonly bridgeName?: string
   /** The host's pending-permission surface, for the unattended-ask path. */
   readonly permissionWatch?: PermissionWatch
 }
@@ -177,8 +177,8 @@ export interface Harness {
   prompts(): string[]
   /** The environment the child received, for the named variables only. */
   childEnv(): Record<string, string | null>
-  /** Binds the bridge listener, when the harness has one. */
-  ready(): Promise<void>
+  /** Binds the bridge listener, when the harness has one, and reports a failed bind. */
+  ready(): Promise<string | undefined>
   /** Opens a script `gate` step: the marker the fake holds on. */
   open(gate: string): void
   drive(options: DriveOptions): Promise<LanguageModelV3StreamPart[]>
@@ -211,17 +211,11 @@ export interface LiveTurn {
   readonly done: Promise<Settled>
 }
 
-/** A pending-permission surface a test controls, as `ctx.permission` would be. */
+/** A permission surface a test controls, as `ctx.permission` would be. */
 export class MemoryPermissionWatch implements PermissionWatch {
-  readonly pending: PendingPermission[] = []
   readonly replies: Array<{ sessionID: string; requestID: string; decision: string; message?: string }> = []
-  async list(sessionID: string): Promise<ReadonlyArray<PendingPermission>> {
-    return this.pending.filter((request) => request.sessionID === sessionID)
-  }
   async reply(sessionID: string, requestID: string, decision: "reject", message?: string): Promise<void> {
     this.replies.push({ sessionID, requestID, decision, ...(message === undefined ? {} : { message }) })
-    const index = this.pending.findIndex((request) => request.id === requestID)
-    if (index >= 0) this.pending.splice(index, 1)
   }
 }
 
@@ -261,7 +255,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
           bridge: {
             binary: options.bridgeBinary ?? process.execPath,
             script: BRIDGE_SCRIPT,
-            token: randomUUID(),
+            ...(options.bridgeName === undefined ? {} : { name: options.bridgeName }),
           },
         }),
     ...(options.permissionWatch === undefined ? {} : { permissionWatch: options.permissionWatch }),

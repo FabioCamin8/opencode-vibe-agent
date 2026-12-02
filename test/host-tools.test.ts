@@ -12,6 +12,8 @@ import { describe, expect, test } from "bun:test"
 
 import { realpathSync } from "node:fs"
 
+import { createServer } from "node:net"
+
 import { tmpdir } from "node:os"
 
 import { join } from "node:path"
@@ -34,6 +36,7 @@ import {
   STORAGE_SESSION,
   TOOL_STEERS,
 } from "../src/config.ts"
+import { bridgeEndpoint } from "../src/acp/bridge.ts"
 import { bridgeBinaryOption } from "../src/plugin.ts"
 
 import { VibeLanguageModel } from "../src/model/language-model.ts"
@@ -225,6 +228,12 @@ interface ServerEntry {
   readonly name?: string
   readonly command?: string
   readonly args?: string[]
+  readonly env?: ReadonlyArray<{ readonly name?: string; readonly value?: string }>
+}
+
+/** The token the descriptor for one session carries, and nothing else may. */
+function bridgeToken(entry: ServerEntry | undefined): string | undefined {
+  return entry?.env?.find((variable) => variable.name === "VIBE_AGENT_BRIDGE_TOKEN")?.value
 }
 
 /** The MCP result the fake logged for the bridged call, if any. */
@@ -350,7 +359,7 @@ describe("hostTools off ([] or null) is byte-identical to 0.1.1", () => {
 })
 
 describe("the bridge attach", () => {
-  test("hostTools on declares the private server on session/new and session/load, with the token in argv", async () => {
+  test("hostTools on declares the private server with the token in env and the session in argv", async () => {
     const storage = new MemoryStorage()
     const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: ["subagent"], storage })
     await h.ready()
@@ -363,16 +372,22 @@ describe("the bridge attach", () => {
     expect(String(servers![0]!.command)).toBe(process.execPath)
     const args = servers![0]!.args ?? []
     expect(args[0]).toContain("bridge.mjs")
-    expect(args.some((arg) => arg.startsWith("--token="))).toBe(true)
     expect(args.some((arg) => arg.startsWith("--socket="))).toBe(true)
     expect(args.some((arg) => arg.startsWith("--session=session-1"))).toBe(true)
+    // The token is a secret: it travels in the entry's environment, which a process
+    // listing does not show, and never in argv.
+    const token = bridgeToken(servers![0])
+    expect(token).toMatch(/^[0-9a-f]{64}$/)
+    expect(args.some((arg) => arg.startsWith("--token="))).toBe(false)
+    expect(args.join(" ")).not.toContain(token!)
     // Vibe spawned it and was offered exactly the allowlisted tool, real name.
     await waitFor(() => (h.entries("mcp-tools").length > 0 ? true : undefined))
     expect(h.entries("mcp-spawn")).toHaveLength(1)
     expect(h.entries("mcp-tools")[0]!.tools).toEqual(["subagent"])
     await h.dispose()
 
-    // A reload declares the same server on session/load.
+    // A reload declares the same server on session/load — with a token of that
+    // generation, so a descriptor cached from the old one cannot authenticate.
     const revived = harness({ turns: [[{ text: "b" }]] }, { hostTools: ["subagent"], storage })
     await revived.ready()
     await revived.drive({ prompt: conversation("one", "two") })
@@ -381,8 +396,48 @@ describe("the bridge attach", () => {
     const loadedServers = loaded?.mcpServers as ServerEntry[] | undefined
     expect(loadedServers).toHaveLength(1)
     expect(loadedServers![0]!.name).toBe(BRIDGE_SERVER)
-    expect((loadedServers![0]!.args ?? []).some((arg) => arg.startsWith("--token="))).toBe(true)
+    expect(bridgeToken(loadedServers![0])).toMatch(/^[0-9a-f]{64}$/)
+    expect(bridgeToken(loadedServers![0])).not.toBe(token)
+    expect((loadedServers![0]!.args ?? []).some((arg) => arg.startsWith("--token="))).toBe(false)
     await revived.dispose()
+  })
+
+  test("a listener that cannot bind is a logged disable, and the turn still runs", async () => {
+    // The endpoint is occupied by another listener, which is what a second OpenCode or a
+    // stale host would do. The bridge is a capability, not a precondition (§2.4): the
+    // reason is reported for the plugin to log, no session declares the server, and the
+    // provider keeps serving ordinary requests.
+    const name = "taken"
+    const path = bridgeEndpoint(process.platform, tmpdir(), name).path
+    const occupying = createServer(() => {})
+    // Settled either way: a listener that cannot take this path would leave the test
+    // hanging instead of failing on what it measured.
+    const bound = await new Promise<Error | undefined>((resolve) => {
+      occupying.once("error", resolve)
+      occupying.listen(path, () => resolve(undefined))
+    })
+    expect(bound).toBeUndefined()
+    try {
+      const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: ["subagent"], bridgeName: name })
+      const reason = await h.ready()
+      expect(reason).toBeDefined()
+      expect(reason).toContain("could not listen")
+      expect(reason).toContain(path)
+      const parts = await h.drive({ prompt: userPrompt("one") })
+      // Not one descriptor reached a session, so Vibe cannot call anything and no park can
+      // arrive: the declared servers across every `session/new` and `session/load` are empty.
+      const declared = h.entries("recv").flatMap((entry) => entry.mcpServers ?? [])
+      expect(declared).toEqual([])
+      expect(h.entries("mcp-spawn")).toHaveLength(0)
+      expect(h.entries("mcp-tools")).toHaveLength(0)
+      // The request itself is unaffected: the model answered and the stream ended normally.
+      expect(text(parts)).toContain("a")
+      expect(finish(parts)?.finishReason.unified).toBe("stop")
+      expect(h.prompts()).toHaveLength(1)
+      await h.dispose()
+    } finally {
+      await new Promise<void>((resolve) => occupying.close(() => resolve()))
+    }
   })
 
   test("the bridge advertises what the request carried, minus Vibe's native equivalents", async () => {
@@ -685,10 +740,15 @@ describe("a parked bridged call", () => {
     await h.ready()
     try {
       const turn1 = h.driveLive({ prompt: userPrompt("plan it"), tools: PASSED })
-      await parked(turn1)
-      // The park is matched by session and injected state, never by action: a tool whose
-      // native action differs from its name would otherwise wait out Vibe's MCP cap.
-      await h.sessions.permissionAsked({ sessionID: "session-1", action: "edit" })
+      const toolCallId = await parked(turn1)
+      // The park is matched by the call the ask names, never by action: a tool whose native
+      // action differs from its name would otherwise wait out Vibe's MCP cap.
+      await h.sessions.permissionAsked({
+        sessionID: "session-1",
+        action: "edit",
+        requestID: "per_1",
+        toolCallId,
+      })
       const diagnostic = await abandonedWith(h, "unattended permission ask")
       expect(diagnostic).toContain("todowrite")
       // The ask's own action is what the diagnostic reports and suggests a policy for.
@@ -721,8 +781,13 @@ describe("a parked bridged call", () => {
     await h.ready()
     try {
       const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
-      await parked(turn1)
-      await h.sessions.permissionAsked({ sessionID: "session-1", action: "subagent" })
+      const toolCallId = await parked(turn1)
+      await h.sessions.permissionAsked({
+        sessionID: "session-1",
+        action: "subagent",
+        requestID: "per_1",
+        toolCallId,
+      })
       // No agent named: the resource falls back to the one OpenCode uses for a plain child.
       expect(await abandonedWith(h, "unattended permission ask")).toContain('resource:"general"')
       expect(h.sessions.parkCount).toBe(0)
@@ -853,9 +918,8 @@ describe("a parked bridged call", () => {
     await h.dispose()
   })
 
-  test("an unattended policy ask is rejected as published and fails the park with the diagnostic", async () => {
+  test("the ask its own call raised is rejected as published and fails the park with the diagnostic", async () => {
     const watch = new MemoryPermissionWatch()
-    watch.pending.push({ id: "per_1", sessionID: "session-1", action: "subagent", resources: ["general"] })
     const h = harness({ turns: [DELEGATE_TURN] }, {
       hostTools: ["subagent"],
       permissionWatch: watch,
@@ -863,29 +927,74 @@ describe("a parked bridged call", () => {
     })
     await h.ready()
     const turn1 = h.driveLive({ prompt: userPrompt("go") })
-    await parked(turn1)
-    // The native tool's assert published a pending ask; it is unattended.
-    await h.sessions.permissionAsked({ sessionID: "session-1", action: "subagent", resources: ["general"] })
+    const toolCallId = await parked(turn1)
+    // The native tool's assert published a pending ask for the call the park injected; a
+    // Vibe-hosted session has nobody to answer it.
+    await h.sessions.permissionAsked({
+      sessionID: "session-1",
+      action: "subagent",
+      resources: ["general"],
+      requestID: "per_1",
+      toolCallId,
+    })
     const diagnostic = await abandonedWith(h, "unattended permission ask")
     expect(diagnostic).toContain("subagent")
     expect(diagnostic).toContain('action:"subagent"')
     expect(diagnostic).toContain('resource:"general"')
     expect(diagnostic).toContain('effect:"allow"')
     expect(diagnostic).toContain("run the subagent call from OpenCode directly")
-    // The pending request was rejected, not left for a human.
+    // The reason is the closed step and Vibe's fixed MCP bound, not a missing UI:
+    // §4.1 relays Vibe's own asks to OpenCode's prompt in this same session.
+    expect(diagnostic).toContain("60 s")
+    expect(diagnostic).not.toContain("no OpenCode UI")
+    // Exactly that request was rejected, and the park failed closed.
     expect(watch.replies).toHaveLength(1)
-    expect(watch.replies[0]!.decision).toBe("reject")
-    expect(watch.replies[0]!.requestID).toBe("per_1")
-    expect(watch.pending).toHaveLength(0)
+    expect(watch.replies[0]).toMatchObject({ sessionID: "session-1", requestID: "per_1", decision: "reject" })
+    expect(h.sessions.parkCount).toBe(0)
     await turn1.done
-    // Asks that are not a bridged tool of a served session are never touched.
-    watch.pending.push({ id: "per_2", sessionID: "session-1", action: "edit", resources: ["a.txt"] })
-    watch.pending.push({ id: "per_3", sessionID: "session-other", action: "subagent", resources: ["general"] })
-    await h.sessions.permissionAsked({ sessionID: "session-1", action: "edit", resources: ["a.txt"] })
-    await h.sessions.permissionAsked({ sessionID: "session-other", action: "subagent", resources: ["general"] })
+    // An ask for another session, or for another tool of the same one, is never touched.
+    await h.sessions.permissionAsked({
+      sessionID: "session-1",
+      action: "edit",
+      resources: ["a.txt"],
+      requestID: "per_2",
+      toolCallId: "call-somebody-else",
+    })
+    await h.sessions.permissionAsked({
+      sessionID: "session-other",
+      action: "subagent",
+      resources: ["general"],
+      requestID: "per_3",
+      toolCallId,
+    })
     expect(watch.replies).toHaveLength(1)
-    expect(watch.pending.map((request) => request.id)).toEqual(["per_2", "per_3"])
     await h.dispose()
+  })
+
+  test("an ask that names another call, or none, leaves the park alone", async () => {
+    const { h, turn1, toolCallId } = await parkedTurn()
+    try {
+      // Another tool of the same session asks for the same action while the park waits: the
+      // request is the user's to answer, and rejecting it by action alone would swallow it
+      // and abandon a park nobody asked about.
+      await h.sessions.permissionAsked({
+        sessionID: "session-1",
+        action: "subagent",
+        requestID: "per_other",
+        toolCallId: "call-of-another-tool",
+      })
+      expect(h.sessions.parkCount).toBe(1)
+      // A payload naming no call at all is not evidence about this one either.
+      await h.sessions.permissionAsked({ sessionID: "session-1", action: "subagent", requestID: "per_bare" })
+      expect(h.sessions.parkCount).toBe(1)
+      expect(h.events.some((entry) => entry.event === "park.abandoned")).toBe(false)
+      // The park is still live: its own continuation resolves it normally.
+      await h.settle({ prompt: continuation("delegate this", toolCallId, { type: "text", value: "done" }) })
+      await turn1.done
+      expect(h.events.some((entry) => entry.event === "park.abandoned")).toBe(false)
+    } finally {
+      await h.dispose()
+    }
   })
 
   test("parks are bound to their own session", async () => {

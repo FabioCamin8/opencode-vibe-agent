@@ -70,19 +70,20 @@ restart. The provider appears as **Vibe Agent** (`vibe-agent`).
 | --- | --- | --- |
 | `binary` | absolute path | The `vibe-acp` executable. Must be an absolute path to an existing file; anything else is treated as no runtime found. |
 | `args` | string array | Extra arguments for `vibe-acp`. |
-| `hostTools` | string array, or `null` | On by default, and by default it exposes whatever tools OpenCode passes the provider, minus the ones Vibe already has (`bash`, `shell`, `read`, `write`, `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task`). An explicit array is an allowlist by name; `[]` or `null` turns the bridge off, byte-identically to 0.1.1. See below. |
+| `hostTools` | string array, or `null` | On by default, and by default it exposes whatever tools OpenCode passes the provider, minus the ones Vibe already has (`bash`, `shell`, `read`, `write`, `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task`). An explicit array is an allowlist by name. `[]` or `null` turns off the bridge and only the bridge: no bridge process, no MCP server, no host-tool hooks. The AGENTS.md de-dup, the 3.2.0 floor and the `thought_level` lookup apply either way. See below. |
 | `bridgeBinary` | absolute path | The JavaScript runtime that runs the private host-tool bridge. Must be an absolute path to an existing file — anything else fails activation. Defaults to `node` on `PATH`; with no runtime at all the bridge is disabled with a `hostTools.disabled` log line and everything else keeps working. |
 
 When `binary` is unset the plugin looks, in order, at `VIBE_ACP_PATH`, the absolute entries of `PATH`, and the `uv`
-tool directory: `~/.local/bin`, then `UV_TOOL_BIN_DIR`, then `UV_TOOL_DIR/mistral-vibe`. Another application's private
-runtime directory is never searched — a managed copy is that application's to upgrade, and this plugin needs a runtime
-it can trust to be current. The `binary` option still points at a managed copy. A candidate is accepted only when it is
-an absolute path to an existing file and `realpath` resolves it to one; a relative `PATH` entry is skipped, so nothing
-resolves against the current working directory. That is the whole check: the executable is followed to its target and
-no ownership, mode or provenance test is made, and a `PATH` entry is trusted the way any CLI trusts it. The resolved
-path and the version it reports are logged once per activation
-(`[vibe-agent] runtime.resolved … v3.2.0`). When nothing is found — or the runtime reports a version below 3.2.0 —
-activation still succeeds, with exactly one placeholder model (`vibe-agent/vibe-not-installed` or
+tool directory: `UV_TOOL_BIN_DIR` when it is set, else `XDG_BIN_HOME`, then `$XDG_DATA_HOME/../bin`, then
+`~/.local/bin`; and, when `UV_TOOL_DIR` is set, the tool's own environment at `UV_TOOL_DIR/mistral-vibe/bin`
+(`Scripts` on Windows). Another application's private runtime directory is never searched — a managed copy is that
+application's to upgrade, and this plugin needs a runtime it can trust to be current. The `binary` option still points
+at a managed copy. A candidate is accepted only when it is an absolute path to an existing file and `realpath`
+resolves it to one; a relative `PATH` entry is skipped, so nothing resolves against the current working directory. That
+is the whole check: the executable is followed to its target and no ownership, mode or provenance test is made, and a
+`PATH` entry is trusted the way any CLI trusts it. The resolved path and the version it reports are logged once per
+activation (`[vibe-agent] runtime.resolved … v3.2.0`). When nothing is found — or the runtime reports a version below
+3.2.0 — activation still succeeds, with exactly one placeholder model (`vibe-agent/vibe-not-installed` or
 `vibe-agent/vibe-outdated`) whose reply is the command that fixes it, and the TUI shows the same sentence at startup.
 A user with no usable runtime can still select that model and read the fix.
 
@@ -102,11 +103,16 @@ OpenCode's skill folders. `subagent` is advertised with one saying its child run
 arrives as a new message only after the turn ends, so the model must not wait or poll for it, including with its own
 wait tool, but finish its remaining steps and end the turn.
 A request that passes no `subagent` leaves the session with no delegation tool at all, which is said once as
-`tools.no-delegation`. Because a Vibe-hosted session has no OpenCode prompt attached, a policy `ask` for a bridged tool
-is rejected immediately with a diagnostic that names the tool and the OpenCode permission rule to allow (for example
+`tools.no-delegation`. A policy `ask` is not a usable way to approve a bridged tool: the ask is raised while the host
+executes a call the plugin already parked, so it lands on a step whose stream has ended, and the parked MCP call has
+Vibe's fixed 60 s bound as its only clock — nothing could wait for a person, and a late answer would leave a tool that
+ran for a caller already gone. The pending request is therefore rejected immediately with a diagnostic that names the
+tool and the OpenCode permission rule to allow (for example
 `{ "permissions": [{ "action": "subagent", "resource": "general", "effect": "allow" }] }`), or the call can be run
-from OpenCode directly. Denials come back as tool errors, never as silent failures. `[]` or `null` restores exactly
-the 0.1.1 behaviour: no bridge process, no hooks, no exposed tools.
+from OpenCode directly. Denials come back as tool errors, never as silent failures. `[]` or `null` turns off the
+bridge and only the bridge: no bridge process, no MCP server declared in a session, no host-tool hooks, nothing
+exposed. Everything else 0.2.0 changed still holds — the AGENTS.md de-duplication, the 3.2.0 runtime floor with its
+placeholder model, and the `thought_level` reasoning-level lookup.
 
 ### The startup notice
 
@@ -135,8 +141,9 @@ cd opencode-vibe-agent && bun install
 
 ## Sign in (once)
 
-1. Install the official runtime so `vibe-acp` exists: `uv tool install mistral-vibe`, which installs into
-   `~/.local/bin` (on `PATH`, and the last automatic search root). `uv tool upgrade mistral-vibe` updates it.
+1. Install the official runtime so `vibe-acp` exists: `uv tool install mistral-vibe`, which links it into uv's
+   executable directory — `~/.local/bin` by default, on `PATH` and one of the automatic search roots.
+   `uv tool upgrade mistral-vibe` updates it.
 2. Sign in with Vibe's own setup flow, on the account that holds the Vibe subscription:
 
    ```sh
