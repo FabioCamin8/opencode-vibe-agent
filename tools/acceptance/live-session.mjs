@@ -452,7 +452,10 @@ async function main() {
     XDG_STATE_HOME: WIN(path.join(xdg, "state")),
     TMP: WIN(path.join(runDir, "tmp")),
     TEMP: WIN(path.join(runDir, "tmp")),
-    OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+    // Project config stays off so a workspace's own opencode.json cannot change the run, except
+    // for the instructions leg: the same switch also turns off OpenCode's project AGENTS.md
+    // discovery, and that file is what the leg measures.
+    ...(args.instructions ? {} : { OPENCODE_DISABLE_PROJECT_CONFIG: "1" }),
     OPENCODE_PASSWORD: password,
     VIBE_HOME: vibeHome,
     VIBE_AGENT_DEBUG: "1",
