@@ -570,6 +570,7 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   start.
 - A Vibe process started in advance, so a new session or a subagent child does not wait for it on its first message.
 - `subagent_wait`: waiting for a child inside one tool call.
+- Host tool calls that legitimately run longer than Vibe's fixed 60 s MCP cap.
 - Delivering a message typed during a bridged call into the running turn.
 - Per-session tool toggles, if Vibe adds a switch for them.
 - An OpenCode-native mode in which Vibe's own built-in tools are off.
