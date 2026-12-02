@@ -86,6 +86,9 @@ All notable changes to this project are documented here. The format follows
   and each activation sweeps entries older than 30 minutes. A parent that is a link or belongs to another user is
   neither entered nor swept. The test suite runs inside one temp root that removes itself, including after a killed
   run.
+- The `vibe-acp --version` probe runs as an asynchronous child instead of a synchronous one, so activation and TUI
+  startup no longer freeze the host's event loop for up to its 15 s bound. The outcomes are unchanged: below 3.2.0 is
+  outdated, nothing found is missing, and an unparsed or absent banner is accepted without a version.
 
 ### Known limitations
 

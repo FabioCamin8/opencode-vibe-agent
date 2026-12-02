@@ -4,6 +4,8 @@ Mistral Vibe as an [OpenCode](https://github.com/anomalyco/opencode) V2 provider
 **`vibe-agent`**, and each of its models is the official Mistral Vibe runtime (`vibe-acp`) driven over the Agent Client
 Protocol on stdio, authenticated by your own Vibe sign-in.
 
+![An OpenCode session on a Vibe model calling bridged host tools, loading the bundled host-tools skill, and running three subagents](https://raw.githubusercontent.com/PVLPM/opencode-vibe-agent/main/docs/media/demo.gif)
+
 It is a general-purpose provider. Any OpenCode agent, subagent or plain interactive session can select a Vibe model,
 and nothing in the package depends on a particular orchestration setup. OMO Slim is one optional way to route roles onto
 it, covered [below](#using-vibe-models-with-omo-slim-optional).
