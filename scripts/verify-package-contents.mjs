@@ -16,7 +16,8 @@ const artifact = await verifyReleaseArtifact(process.argv[2] ?? "package-artifac
 
 /**
  * Every shipped file with one extension under a directory, as an archive path. The
- * runtime is the typescript sources; the skill is the markdown it loads.
+ * runtime is the typescript sources plus the plain-JavaScript bridge Vibe spawns
+ * directly; the skill is the markdown it loads.
  */
 async function shippedFiles(extension, directory, prefix) {
   const found = [];
@@ -29,7 +30,10 @@ async function shippedFiles(extension, directory, prefix) {
   return found;
 }
 
-const runtimeFiles = () => shippedFiles(".ts", path.join(root, "src"), "package/src");
+const runtimeFiles = async () => [
+  ...(await shippedFiles(".ts", path.join(root, "src"), "package/src")),
+  ...(await shippedFiles(".mjs", path.join(root, "src"), "package/src")),
+];
 const skillFiles = () => shippedFiles(".md", path.join(root, "skills"), "package/skills");
 
 const rootFiles = [
