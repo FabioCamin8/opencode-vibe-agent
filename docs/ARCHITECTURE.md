@@ -338,8 +338,11 @@ continuation request's stream becomes the sink, and the turn's real finish and i
 each request's stream is well formed on its own. With no continuation the park is bounded by the abandonment paths
 below, never by another timer.
 
-A Vibe-hosted session has no OpenCode UI attached, so a policy `ask` for a bridged tool is by definition unattended:
-the `permission.asked` event is tied to the park by the tool call it belongs to (`source.id`, which is the call the
+A policy `ask` cannot approve a bridged tool. The ask is raised while the host executes the call a park injected, on
+the step whose stream the plugin closed at the park, and the parked `tools/call` carries Vibe's fixed 60 s bound as
+its only clock — no prompt tells a person that clock is running, and the ask has no answer path that resumes a step
+that has ended. So an `ask` rule on a bridged tool is not a usable way to allow it: `allow` in policy is. The
+`permission.asked` event is tied to the park by the tool call it belongs to (`source.id`, which is the call the
 plugin injected), and that one request is rejected as published — `permission.reply` on the event's own `id`, since
 `permission.allows` is not forwarded to plugins — and the park fails with an `isError` diagnostic naming the tool and
 telling the operator to allow it in OpenCode policy (e.g.

@@ -901,6 +901,10 @@ describe("a parked bridged call", () => {
     expect(diagnostic).toContain('resource:"general"')
     expect(diagnostic).toContain('effect:"allow"')
     expect(diagnostic).toContain("run the subagent call from OpenCode directly")
+    // The reason is the closed step and Vibe's fixed MCP bound, not a missing UI:
+    // §4.1 relays Vibe's own asks to OpenCode's prompt in this same session.
+    expect(diagnostic).toContain("60 s")
+    expect(diagnostic).not.toContain("no OpenCode UI")
     // Exactly that request was rejected, and the park failed closed.
     expect(watch.replies).toHaveLength(1)
     expect(watch.replies[0]).toMatchObject({ sessionID: "session-1", requestID: "per_1", decision: "reject" })

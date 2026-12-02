@@ -101,8 +101,11 @@ each logged once per session as `tools.skipped` with the reason. `todowrite`, `q
 one leading sentence that points the model at the host's version, because those render in OpenCode's interface and read
 OpenCode's skill folders.
 A request that passes no `subagent` leaves the session with no delegation tool at all, which is said once as
-`tools.no-delegation`. Because a Vibe-hosted session has no OpenCode prompt attached, a policy `ask` for a bridged tool
-is rejected immediately with a diagnostic that names the tool and the OpenCode permission rule to allow (for example
+`tools.no-delegation`. A policy `ask` is not a usable way to approve a bridged tool: the ask is raised while the host
+executes a call the plugin already parked, so it lands on a step whose stream has ended, and the parked MCP call has
+Vibe's fixed 60 s bound as its only clock — nothing could wait for a person, and a late answer would leave a tool that
+ran for a caller already gone. The pending request is therefore rejected immediately with a diagnostic that names the
+tool and the OpenCode permission rule to allow (for example
 `{ "permissions": [{ "action": "subagent", "resource": "general", "effect": "allow" }] }`), or the call can be run
 from OpenCode directly. Denials come back as tool errors, never as silent failures. `[]` or `null` restores exactly
 the 0.1.1 behaviour: no bridge process, no hooks, no exposed tools.

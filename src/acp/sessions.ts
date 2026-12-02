@@ -142,7 +142,7 @@ export interface SessionOptions {
   readonly bridge?: BridgeOptions
   /**
    * The host's permission surface (`ctx.permission.reply`), used to reject the
-   * one request an unattended ask for a bridged tool published, as soon as it is
+   * one request an ask on a parked bridged call published, as soon as it is
    * published (ARCHITECTURE §4.6). `permission.allows` is not forwarded to
    * plugins, and the event names the request it is about, so nothing else is
    * needed to answer exactly that one.
@@ -2036,14 +2036,16 @@ export class Sessions {
   }
 
   /**
-   * A `permission.asked` event for one of our bridged calls (ARCHITECTURE §4.6). A
-   * Vibe-hosted session never has an OpenCode UI attached, so a pending ask for the
-   * native tool a park injected is by definition unattended: that request is rejected as
-   * soon as it is published and the park is failed with a diagnostic that names the tool
-   * and the policy fix. The ask is tied to the park by the call it belongs to — the host
-   * stamps the call it is executing in `source.id`, and the park knows the id it injected
-   * — so an ask for another call, even one with the same action and resources, is left
-   * alone: rejecting it would answer somebody else's prompt for them.
+   * A `permission.asked` event for one of our bridged calls (ARCHITECTURE §4.6). The
+   * ask is raised while the host executes the call a park injected, on a step whose
+   * stream the plugin closed at the park, and the parked `tools/call` carries Vibe's
+   * fixed 60 s bound as its only clock: no answer, a person's included, could resume
+   * it. That request is rejected as soon as it is published and the park is failed
+   * with a diagnostic that names the tool and the policy fix. The ask is tied to the
+   * park by the call it belongs to — the host stamps the call it is executing in
+   * `source.id`, and the park knows the id it injected — so an ask for another call,
+   * even one with the same action and resources, is left alone: rejecting it would
+   * answer somebody else's prompt for them.
    */
   async permissionAsked(data: {
     readonly sessionID: string
@@ -2081,8 +2083,10 @@ export class Sessions {
     }
     const diagnostic =
       `vibe-agent: OpenCode's policy asks for approval of the bridged tool \`${park.tool}\` ` +
-      `(action \`${data.action}\`, resources ${JSON.stringify(resources)}), but a Vibe-hosted session has no ` +
-      "OpenCode UI attached to answer it, so the pending request was rejected and nothing ran. Allow it in " +
+      `(action \`${data.action}\`, resources ${JSON.stringify(resources)}), but the ask belongs to a call ` +
+      "the plugin already parked: that step's stream ended at the park, and Vibe bounds the parked MCP " +
+      "call at a fixed 60 s, so no answer could resume it. The pending request was rejected and " +
+      "nothing ran. Allow it in " +
       `OpenCode's policy — for example {permissions:[{action:${JSON.stringify(data.action)},resource:${JSON.stringify(resources[0])},effect:"allow"}]} ` +
       `in opencode.json — or run the ${park.tool} call from OpenCode directly.`
     this.onAbandon(park, "unattended permission ask", diagnostic)
