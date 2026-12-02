@@ -73,6 +73,15 @@ All notable changes to this project are documented here. The format follows
   neither entered nor swept. The test suite runs inside one temp root that removes itself, including after a killed
   run.
 
+### Known limitations
+
+- The runtime probe runs `vibe-acp --version` synchronously with a 15 s bound, from server activation and from TUI
+  setup alike. A runtime that ignores `--version` and waits on stdin holds the host for up to that long, once per
+  activation.
+- A POSIX host that crashes while its bridge is listening leaves the socket file behind, under the temp directory or
+  the `/tmp` fallback. It is litter, not a conflict: the next activation binds a different random endpoint, and the
+  leftover is inert once its process is gone.
+
 ### Deferred to 0.3.0
 
 - The steer change: a message typed while a bridged call runs is delivered, but not folded into the running turn.
