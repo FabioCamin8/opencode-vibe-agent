@@ -8,11 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
-- Host-tool bridge: the `hostTools` plugin option (on by default in 0.2.0; `[]` or `null` is byte-identical to 0.1.1)
+- Host-tool bridge: the `hostTools` plugin option (on by default in 0.2.0; `[]` or `null` turns off only the bridge —
+  no bridge process, no MCP server, no host-tool hooks — while the rest of 0.2.0 still applies)
   exposes OpenCode native tools — whatever the host passes, minus the ones Vibe already has — inside Vibe-hosted
   sessions through a private per-session MCP server. Parked calls are executed by the native tool inside the running
-  turn, denials and refusals return as `isError` tool results, an unattended policy ask for a bridged tool is rejected
-  as published with a diagnostic naming the OpenCode permission rule to allow, and the child's later result is
+  turn, denials and refusals return as `isError` tool results, a policy ask for a bridged tool is rejected as
+  published with a diagnostic naming the OpenCode permission rule to allow, and the child's later result is
   delivered as a wake (one prompt per drained batch, committed notification ids persisted and never replayed). The
   `bridgeBinary` option selects the JavaScript runtime for the bridge (default: `node` on `PATH`); an explicit value
   must be an absolute path to an existing file and anything else fails activation.
@@ -24,9 +25,11 @@ All notable changes to this project are documented here. The format follows
 
 - `hostTools` is **on by default**. Absent means automatic: each session advertises whatever tools OpenCode passes the
   provider, minus the ones Vibe already has natively (`bash`, `read`, `write`, `edit`, `patch`, `multiedit`,
-  `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task`). `[]` or `null` is the off switch and is
-  byte-identical to 0.1.1 — no bridge process, no hooks. A host with no JavaScript runtime for the bridge is a logged
-  disable (`hostTools.disabled`), not a failed activation.
+  `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task`). `[]` or `null` is the off switch: no bridge
+  process, no MCP server declared in a session, no host-tool hooks, nothing exposed. The AGENTS.md de-duplication, the
+  3.2.0 runtime floor and the `thought_level` lookup apply regardless, so the switch turns off the bridge, not the rest
+  of 0.2.0. A host with no JavaScript runtime for the bridge is a logged disable (`hostTools.disabled`), not a failed
+  activation.
 - The Vibe runtime is discovered independently of T3 Code: `binary`, `VIBE_ACP_PATH`, `PATH`, then the `uv` tool
   directory. `~/.t3/tools/mistral-vibe/<version>/<platform>` is no longer searched, and the README now recommends a
   separate, user-owned install (`uv tool install mistral-vibe`).

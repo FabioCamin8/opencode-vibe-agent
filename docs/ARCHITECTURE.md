@@ -282,8 +282,10 @@ request in `LanguageModelV3CallOptions.tools`, in the host's order, minus the cl
 `read`, `write`, `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task` —
 because a bridged duplicate would give the model two ways to do one thing. `subagent` is an ordinary member of that
 list: OpenCode executes it, and its background child's result arrives as a wake (§3.9). An explicit array is an
-allowlist by name, `[]` and `null` are the off switch (byte-identical to 0.1.1: no bridge, no hooks), and naming a
-native duplicate fails activation. A name the host does not pass is silently inert, which is the one footgun this
+allowlist by name, and `[]` or `null` is the off switch: no bridge process, no MCP server declared in a session, no
+host-tool hooks. The AGENTS.md de-duplication (§3.2), the 3.2.0 runtime floor and the `thought_level` lookup hold
+either way, so the switch turns off the bridge, not the rest of 0.2.0. Naming a native duplicate fails activation. A
+name the host does not pass is silently inert, which is the one footgun this
 replaces the old closed-set error with: the set is no longer enumerable at activation, so a typo narrows rather than
 throws. A call for a tool the session does not advertise is refused with an `isError` result and a diagnostic, so a
 stale `tools/list` fails closed. Two descriptors are skipped rather than failing the session, each noted once per
