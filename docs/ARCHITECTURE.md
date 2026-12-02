@@ -272,7 +272,8 @@ but it is not a read-only guarantee (§4.3) and is labelled so in the README.
 
 The `hostTools` plugin option defaults to automatic: each Vibe session advertises the tools the host passed that
 request in `LanguageModelV3CallOptions.tools`, in the host's order, minus the closed `NATIVE_TOOL_NAMES` set — `bash`,
-`read`, `write`, `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task` —
+`shell`, `read`, `write`, `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`,
+`task` —
 because a bridged duplicate would give the model two ways to do one thing. `subagent` is an ordinary member of that
 list: OpenCode executes it, and its background child's result arrives as a wake (§3.9). An explicit array is an
 allowlist by name, `[]` and `null` are the off switch (byte-identical to 0.1.1: no bridge, no hooks), and naming a
@@ -283,7 +284,9 @@ stale `tools/list` fails closed. Two descriptors are skipped rather than failing
 session as `tools.skipped` with its reason: a name outside MCP's `^[A-Za-z0-9_-]{1,64}$`, and an `inputSchema` that is
 not an object schema. `todowrite`, `question` and `skill` are advertised with one leading sentence of their description
 pointing the model at the host's version, because those render in OpenCode's interface and read OpenCode's skill
-folders, so they stay bridged although Vibe has a tool by each name.
+folders, so they stay bridged although Vibe has a tool by each name; `subagent` is advertised with one saying its child
+runs in the background and its result arrives as a new message only after the turn ends, so the model must not wait or
+poll for it, including with its own wait tool, but finish its remaining steps and end the turn.
 
 With the bridge on, each session's `session/new`/`session/load` declares one private stdio MCP server
 (`opencode-host`): a small bridge script spawned *by Vibe* that parks each call over a per-generation pipe to the

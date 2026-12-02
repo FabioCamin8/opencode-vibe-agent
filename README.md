@@ -70,7 +70,7 @@ restart. The provider appears as **Vibe Agent** (`vibe-agent`).
 | --- | --- | --- |
 | `binary` | absolute path | The `vibe-acp` executable. Must be an absolute path to an existing file; anything else is treated as no runtime found. |
 | `args` | string array | Extra arguments for `vibe-acp`. |
-| `hostTools` | string array, or `null` | On by default, and by default it exposes whatever tools OpenCode passes the provider, minus the ones Vibe already has (`bash`, `read`, `write`, `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task`). An explicit array is an allowlist by name; `[]` or `null` turns the bridge off, byte-identically to 0.1.1. See below. |
+| `hostTools` | string array, or `null` | On by default, and by default it exposes whatever tools OpenCode passes the provider, minus the ones Vibe already has (`bash`, `shell`, `read`, `write`, `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task`). An explicit array is an allowlist by name; `[]` or `null` turns the bridge off, byte-identically to 0.1.1. See below. |
 | `bridgeBinary` | absolute path | The JavaScript runtime that runs the private host-tool bridge. Must be an absolute path to an existing file — anything else fails activation. Defaults to `node` on `PATH`; with no runtime at all the bridge is disabled with a `hostTools.disabled` log line and everything else keeps working. |
 
 When `binary` is unset the plugin looks, in order, at `VIBE_ACP_PATH`, the absolute entries of `PATH`, and the `uv`
@@ -98,7 +98,9 @@ it cannot be enumerated at activation, and a typo narrows instead of failing. Tw
 costing the session: a name outside MCP's `^[A-Za-z0-9_-]{1,64}$`, and an `inputSchema` that is not an object schema,
 each logged once per session as `tools.skipped` with the reason. `todowrite`, `question` and `skill` are advertised with
 one leading sentence that points the model at the host's version, because those render in OpenCode's interface and read
-OpenCode's skill folders.
+OpenCode's skill folders. `subagent` is advertised with one saying its child runs in the background and its result
+arrives as a new message only after the turn ends, so the model must not wait or poll for it, including with its own
+wait tool, but finish its remaining steps and end the turn.
 A request that passes no `subagent` leaves the session with no delegation tool at all, which is said once as
 `tools.no-delegation`. Because a Vibe-hosted session has no OpenCode prompt attached, a policy `ask` for a bridged tool
 is rejected immediately with a diagnostic that names the tool and the OpenCode permission rule to allow (for example
