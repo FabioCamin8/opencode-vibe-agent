@@ -50,7 +50,7 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   mistral-vibe` — and neither throws. Activation still succeeds: the provider publishes exactly one
   placeholder model (`vibe-agent/vibe-not-installed` or `vibe-agent/vibe-outdated`), discovery and the catalogue cache
   are skipped, and a request to that model streams that message as ordinary assistant text and finishes with `stop`, so
-  the fix reads the same in the TUI and the GUI. A TUI entrypoint (§3.10) toasts the same sentence at startup. Neither
+  the fix reads the same in the TUI and the GUI. A TUI entrypoint (§3.10) is meant to toast the same sentence at startup; in OpenCode 2.4.3 it does not. Neither
   message downloads anything. An unparsed version is logged and accepted: §2.4 fails closed for credentials and
   containment, not for a fact the runtime reports about itself.
 - One persistent ACP session per OpenCode session (`session/new`, `cwd` = the session directory).
@@ -249,6 +249,10 @@ follows it: the provider stays registered with one placeholder model, and select
 The server part has no surface for this — its Effect context carries `event` and `rpc`, no UI — which is why the notice
 is a second entrypoint rather than a log line. The GUI has none: a GUI entrypoint would be a prebuilt CommonJS
 `gui-experimental` bundle, so in the desktop app the placeholder model's reply is the notice.
+
+Status in 0.2.0: in a manual check against OpenCode 2.4.3 with an unresolvable `binary`, the placeholder model and its
+reply appeared and no toast did, in the TUI or the GUI. Until the cause is found (0.3.0), the placeholder model's
+reply is the only notice this design can rely on.
 
 ## 4. Permissions
 

@@ -17,9 +17,8 @@ All notable changes to this project are documented here. The format follows
   delivered as a wake (one prompt per drained batch, committed notification ids persisted and never replayed). The
   `bridgeBinary` option selects the JavaScript runtime for the bridge (default: `node` on `PATH`); an explicit value
   must be an absolute path to an existing file and anything else fails activation.
-- A TUI entrypoint (`exports["./tui"]`, `src/tui.ts`) that shows a missing or too-old runtime as a toast at startup.
-  The host's TUI loads a plugin's `tui` entry for any plugin that ships one, so there is nothing to configure, and the
-  server part has no surface that could say it.
+- A TUI entrypoint (`exports["./tui"]`, `src/tui.ts`) meant to show a missing or too-old runtime as a toast at
+  startup. In OpenCode 2.4.3 the toast does not appear; see Known limitations.
 
 ### Changed
 
@@ -36,8 +35,7 @@ All notable changes to this project are documented here. The format follows
 - The minimum runtime is **3.2.0**, and a missing or older runtime no longer takes activation down. The resolved path
   and version are logged once per activation; a runtime below the floor or none at all registers one placeholder model
   (`vibe-agent/vibe-not-installed` / `vibe-agent/vibe-outdated`) whose reply carries `uv tool install mistral-vibe`,
-  `uv tool upgrade mistral-vibe`, and the `binary` / `VIBE_ACP_PATH` escape hatch, and the TUI toasts the same sentence
-  at startup. An unparsed `--version` is logged and accepted.
+  `uv tool upgrade mistral-vibe`, and the `binary` / `VIBE_ACP_PATH` escape hatch. An unparsed `--version` is logged and accepted.
 - The reasoning-level selector is resolved by its ACP `thought_level` category instead of the literal `thinking` id,
   which Vibe 3.2.0 moved to that category while keeping the id (`vibe/acp/utils.py:212-224`).
 
@@ -81,6 +79,8 @@ All notable changes to this project are documented here. The format follows
 - A POSIX host that crashes while its bridge is listening leaves the socket file behind, under the temp directory or
   the `/tmp` fallback. It is litter, not a conflict: the next activation binds a different random endpoint, and the
   leftover is inert once its process is gone.
+- The startup toast for a missing or outdated runtime does not appear in OpenCode 2.4.3, in the TUI or the GUI. The
+  placeholder model's reply is the notice.
 
 ### Deferred to 0.3.0
 
@@ -94,8 +94,8 @@ All notable changes to this project are documented here. The format follows
   the advertised tool list is fixed per Vibe session.
 - An "OpenCode-native mode" that turns Vibe's own built-in tools off, so only the host's tools are reachable.
 - Generic tool calls that legitimately run longer than Vibe's fixed 60 s MCP cap.
-- The GUI toast: a GUI entrypoint is a separate prebuilt `gui-experimental` CommonJS bundle. In the GUI today the
-  placeholder model's reply is the notice, which is the part a user must not miss.
+- The startup toast, in the TUI and the GUI. A GUI entrypoint is a separate prebuilt `gui-experimental` CommonJS
+  bundle, and the TUI entrypoint that ships in 0.2.0 does not show its toast in OpenCode 2.4.3.
 
 ## [0.1.1] — 2026-11-30
 

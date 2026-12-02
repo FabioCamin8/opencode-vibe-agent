@@ -116,12 +116,13 @@ placeholder model, and the `thought_level` reasoning-level lookup.
 
 ### The startup notice
 
-The package exports a TUI entrypoint as well as the server one: `exports["./tui"]` resolves to `src/tui.ts`, and
-OpenCode's TUI loads a plugin's `tui` entry for any installed plugin that has one. There is nothing to enable and
-nothing to add to your configuration. At startup it reads the same `binary` option as the server part, runs the same
-runtime resolution, and, when the runtime is missing or below 3.2.0, shows a 20-second error toast carrying that
-message and the command that fixes it. One bounded `vibe-acp --version` spawn is the whole cost, and a usable runtime
-means no toast at all. The desktop GUI has no such entrypoint yet: there the placeholder model's reply is the notice.
+When the runtime is missing or below 3.2.0, the notice is the placeholder model's reply: pick
+`vibe-agent/vibe-not-installed` or `vibe-agent/vibe-outdated` and any message returns the explanation and the command
+that fixes it. This works the same in the TUI and the desktop GUI.
+
+The package also exports a TUI entrypoint (`exports["./tui"]`, `src/tui.ts`) meant to show the same message as a
+startup toast. In OpenCode 2.4.3 that toast does not appear, in the TUI or the GUI, so do not rely on it. Making it
+appear is planned for 0.3.0 ([Planned for 0.3.0](#planned-for-030)).
 
 ### From source
 
@@ -583,8 +584,8 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 - Delivering a message typed during a bridged call into the running turn.
 - Per-session tool toggles, if Vibe adds a switch for them.
 - An OpenCode-native mode in which Vibe's own built-in tools are off.
-- The startup notice in the GUI app, which the TUI already shows
-  ([The startup notice](#the-startup-notice)).
+- A startup toast for a missing or outdated runtime, in the TUI and the GUI app. Until then the placeholder model's
+  reply is the notice ([The startup notice](#the-startup-notice)).
 
 ### Diagnostics
 
