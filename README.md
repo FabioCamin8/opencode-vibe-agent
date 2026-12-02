@@ -35,8 +35,17 @@ policy of its own.
 
 ## Install
 
-Add the package to OpenCode's plugin list and restart OpenCode. Put it in `~/.config/opencode/opencode.json` for every
-project, or in `opencode.json` at the root of one project:
+Install it with one command, then restart OpenCode:
+
+```sh
+opencode plugin add opencode-vibe-agent
+```
+
+The command installs the package from npm and adds it to your global OpenCode configuration. To pin a release, name it:
+`opencode plugin add opencode-vibe-agent@0.2.0`.
+
+To edit the configuration by hand instead, add the package to OpenCode's plugin list. Put it in
+`~/.config/opencode/opencode.json` for every project, or in `opencode.json` at the root of one project:
 
 ```json
 {
