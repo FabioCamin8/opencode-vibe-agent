@@ -55,8 +55,9 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   containment, not for a fact the runtime reports about itself.
 - One spare `vibe-acp` is started ahead of the sessions it serves, unless the `prestart` option is `false`: at
   activation, once the runtime resolves and any catalogue refresh has finished, one child is started for the location's
-  directory and driven through `initialize`. A session adopts it instead of spawning when the cwd matches, and the next
-  spare starts behind it; a spare still initializing is awaited rather than duplicated, and one warmed for another
+  directory and driven through `initialize`. A session adopts it instead of spawning when the cwd matches, and a new
+  spare is warmed immediately behind the adoption — before the adopted child's own session is opened — so it can
+  overlap that turn's startup; a spare still initializing is awaited rather than duplicated, and one warmed for another
   directory, one that exited, and one whose handshake failed are all dropped, so the session spawns as it always did.
   Containment is unchanged and owes the spare nothing new: it is inside its job or process group before the first ACP
   byte, its `session/update`, `_session/retrying` and permission callbacks are routed through the entry that adopted it

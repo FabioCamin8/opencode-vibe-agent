@@ -105,8 +105,8 @@ the first message arrives. A session whose directory matches adopts that process
 plugin starts the next spare behind it; a session in another directory, as a worktree session usually is, adopts
 nothing. A spare that exits, or whose handshake fails, is dropped and the session spawns as it always did: the
 pre-start is a head start, never a dependency. The cost is one idle `vibe-acp` per activation — one per OpenCode
-location — for as long as the plugin runs, even when every message goes to another provider, because the process
-cannot be un-started once its first message needs it. `false` turns it off.
+location — for as long as the plugin runs, even when every message goes to another provider, because the plugin
+cannot know at activation whether any message will use Vibe. `false` turns it off.
 
 `hostTools` is on by default and exposes whatever OpenCode passes this provider on each request, minus the tools Vibe
 already has natively: bridging `bash` or `read` would only give the model two ways to do one thing. What is left is

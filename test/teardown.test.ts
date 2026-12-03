@@ -39,11 +39,15 @@ describe("the fence", () => {
   })
 
   test("dispose terminates a spare no session adopted", async () => {
-    const h = harness({ turns: [[{ text: "never" }]] })
+    // The handshake is still open when dispose arrives, which is the state a cold runtime is
+    // in for the first seconds of an activation: a child this instance holds before any
+    // session does is still its tree to end, and nothing may be waiting on it (§3.5).
+    const h = harness({ stallInitializeMs: 60_000, turns: [[{ text: "never" }]] })
     h.sessions.warm(h.cwd)
     // The spare is contained the moment it starts, so it is one owned child already.
     expect(running()).toBe(1)
     const spare = await waitFor(() => h.entries("start")[0])
+    expect(await waitFor(() => h.entries("recv").find((entry) => entry.method === "initialize"))).toBeDefined()
     await h.dispose()
 
     // Ended and confirmed: the process is gone, not merely asked to leave.

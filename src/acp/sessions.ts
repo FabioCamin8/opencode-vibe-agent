@@ -1508,7 +1508,10 @@ export class Sessions {
         onPermission: (request) => {
           const target = spare?.target
           // A spare opens no session, so an ask on one names no session of ours: it is
-          // cancelled rather than answered for some other entry.
+          // cancelled rather than answered for some other entry. The fixture never asks
+          // before adoption, so no test reaches this branch — it is here because a
+          // `session/request_permission` needs an answer, and Vibe could send one at any
+          // time, including while the spare is still initializing.
           return target === undefined ? Promise.resolve<PermissionAnswer>("cancelled") : this.permission(target, request)
         },
       })
