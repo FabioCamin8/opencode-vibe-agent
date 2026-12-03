@@ -367,11 +367,12 @@ export interface ConfigOption {
     readonly value?: string
     readonly name?: string
     /**
-     * ACP's per-value extension bag. Vibe puts a model's own thinking levels here
-     * (`thinking_levels`), so they are readable without switching to it
-     * (vibe/acp/utils.py:190-208).
+     * ACP's per-value extension bag, unvalidated: Vibe puts a model's own thinking levels
+     * here (`thinking_levels`), so they are readable without switching to it
+     * (vibe/acp/utils.py:190-208). The names are another process's input, so a reader
+     * tells a name from whatever else arrives.
      */
-    readonly _meta?: { readonly thinking_levels?: readonly string[] }
+    readonly _meta?: { readonly thinking_levels?: readonly unknown[] }
   }>
 }
 

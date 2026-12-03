@@ -286,11 +286,11 @@ function selectValues(options: readonly ConfigOption[], id: string): string[] {
 function levelsOf(options: readonly ConfigOption[], id: string): string[] | undefined {
   const entry = option(options, "model")?.options?.find((candidate) => candidate.value === id)
   const levels = entry?._meta?.thinking_levels
-  // ACP's `_meta` is an untyped bag, but `thinking_levels` is the one key Vibe puts on a
-  // model entry and `ConfigOption` declares the names it holds; anything that is not an
-  // array is a runtime that named no levels, which the caller answers by switching.
+  // ACP's `_meta` is another process's input, so an entry that is not an array is a
+  // runtime that named no levels, and a value that is not a name is dropped: a malformed
+  // bag costs its own levels, never the catalogue (§2.4).
   if (!Array.isArray(levels)) return undefined
-  return levels.filter((level: string) => level.length > 0)
+  return levels.filter((level): level is string => typeof level === "string" && level.length > 0)
 }
 
 function optionValueName(options: readonly ConfigOption[], id: string, value: string): string | undefined {

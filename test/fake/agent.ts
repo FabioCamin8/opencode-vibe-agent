@@ -283,7 +283,17 @@ interface Step {
 }
 
 interface Script {
-  readonly models?: ReadonlyArray<{ readonly id: string; readonly name?: string; readonly thinking?: string[] }>
+  /**
+   * `entryLevels` is what the model's catalogue entry carries when it differs from the
+   * selector's: `_meta` is wire data from another process, so a test can put something
+   * other than a level name there.
+   */
+  readonly models?: ReadonlyArray<{
+    readonly id: string
+    readonly name?: string
+    readonly thinking?: string[]
+    readonly entryLevels?: readonly unknown[]
+  }>
   readonly initialModels?: readonly string[]
   readonly identity?: Record<string, unknown>
   readonly account?: Record<string, unknown>
@@ -519,7 +529,9 @@ function configOptions(): unknown[] {
         name: candidate.name ?? candidate.id,
         // Vibe attaches the model's levels to its entry, so a client can show them
         // without switching to it: `[]` is a model that advertises none.
-        ...(script.levelMeta === true ? { _meta: { thinking_levels: candidate.thinking ?? [] } } : {}),
+        ...(script.levelMeta === true
+          ? { _meta: { thinking_levels: candidate.entryLevels ?? candidate.thinking ?? [] } }
+          : {}),
       })),
     },
   ]

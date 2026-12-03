@@ -86,6 +86,23 @@ describe("A2 discovery", () => {
     })
   }
 
+  // `_meta` is another process's input, so an entry that carries something other than
+  // levels costs those levels only: the names it does hold are kept, and nothing is thrown.
+  const badEntries = [
+    ["values that are not names", ["low", null, 7, "", "high"], ["low", "high"]],
+    ["no levels at all", [], []],
+  ] as const
+  for (const [description, entryLevels, expected] of badEntries) {
+    test(`an entry with ${description} answers without a switch`, async () => {
+      const model = { id: MODELS[1]!.id, name: MODELS[1]!.name, thinking: [...expected], entryLevels }
+      const f = fixture({ models: [model], initialModels: [model.id], levelMeta: true })
+      const { models: catalog } = await discover({ binary: process.execPath, args: f.args, env: process.env })
+      expect(catalog.map((entry) => entry.thinking)).toEqual([[...expected]])
+      // The load write only: the entry answered, so nothing was switched to.
+      expect(modelWrites(f.stateDir)).toBe(1)
+    })
+  }
+
   test("the levels are discovered through the selector's thought_level category", async () => {
     const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id], levelId: "reasoning_effort" })
     const { models: catalog } = await discover({ binary: process.execPath, args: f.args, env: process.env })

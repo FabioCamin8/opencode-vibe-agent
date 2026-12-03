@@ -209,8 +209,8 @@ exists, so the figure is metadata for the host, never a capability claim. Advert
 ones Vibe reports, with `Default` meaning no variant. A model's levels are read from its own catalogue entry: in Vibe
 3.2.0 the `model` option's values each carry `_meta.thinking_levels`, so a client can show a model's levels before
 switching to it (`vibe/acp/utils.py:190-208`). A discovery therefore writes the model option once, to load the remote
-catalogue, instead of once per model it reports; only a runtime that names no levels on the entry is made current to
-have its selector read back, at one round trip per model. `CATALOG_VERSION` is bumped whenever the shape changes, so a cache
+catalogue. A runtime that names no levels on the entry is still made current and its selector read back: no write for
+the model the session is already on, and one round trip for each other model that advertises none. `CATALOG_VERSION` is bumped whenever the shape changes, so a cache
 written without limits is discarded instead of served. A refresh that fails publishes no provider and therefore no route,
 and the refresh itself is silent, so it reports `discovery.failed` with the failure and its cleanup cause — the only trace
 such an activation leaves. A scratch directory that cannot be removed is reported as `discovery.cleanup` and costs no
