@@ -157,11 +157,14 @@ the model reads the text render alone.
 - Steer: a message the host enqueues with `delivery: "steer"` for a session whose turn is live cancels that turn with
   `session/cancel` alone — no wait before it, no retirement after it — so the host's next request carries the message to
   the same child and the same Vibe session. The turn ends through its own settle path, which joins the turn's fibers and
-  keeps a child that answered `cancelled`, so a steer costs neither a respawn nor a `session/load`. Nothing cancels for
-  a queued delivery, an item of another kind, a session with no live turn, the inbox event of the message the running
-  turn is already serving (the `context` hook records that request's message ids), or a turn whose bridged host-tool
-  call is parked (§4.6: the continuation of the same request delivers the steer). A steer that arrives before the turn's
-  prompt is sent cannot cancel anything yet: the turn records it and cancels as soon as the prompt is out.
+  keeps a child that answered `cancelled`, so a steer costs neither a respawn nor a `session/load`. A
+  `session.inbox.delivery.changed` is a steer on its `delivery` alone: the event carries no item type, so a change to
+  `steer` cancels the running turn whatever the item is — a compaction, or a synthetic item a client promotes through
+  `PATCH /api/session/:sessionID/inbox/:inboxID` (`session.inbox.update`), included. Nothing else cancels: a queued
+  delivery, an enqueued item that is not a user message, a session with no live turn, the inbox event of the message the
+  running turn is already serving (the `context` hook records that request's message ids), or a turn whose bridged
+  host-tool call is parked (§4.6: the continuation of the same request delivers the steer). A steer that arrives before
+  the turn's prompt is sent cannot cancel anything yet: the turn records it and cancels as soon as the prompt is out.
 - `session.deleted`, dispose and child crash terminate the job; kill-on-close covers a plugin crash. No Vibe process the
   plugin did not start is ever signalled.
 
