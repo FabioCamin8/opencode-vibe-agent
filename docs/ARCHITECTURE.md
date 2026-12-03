@@ -170,11 +170,12 @@ the model reads the text render alone.
 
 ### 3.6 Streaming and usage
 ACP updates map to OpenCode stream parts once each: text, reasoning, provider-executed tool calls (announced on first
-sight, settled on completion), usage. The `usage_update` `_meta` counters are cumulative for the session;
-`PromptResponse.usage` is that turn's own delta, because Vibe subtracts the turn's `at_start` before answering
-(`vibe/acp/agent.py:1043,1906-1914`). A turn's numbers therefore come from its snapshots, and the reply speaks only for
-the output of a turn that reported none. A turn reports two different kinds of number, because OpenCode reads two
-different things from one message.
+sight, settled on completion), a `plan` as a `todowrite`, usage. OpenCode's todo panel reads that call and nothing else,
+so its `todos` carry each entry's `content` and `status` (`packages/tui/src/util/todo.ts`). The `usage_update` `_meta`
+counters are cumulative for the session; `PromptResponse.usage` is that turn's own delta, because Vibe subtracts the
+turn's `at_start` before answering (`vibe/acp/agent.py:1043,1906-1914`). A turn's numbers therefore come from its
+snapshots, and the reply speaks only for the output of a turn that reported none. A turn reports two different kinds of
+number, because OpenCode reads two different things from one message.
 
 `outputTokens` is the turn's accumulated output: the difference from a baseline initialised at `session/new` or
 `session/load`, tolerant of absent counters, errors and resets. Output does not repeat from call to call, so this is

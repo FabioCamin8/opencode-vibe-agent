@@ -45,6 +45,8 @@
 //   { "call": { "id": "c1", "tool": "read_file", "input": { "filePath": "a" },
 //               "status": "completed", "text": "ok", "rawOutput": { "output": "…" } } }
 //   { "update": { "id": "c1", "status": "completed", "text": "ok" } }
+//   { "plan": [ { "content": "…", "status": "in_progress", "priority": "high" } ] }
+//                                  // one `plan` notification: Vibe's todo list
 //   { "profile": { "model": "m2", "mode": "auto-approve" } }  // unsolicited switch
 //   { "usage": { "promptTokens": 10, "completionTokens": 2 } }
 //   { "retrying": { "category": "rate_limit", "detail": "slow down" } }
@@ -255,6 +257,12 @@ interface Step {
     readonly error?: string
     readonly withInput?: { readonly tool: string; readonly input: unknown }
   }
+  /**
+   * One `plan` notification: the todo list Vibe keeps for the turn. Every entry
+   * carries a `priority`, as Vibe's do: the ACP schema deserializes an entry without
+   * one away, so a script that omits it reaches the plugin as an empty list.
+   */
+  readonly plan?: ReadonlyArray<{ readonly content: string; readonly status: string; readonly priority: string }>
   /** An unsolicited profile switch: Vibe re-pushes the whole selector. */
   readonly profile?: { readonly model?: string; readonly mode?: string }
   readonly usage?: Record<string, unknown>
@@ -649,6 +657,10 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
         },
         sessionId,
       )
+      continue
+    }
+    if (step.plan) {
+      update({ sessionUpdate: "plan", entries: step.plan }, sessionId)
       continue
     }
     if (step.profile) {

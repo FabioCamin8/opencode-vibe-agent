@@ -592,6 +592,12 @@ export class Sessions {
   private readonly parks = new Map<string, Park>()
   private parkSeq = 0
   /**
+   * Plans published so far, so no two `todowrite` ids repeat within a session
+   * (§3.6). It lives on `Sessions`, not on the turn, for the same reason `parkSeq`
+   * does: the panel outlives the turn that last wrote it.
+   */
+  private planSeq = 0
+  /**
    * Background-notification ids seen on the bus but not yet delivered, per
    * OpenCode session (§3.9). The `context` hook intersects this with a
    * request's message ids; the turn that delivers them commits and removes them.
@@ -1811,6 +1817,23 @@ export class Sessions {
       case "tool_call":
       case "tool_call_update": {
         this.track(live, update)
+        return
+      }
+      case "plan": {
+        // A plan has no stream part of its own: OpenCode's panel reads a host
+        // `todowrite` and nothing else (`packages/tui/src/util/todo.ts`), so it
+        // arrives as that call and is settled in the same breath — a todo write the
+        // host must not run itself (§3.6). Only the two fields that panel reads
+        // travel; a plan entry's `priority` has no reader on that side.
+        const entries = update.entries
+        if (!Array.isArray(entries)) return
+        const todos = entries.map((entry: { content?: unknown; status?: unknown }) => ({
+          content: entry.content,
+          status: entry.status,
+        }))
+        const id = `vibe-plan-${++this.planSeq}`
+        live.emit({ type: "tool-call", id, tool: "todowrite", input: { todos } })
+        live.emit({ type: "tool-result", id, tool: "todowrite", text: "", isError: false })
         return
       }
       default:

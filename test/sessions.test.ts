@@ -867,6 +867,51 @@ describe("A9 streaming and usage", () => {
     await h.dispose()
   })
 
+  test("a plan is published as the host's todo write, with an id of its own each time", async () => {
+    // OpenCode's panel reads `todos[].content` and `todos[].status` from a host
+    // `todowrite` and nothing else (`packages/tui/src/util/todo.ts`), so a `plan`
+    // entry's `priority` has no reader on that side.
+    const h = harness({
+      turns: [
+        [
+          {
+            plan: [
+              { content: "read the tests", status: "in_progress", priority: "high" },
+              { content: "run them", status: "pending", priority: "medium" },
+            ],
+          },
+        ],
+        [{ plan: [{ content: "run them", status: "completed", priority: "low" }] }],
+      ],
+    })
+    const first = await driveTurn(h.sessions, { prompt: userPrompt("go") })
+    const second = await driveTurn(h.sessions, { prompt: conversation("go", "again") })
+
+    const calls = toolCalls(first)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatchObject({ toolCallId: "vibe-plan-1", toolName: "todowrite", providerExecuted: true })
+    expect(JSON.parse(calls[0]!.input)).toEqual({
+      todos: [
+        { content: "read the tests", status: "in_progress" },
+        { content: "run them", status: "pending" },
+      ],
+    })
+    // The result settles that call in the same breath, so the panel updates now
+    // rather than waiting for the turn to finish.
+    const at = first.findIndex((part) => part.type === "tool-call")
+    expect(first[at + 1]).toMatchObject({
+      type: "tool-result",
+      toolCallId: "vibe-plan-1",
+      toolName: "todowrite",
+      isError: false,
+    })
+    // The counter lives on the session: a later turn's plan cannot reuse an id
+    // OpenCode has already seen.
+    expect(toolCalls(second)[0]).toMatchObject({ toolCallId: "vibe-plan-2", toolName: "todowrite" })
+    expect(JSON.parse(toolCalls(second)[0]!.input)).toEqual({ todos: [{ content: "run them", status: "completed" }] })
+    await h.dispose()
+  })
+
   test("per-turn output is the difference from the baseline, and input the final call's prompt", async () => {
     const h = harness({
       usages: [
