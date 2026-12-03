@@ -1,10 +1,11 @@
 // Dynamic model and thinking discovery (ARCHITECTURE §3.7).
 //
 // One throwaway session in an empty directory: `session/new`, one
-// `set_config_option(model)` to make Vibe load the remote catalog, then per model
-// its advertised thinking levels and its approval modes. Model ids are never
-// hardcoded here, and no inference happens: the catalogue is what the install
-// offers.
+// `set_config_option(model)` to make Vibe load the remote catalog, then each model's
+// thinking levels and its approval modes. A model's levels come from its own catalogue
+// entry; only a runtime that names none there is made current to have them read back.
+// Model ids are never hardcoded here, and no inference happens: the catalogue is what
+// the install offers.
 //
 // The child is the launcher every other child uses — the user's own Vibe home and
 // environment, contained in a Job Object or a process group. The catalogue leaves
@@ -192,7 +193,10 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
     const catalog: CatalogModel[] = []
     let current = options
     for (const id of models) {
-      if (id !== currentModel(current)) {
+      // A model entry that carries its own levels answers without being selected;
+      // switching is what is left for a runtime that names them nowhere else.
+      const levels = levelsOf(current, id)
+      if (levels === undefined && id !== currentModel(current)) {
         const response = await client.setConfigOption(opened.sessionId, "model", id)
         current = response.configOptions ?? current
       }
@@ -204,7 +208,7 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
       const entry: CatalogEntry = {
         id,
         name,
-        thinking: selectValues(current, levelId(current)),
+        thinking: levels ?? selectValues(current, levelId(current)),
       }
       if (context !== undefined) entry.context = context
       if (vision !== undefined) entry.vision = vision
@@ -270,6 +274,23 @@ function selectValues(options: readonly ConfigOption[], id: string): string[] {
     if (typeof entry?.value === "string" && entry.value.length > 0) values.push(entry.value)
   }
   return values
+}
+
+/**
+ * The levels a model's own catalogue entry carries, or `undefined` when it names none
+ * (ARCHITECTURE §3.7). Vibe 3.2.0 attaches them to the `model` option's values
+ * (`_meta.thinking_levels`, vibe/acp/utils.py:190-208) so a client can show a model's
+ * levels before switching to it; `undefined` is the runtime that does not, where the
+ * caller's only route is to make the model current and read the selector back.
+ */
+function levelsOf(options: readonly ConfigOption[], id: string): string[] | undefined {
+  const entry = option(options, "model")?.options?.find((candidate) => candidate.value === id)
+  const levels = entry?._meta?.thinking_levels
+  // ACP's `_meta` is an untyped bag, but `thinking_levels` is the one key Vibe puts on a
+  // model entry and `ConfigOption` declares the names it holds; anything that is not an
+  // array is a runtime that named no levels, which the caller answers by switching.
+  if (!Array.isArray(levels)) return undefined
+  return levels.filter((level: string) => level.length > 0)
 }
 
 function optionValueName(options: readonly ConfigOption[], id: string, value: string): string | undefined {

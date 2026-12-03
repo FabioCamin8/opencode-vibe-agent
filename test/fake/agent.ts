@@ -345,6 +345,12 @@ interface Script {
    * category rather than by that id (vibe/acp/utils.py:212-224).
    */
   readonly levelId?: string
+  /**
+   * Put each model's own levels on its model entry (`_meta.thinking_levels`), as Vibe
+   * 3.2.0 does (vibe/acp/utils.py:190-208). Absent names them only on the selected
+   * model, which is the runtime the client falls back to switching for.
+   */
+  readonly levelMeta?: boolean
   /** Advertise `promptCapabilities.image` on `initialize`; absent is text only. */
   readonly imageCapability?: boolean
   readonly turns?: ReadonlyArray<ReadonlyArray<Step>>
@@ -511,6 +517,9 @@ function configOptions(): unknown[] {
       options: (visible.length > 0 ? visible : models).map((candidate) => ({
         value: candidate.id,
         name: candidate.name ?? candidate.id,
+        // Vibe attaches the model's levels to its entry, so a client can show them
+        // without switching to it: `[]` is a model that advertises none.
+        ...(script.levelMeta === true ? { _meta: { thinking_levels: candidate.thinking ?? [] } } : {}),
       })),
     },
   ]

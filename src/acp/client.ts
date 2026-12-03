@@ -363,7 +363,16 @@ export interface ConfigOption {
   /** ACP's `thought_level`, `model`, `mode`, … (`@agentclientprotocol/sdk` v1 schema). */
   readonly category?: string
   readonly currentValue?: unknown
-  readonly options?: ReadonlyArray<{ readonly value?: string; readonly name?: string }>
+  readonly options?: ReadonlyArray<{
+    readonly value?: string
+    readonly name?: string
+    /**
+     * ACP's per-value extension bag. Vibe puts a model's own thinking levels here
+     * (`thinking_levels`), so they are readable without switching to it
+     * (vibe/acp/utils.py:190-208).
+     */
+    readonly _meta?: { readonly thinking_levels?: readonly string[] }
+  }>
 }
 
 /**

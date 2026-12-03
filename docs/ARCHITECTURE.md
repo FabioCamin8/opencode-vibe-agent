@@ -206,7 +206,11 @@ wins; a unique alias is accepted; an id claimed by several entries with differen
 failure — no file, unreadable, malformed, unusable size — leaves OpenCode's own default rather than a guess, and nothing
 is inferred. Output metadata is OpenCode's default 32 000 because Vibe publishes no cap; no officially verified Vibe output limit
 exists, so the figure is metadata for the host, never a capability claim. Advertised thinking levels are exactly the
-ones Vibe reports, with `Default` meaning no variant. `CATALOG_VERSION` is bumped whenever the shape changes, so a cache
+ones Vibe reports, with `Default` meaning no variant. A model's levels are read from its own catalogue entry: in Vibe
+3.2.0 the `model` option's values each carry `_meta.thinking_levels`, so a client can show a model's levels before
+switching to it (`vibe/acp/utils.py:190-208`). A discovery therefore writes the model option once, to load the remote
+catalogue, instead of once per model it reports; only a runtime that names no levels on the entry is made current to
+have its selector read back, at one round trip per model. `CATALOG_VERSION` is bumped whenever the shape changes, so a cache
 written without limits is discarded instead of served. A refresh that fails publishes no provider and therefore no route,
 and the refresh itself is silent, so it reports `discovery.failed` with the failure and its cleanup cause — the only trace
 such an activation leaves. A scratch directory that cannot be removed is reported as `discovery.cleanup` and costs no
