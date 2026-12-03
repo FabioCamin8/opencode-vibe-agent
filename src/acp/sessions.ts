@@ -2188,7 +2188,10 @@ export class Sessions {
       metadata: { provider: "vibe-agent", tool: mapping.tool },
     }))
     const outcome = await decide(this.options.assert, asserts, live.fibers)
-    if (outcome === "interrupted" || live.fenced.value) return "cancelled"
+    // A steer or a fence that landed while this decision ran closes the turn, and a grant
+    // must not reach a runtime nobody is waiting for: the ask is answered `cancelled` even
+    // though the assertion itself allowed (§3.5, §4.6).
+    if (outcome === "interrupted" || live.fenced.value || live.closing.value) return "cancelled"
     if (outcome === "rejected") {
       // A plain rejection ends the step: fence the turn before answering, so the
       // rejection reaches a Vibe that is already being cancelled.
@@ -2673,6 +2676,12 @@ export class Sessions {
     // `cancel` never rejects and swallows its own transport failure, so the notice needs
     // nothing awaited and nothing caught here.
     void client.cancel(vibeSessionId)
+    // ACP requires every pending `session/request_permission` to be answered `cancelled`
+    // once the turn is cancelled, and joining the fibers is what answers an ask that is
+    // still up: its finalizers withdraw the host's approval instead of leaving a decision
+    // whose grant would reach a turn the user steered away from (§4.6). It is memoised, so
+    // the settle path joins this same one rather than interrupting twice.
+    void this.joinFibers(live)
   }
 
   /** The entry a live turn belongs to, if the registry still holds it. */

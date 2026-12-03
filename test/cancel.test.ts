@@ -30,6 +30,16 @@ import {
 
 const WINDOWS = process.platform === "win32"
 
+/**
+ * One turn that announces a `bash` call and asks permission for it, then answers. Both
+ * cases that hold an ask open script it, one to abort it and one to steer over it.
+ */
+const ASKING_TURN = [
+  { call: { id: "c1", tool: "bash", input: { command: "rm -rf build" } } },
+  { permission: { id: "c1" } },
+  { text: "done" },
+]
+
 describe("A10 cancellation", () => {
   test("a cancel during a native command settles and answers with a cancelled finish", async () => {
     const h = harness({ turns: [[{ text: "starting" }, { afterMs: 5_000 }, { text: "late" }]] }, { cancelSettleMs: 500 })
@@ -146,18 +156,7 @@ describe("A10 cancellation", () => {
 
   test("an abort while awaiting approval settles without a prompt outcome", async () => {
     const seen: Parameters<typeof asking>[0] = []
-    const h = harness(
-      {
-        turns: [
-          [
-            { call: { id: "c1", tool: "bash", input: { command: "rm -rf build" } } },
-            { permission: { id: "c1" } },
-            { text: "done" },
-          ],
-        ],
-      },
-      { assert: asking(seen), cancelSettleMs: 300 },
-    )
+    const h = harness({ turns: [ASKING_TURN] }, { assert: asking(seen), cancelSettleMs: 300 })
     const abort = new AbortController()
     const turn = settleTurn(h.sessions, { prompt: userPrompt("clean up"), signal: abort.signal })
     await waitFor(() => (seen.length > 0 ? true : undefined))
@@ -382,6 +381,29 @@ describe("A10 steering", () => {
     })
     expect(steered(h)).toBe(1)
     expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
+    await h.dispose()
+  })
+
+  test("a steer answers the permission ask it interrupts with cancelled", async () => {
+    // ACP requires every pending `session/request_permission` to be answered `cancelled`
+    // once the turn is cancelled. An ask left up is a decision the host may still make:
+    // the runtime would take `allow_once` for a turn the user steered away from.
+    const seen: Parameters<typeof asking>[0] = []
+    const h = harness(
+      { turns: [ASKING_TURN, [{ text: "steered" }]] },
+      { assert: asking(seen), cancelSettleMs: 500 },
+    )
+    const turn = settleTurn(h.sessions, { prompt: userPrompt("clean up") })
+    await waitFor(() => (seen.length > 0 ? true : undefined))
+    h.sessions.inboxEvent("session.inbox.enqueued", enqueued("in_6", USER))
+    // The steer joins the ask's fiber, so the host's own approval is withdrawn and the
+    // runtime is told the request was cancelled rather than granted.
+    await waitFor(() => h.entries("permission-answer")[0], 2_000)
+    expect(h.entries("permission-answer").at(-1)?.answer).toEqual({ outcome: { outcome: "cancelled" } })
+    const result = await turn
+    expect(finish(result.parts)?.finishReason).toEqual({ unified: "stop", raw: "cancelled" })
+    // The step the ask belonged to never ran.
+    expect(text(result.parts)).not.toContain("done")
     await h.dispose()
   })
 
