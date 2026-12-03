@@ -72,6 +72,7 @@ import {
   countsFromUpdate,
   finishReason,
   lastCallUsage,
+  outputUsage,
   sameCounts,
   type Counts,
   type TurnEvent,
@@ -259,8 +260,6 @@ interface Live {
   before?: Counts
   /** Vibe's measurement of its newest model call (`usage_update.used`), if any. */
   context?: number
-  /** Set while the prompt request is in flight, so only its own updates count. */
-  prompting?: boolean
   /**
    * Resolves when a cancelled turn abandons its prompt: a retired child may never
    * answer it, so the turn must not wait for a reply that cannot come (§3.5).
@@ -1244,7 +1243,6 @@ export class Sessions {
         await this.unmark(entry)
         throw error
       }
-      live.prompting = true
       const pending = this.dispatch(client, entry, opened.sessionId, content(text, images), live)
       // Dispatched from here on: the prompt is out, but only Vibe's evidence — or its
       // answer — establishes that it was taken, which is what the record follows.
@@ -1269,7 +1267,6 @@ export class Sessions {
     } catch (error) {
       failure = error
     } finally {
-      live.prompting = false
       input.signal.removeEventListener("abort", onAbort)
       // Every terminal path joins the outstanding assertions before anything else.
       await this.joinFibers(live)
@@ -1296,8 +1293,14 @@ export class Sessions {
         live.accepted === true ? await this.persist(entry, seenOf(plan.keys), live.messages) : undefined
       // A turn that settled for any reason still consumed what Vibe counted: the
       // next turn's delta starts where this one ended (§3.6).
-      const cumulative = countsFromResponse(response?.usage) ?? live.usage
-      const usage = lastCallUsage(cumulative, live.before, live.context, entry.baseline) ?? EMPTY_USAGE
+      const cumulative = live.usage
+      // The reply holds that turn's own delta, never the session's counters
+      // (`vibe/acp/agent.py:1906-1914`), so it can only speak for the output of a turn
+      // that reported no snapshot at all.
+      const usage =
+        lastCallUsage(cumulative, live.before, live.context, entry.baseline) ??
+        outputUsage(countsFromResponse(response?.usage)) ??
+        EMPTY_USAGE
       // A snapshot that omits a counter leaves that counter's baseline where it
       // was, so the omission never becomes a spike in a later turn.
       entry.baseline = carryCounters(cumulative, entry.baseline)
@@ -1679,31 +1682,36 @@ export class Sessions {
       if (counts === undefined) return
       // A `usage_update` carries the session's cumulative counters. Before this
       // turn's prompt — and the load reply may land either side of it — that is the
-      // baseline; while the prompt is in flight it is this turn's last snapshot,
-      // with the one it displaced kept so the final call's prompt is their delta
-      // (§3.6). A repeat of the counters it already holds says nothing new and must
-      // not move that bracket.
+      // baseline; once the prompt is out it is this turn's last snapshot, with the one
+      // it displaced kept so the final call's prompt is their delta (§3.6). A repeat of
+      // the counters it already holds says nothing new and must not move that bracket.
       if (live?.delivered === true) {
-        if (live.prompting) {
-          // An omission says that counter did not move, so it keeps the value the
-          // turn already had: reading it as a zero would break the bracket.
-          const next = carryCounters(counts, live.usage ?? entry.baseline) ?? counts
-          const seen = live.usage
-          // A measurement describes the snapshot it arrived with. Once another
-          // snapshot is newest, the call the old `used` measured is no longer the
-          // newest one, so it cannot anchor this bracket. A repeat of the same
-          // counters is still the same call and keeps its measurement.
-          if (seen === undefined) {
-            live.before = entry.baseline
-            live.context = undefined
-          } else if (!sameCounts(seen, next)) {
-            live.before = seen
-            live.context = undefined
-          }
-          live.usage = next
-          const measured = contextFromUpdate(update)
-          if (measured !== undefined) live.context = measured
+        // Vibe sends `usage_update` fire-and-forget (`vibe/acp/agent.py:1947`), so a
+        // turn's last snapshot can land after its reply, when nothing is prompting.
+        // Until the turn has reported it is still that turn's newest snapshot, and
+        // afterwards only the baseline the next turn starts from can move.
+        if (live.finished.value) {
+          entry.baseline = carryCounters(counts, entry.baseline)
+          return
         }
+        // An omission says that counter did not move, so it keeps the value the
+        // turn already had: reading it as a zero would break the bracket.
+        const next = carryCounters(counts, live.usage ?? entry.baseline) ?? counts
+        const seen = live.usage
+        // A measurement describes the snapshot it arrived with. Once another
+        // snapshot is newest, the call the old `used` measured is no longer the
+        // newest one, so it cannot anchor this bracket. A repeat of the same
+        // counters is still the same call and keeps its measurement.
+        if (seen === undefined) {
+          live.before = entry.baseline
+          live.context = undefined
+        } else if (!sameCounts(seen, next)) {
+          live.before = seen
+          live.context = undefined
+        }
+        live.usage = next
+        const measured = contextFromUpdate(update)
+        if (measured !== undefined) live.context = measured
         return
       }
       entry.baseline = carryCounters(counts, entry.baseline)
@@ -2044,6 +2052,12 @@ export class Sessions {
     }
     this.parks.set(park.key, park)
     live.emit({ type: "host-call", id: park.toolCallId, tool: call.tool, input: call.input })
+    // This request's stream ends here, so what the turn has already used travels with
+    // it: the continuation re-derives the turn from where the park left off, and its
+    // own report is then only the remainder (§3.6).
+    const usage = lastCallUsage(live.usage, live.before, live.context, entry.baseline)
+    if (usage !== undefined) live.emit({ type: "usage", usage })
+    entry.baseline = carryCounters(live.usage, entry.baseline)
     live.emit({ type: "finish", reason: "tool-calls", raw: "tool-calls" })
     this.note("park.injected", { sessionID, toolCallId: park.toolCallId, tool: call.tool, rpcId: call.rpcId })
   }

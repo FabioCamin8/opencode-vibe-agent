@@ -389,7 +389,7 @@ describe("A6 persistence", () => {
             { call: { id: "r1", tool: "read_file", input: { filePath: "a" } } },
           ],
         },
-        usages: [{ inputTokens: 950, outputTokens: 120 }],
+        usages: [{ inputTokens: 50, outputTokens: 20 }],
         turns: [[{ usage: { promptTokens: 950, completionTokens: 120, used: 70 } }, { text: "recovered" }]],
       },
       { storage },
@@ -412,7 +412,7 @@ describe("A6 persistence", () => {
     const storage = new MemoryStorage()
     seeded(storage, userPrompt("one"))
     const h = harness(
-      { load: { usageAfterReply: true }, usages: [{ inputTokens: 950, outputTokens: 120 }], turns: [[{ usage: { promptTokens: 950, completionTokens: 120, used: 70 } }, { text: "ok" }]] },
+      { load: { usageAfterReply: true }, usages: [{ inputTokens: 50, outputTokens: 20 }], turns: [[{ usage: { promptTokens: 950, completionTokens: 120, used: 70 } }, { text: "ok" }]] },
       { storage },
     )
     const result = await h.settle({ prompt: conversation("one", "two") })
@@ -838,7 +838,7 @@ describe("A9 streaming and usage", () => {
     const h = harness({
       usages: [
         { inputTokens: 100, outputTokens: 10 },
-        { inputTokens: 160, outputTokens: 40 },
+        { inputTokens: 60, outputTokens: 30 },
       ],
       turns: [
         [{ usage: { promptTokens: 100, completionTokens: 10, used: 110 } }, { text: "a" }],
@@ -851,7 +851,10 @@ describe("A9 streaming and usage", () => {
     expect(finish(first)!.usage.inputTokens.total).toBe(100)
     expect(finish(second)!.usage.inputTokens.total).toBe(60)
     expect(finish(second)!.usage.outputTokens.total).toBe(30)
-    expect(finish(second)!.usage.inputTokens.cacheRead).toBeUndefined()
+    // A new session starts at zero cache reads, and no snapshot says that moved: the
+    // counter is a known zero rather than an unknown one.
+    expect(finish(second)!.usage.inputTokens.cacheRead).toBe(0)
+    expect(finish(second)!.usage.inputTokens.noCache).toBe(60)
     await h.dispose()
   })
 
@@ -863,9 +866,53 @@ describe("A9 streaming and usage", () => {
     await h.dispose()
   })
 
+  test("a snapshot Vibe sends after the reply still advances the baseline", async () => {
+    // `usage_update` is sent fire-and-forget (`vibe/acp/agent.py:1947`), so a turn's
+    // last one can land once its reply is already in, when nothing is prompting. It is
+    // still the session's newest counters, and the next turn's output is only its own.
+    const storage = new MemoryStorage()
+    const h = harness(
+      {
+        usages: [
+          { inputTokens: 100, outputTokens: 10 },
+          { inputTokens: 300, outputTokens: 30 },
+        ],
+        lateUsage: [{ promptTokens: 300, completionTokens: 30, used: 220 }],
+        turns: [
+          [{ usage: { promptTokens: 100, completionTokens: 10, used: 110 } }, { gate: "reply" }],
+          [
+            { usage: { promptTokens: 350, completionTokens: 40, used: 60 } },
+            { usage: { promptTokens: 600, completionTokens: 60, used: 270 } },
+            { text: "b" },
+          ],
+        ],
+      },
+      { storage },
+    )
+    await h.ready()
+    const first = h.driveLive({ prompt: userPrompt("one") })
+    await waitFor(() => (h.entries("recv").some((entry) => entry.method === "session/prompt") ? true : undefined))
+    // The row the turn persists is held open, so the snapshot that follows the reply
+    // lands while this turn is still the live one and nothing is prompting.
+    let release = () => {}
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    storage.holdSet = () => gate
+    h.open("reply")
+    await waitFor(() => h.entries("late-usage")[0])
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    storage.holdSet = undefined
+    release()
+    const settled = await first.done
+    expect(settled.error).toBeUndefined()
+    const second = await driveTurn(h.sessions, { prompt: conversation("one", "two") })
+    expect(finish(second)!.usage.outputTokens.total).toBe(30)
+    expect(finish(second)!.usage.inputTokens.total).toBe(250)
+    await h.dispose()
+  })
+
   test("a failed turn's counters advance the baseline, so the next turn is not charged", async () => {
     const h = harness({
-      usages: [{ inputTokens: 100, outputTokens: 10 }, null, { inputTokens: 200, outputTokens: 50 }],
+      usages: [{ inputTokens: 100, outputTokens: 10 }, null, { inputTokens: 40, outputTokens: 10 }],
       turns: [
         [{ usage: { promptTokens: 100, completionTokens: 10, used: 110 } }, { text: "a" }],
         // The summary arrives, then the prompt fails: the turn consumed it.
@@ -897,7 +944,7 @@ describe("A9 streaming and usage", () => {
     const h = harness(
       {
         onCancel: "answer",
-        usages: [{ inputTokens: 160, outputTokens: 40 }, { inputTokens: 200, outputTokens: 50 }],
+        usages: [{ inputTokens: 160, outputTokens: 40 }, { inputTokens: 40, outputTokens: 10 }],
         turns: [
           [{ usage: { promptTokens: 160, completionTokens: 40, used: 200 } }, { text: "starting" }, { afterMs: 5_000 }],
           [{ usage: { promptTokens: 200, completionTokens: 50, used: 50 } }, { text: "b" }],
@@ -999,8 +1046,8 @@ describe("A9 streaming and usage", () => {
     const h = harness({
       usages: [
         { inputTokens: 100, cachedReadTokens: 60, outputTokens: 10 },
-        { inputTokens: 200, outputTokens: 20 },
-        { inputTokens: 300, cachedReadTokens: 90, outputTokens: 30 },
+        { inputTokens: 100, outputTokens: 10 },
+        { inputTokens: 100, cachedReadTokens: 30, outputTokens: 10 },
       ],
       turns: [
         [
@@ -1189,7 +1236,7 @@ describe("context occupancy", () => {
   })
 
   test("no measured context leaves the prompt unknown while output is still counted", async () => {
-    // Vibe reports no `usage_update` at all, only the reply's cumulative counters.
+    // Vibe reports no `usage_update` at all, only the reply's own counters.
     // Nothing brackets a final call, so no prompt is reported.
     const h = harness({ usages: [{ inputTokens: 900, outputTokens: 12 }], turns: [[{ text: "a" }]] })
     const result = await driveTurn(h.sessions, { prompt: userPrompt("one") })
@@ -1205,10 +1252,75 @@ describe("context occupancy", () => {
       turns: [[{ usage: { promptTokens: 120, completionTokens: 12 } }, { text: "a" }]],
     })
     const result = await driveTurn(h.sessions, { prompt: userPrompt("one") })
-    expect(finish(result)!.usage.inputTokens.total).toBeUndefined()
-    expect(finish(result)!.usage.outputTokens.total).toBe(12)
+    // No measurement means no bracket, so the whole input side stays unknown; the
+    // reply's own output is still what the turn used.
+    expect(finish(result)!.usage).toStrictEqual({
+      inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+      outputTokens: { total: 12, text: undefined, reasoning: undefined },
+    })
     await h.dispose()
   })
+
+  // Vibe's `PromptResponse.usage` is the turn's own delta — it subtracts the turn's
+  // `at_start` (`vibe/acp/agent.py:1906-1914`) — while the `_meta` counters are
+  // cumulative for the session. Read as a snapshot, a reply bracketed the final call
+  // against a number that had already turned over, so a live session reported no
+  // occupancy at all (ARCHITECTURE §3.6).
+  const turned = [
+    {
+      name: "the second turn of a fresh session",
+      loaded: false,
+      // What the reply carries per turn: `Δprompt / Δcached / Δoutput` of that turn.
+      usages: [
+        { inputTokens: 3_000, cachedReadTokens: 1_200, outputTokens: 80 },
+        { inputTokens: 2_000, cachedReadTokens: 800, outputTokens: 60 },
+      ],
+      turns: [
+        [
+          { usage: { promptTokens: 1_000, cachedTokens: 400, completionTokens: 50, used: 1_050 } },
+          { usage: { promptTokens: 3_000, cachedTokens: 1_200, completionTokens: 80, used: 2_030 } },
+          { text: "a" },
+        ],
+        [
+          { usage: { promptTokens: 3_200, cachedTokens: 1_300, completionTokens: 100, used: 220 } },
+          { usage: { promptTokens: 5_000, cachedTokens: 2_000, completionTokens: 140, used: 1_840 } },
+          { text: "b" },
+        ],
+      ],
+      expected: { input: 1_800, cacheRead: 700, output: 60 },
+    },
+    {
+      name: "the first turn after session/load",
+      loaded: true,
+      usages: [{ inputTokens: 1_700, cachedReadTokens: 1_400, outputTokens: 50 }],
+      turns: [
+        [
+          { usage: { promptTokens: 1_000, cachedTokens: 400, completionTokens: 120, used: 120 } },
+          { usage: { promptTokens: 2_600, cachedTokens: 1_800, completionTokens: 150, used: 1_630 } },
+          { text: "a" },
+        ],
+      ],
+      expected: { input: 1_600, cacheRead: 1_400, output: 50 },
+    },
+  ]
+  for (const entry of turned) {
+    test(`occupancy is the final call's prompt on ${entry.name}`, async () => {
+      const storage = new MemoryStorage()
+      if (entry.loaded) seeded(storage, userPrompt("one"))
+      const h = harness({ usages: entry.usages, turns: entry.turns }, { storage })
+      const said = ["one", "two"]
+      // A loaded session already holds the first message, so its turn extends that.
+      const held = entry.loaded ? 1 : 0
+      let result: LanguageModelV3StreamPart[] = []
+      for (let turn = 0; turn < entry.turns.length; turn++) {
+        result = await driveTurn(h.sessions, { prompt: conversation(...said.slice(0, turn + 1 + held)) })
+      }
+      expect(finish(result)!.usage.inputTokens.total).toBe(entry.expected.input)
+      expect(finish(result)!.usage.inputTokens.cacheRead).toBe(entry.expected.cacheRead)
+      expect(finish(result)!.usage.outputTokens.total).toBe(entry.expected.output)
+      await h.dispose()
+    })
+  }
 })
 
 describe("A12 utility routing", () => {

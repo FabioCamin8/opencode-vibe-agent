@@ -739,6 +739,47 @@ describe("a parked bridged call", () => {
     await h.dispose()
   })
 
+  test("the tool-calls finish carries the usage so far, and the continuation only the remainder", async () => {
+    // One model call before the park and one after it. The stream that ends at the park
+    // reports what the turn has already used, and the continuation reports its own
+    // growth, so the turn is counted once (ARCHITECTURE §3.6, §4.6).
+    const h = harness(
+      {
+        usages: [{ inputTokens: 3_000, outputTokens: 80 }],
+        turns: [
+          [
+            { usage: { promptTokens: 1_000, completionTokens: 50, used: 1_050 } },
+            { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
+            { permission: { id: "c1" } },
+            { mcpCall: { tool: "subagent", input: SUBAGENT_INPUT } },
+            { usage: { promptTokens: 3_000, completionTokens: 80, used: 2_030 } },
+            { text: "delegated" },
+          ],
+        ],
+      },
+      { hostTools: ["subagent"] },
+    )
+    await h.ready()
+    const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
+    const toolCallId = await parked(turn1)
+    const turn2 = await h.settle({
+      prompt: continuation("delegate this", toolCallId, {
+        type: "text",
+        value: "child ses_123 is working in the background",
+      }),
+    })
+    await turn1.done
+    const ended = finish(turn1.parts)!
+    expect(ended.finishReason.unified).toBe("tool-calls")
+    // What the turn had already used when its stream ended at the park.
+    expect(ended.usage.inputTokens.total).toBe(1_000)
+    expect(ended.usage.outputTokens.total).toBe(50)
+    // The continuation reports only what Vibe did after the park returned.
+    expect(finish(turn2.parts)!.usage.inputTokens.total).toBe(2_000)
+    expect(finish(turn2.parts)!.usage.outputTokens.total).toBe(30)
+    await h.dispose()
+  })
+
   test("a tool that is not `subagent` parks, injects and resolves through the same path", async () => {
     const h = harness(
       {

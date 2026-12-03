@@ -32,7 +32,9 @@
 //                                      // absent leaves `_meta` off entirely
 //     "load": { "error": "…", "replay": [ step, ... ], "usageAfterReply": true,
 //               "trust": "untrusted" },  // the load's own status, when it differs
-//     "turns": [[ step, ... ], ...]   // one step list per session/prompt, in order
+//     "turns": [[ step, ... ], ...],  // one step list per session/prompt, in order
+//     "lateUsage": [ { ... } ]        // one usage_update per prompt, after its reply,
+//                                     // as Vibe's fire-and-forget send can arrive
 //   }
 //
 // Step shape:
@@ -300,6 +302,14 @@ interface Script {
   readonly usage?: Record<string, number> | null
   /** One `PromptResponse.usage` per prompt, in order; overrides `usage`. */
   readonly usages?: ReadonlyArray<Record<string, number> | null>
+  /**
+   * One `usage_update` per prompt, sent after that prompt's reply. Vibe sends the
+   * counters fire-and-forget (`vibe/acp/agent.py:1947`), so a turn's last snapshot can
+   * land after it answered.
+   */
+  readonly lateUsage?: ReadonlyArray<Record<string, unknown> | null>
+  /** How long after the reply a `lateUsage` snapshot is sent; defaults to 20 ms. */
+  readonly lateUsageDelayMs?: number
   readonly stallInitializeMs?: number
   /**
    * `_meta.workspace_trust.status` on `session/new`, and on `session/load` unless that
@@ -413,6 +423,20 @@ function notify(method: string, params: unknown): void {
 
 function update(payload: Record<string, unknown>, sessionId: string): void {
   notify("session/update", { sessionId, update: payload })
+}
+
+/** One `usage_update`: `used` is the measured call, the rest is the cumulative `_meta`. */
+function emitUsage(usage: Record<string, unknown>, sessionId: string): void {
+  const { used, ...meta } = usage
+  update(
+    {
+      sessionUpdate: "usage_update",
+      used: typeof used === "number" ? used : 0,
+      size: 200_000,
+      _meta: meta,
+    },
+    sessionId,
+  )
 }
 
 function requestClient(method: string, params: unknown): Promise<unknown> {
@@ -637,16 +661,7 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
       // `used` is Vibe's measurement of that call (input + output); the counters are
       // the cumulative `_meta`. A scripted step that omits `used` reports no measured
       // call, which is what Vibe sends before any call has run.
-      const { used, ...meta } = step.usage as { used?: unknown } & Record<string, unknown>
-      update(
-        {
-          sessionUpdate: "usage_update",
-          used: typeof used === "number" ? used : 0,
-          size: 200_000,
-          _meta: meta,
-        },
-        sessionId,
-      )
+      emitUsage(step.usage, sessionId)
       continue
     }
     if (step.permission) {
@@ -935,6 +950,14 @@ async function handle(line: string): Promise<void> {
       const usage =
         scripted === null ? undefined : (scripted ?? { inputTokens: 11, outputTokens: 3, totalTokens: 14 })
       send({ id, result: { stopReason, ...(usage === undefined ? {} : { usage }) } })
+      // Vibe does not wait for its last `usage_update` to reach the client, so the
+      // one a turn ends on can follow the reply that turn already answered with.
+      const late = script.lateUsage?.[turn]
+      if (late) {
+        await delay(script.lateUsageDelayMs ?? 20)
+        emitUsage(late, sessionId)
+        log({ ev: "late-usage", meta: late })
+      }
       return
     }
     case "session/cancel": {

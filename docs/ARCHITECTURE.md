@@ -159,8 +159,11 @@ the model reads the text render alone.
 
 ### 3.6 Streaming and usage
 ACP updates map to OpenCode stream parts once each: text, reasoning, provider-executed tool calls (announced on first
-sight, settled on completion), usage. `PromptResponse.usage` and the `usage_update` `_meta` counters are cumulative for
-the session. A turn reports two different kinds of number, because OpenCode reads two different things from one message.
+sight, settled on completion), usage. The `usage_update` `_meta` counters are cumulative for the session;
+`PromptResponse.usage` is that turn's own delta, because Vibe subtracts the turn's `at_start` before answering
+(`vibe/acp/agent.py:1043,1906-1914`). A turn's numbers therefore come from its snapshots, and the reply speaks only for
+the output of a turn that reported none. A turn reports two different kinds of number, because OpenCode reads two
+different things from one message.
 
 `outputTokens` is the turn's accumulated output: the difference from a baseline initialised at `session/new` or
 `session/load`, tolerant of absent counters, errors and resets. Output does not repeat from call to call, so this is
@@ -175,6 +178,11 @@ snapshots that bracket that call, accepted only when it reproduces `usage_update
 of its newest call (`vibe/app_server/_unified_harness_backend_adapter.py:19252-19261`, whose docstring says the
 cumulative counters "climb past the window on their own"). When that check fails, when no measurement was reported, or
 when a counter reset, the prompt stays unknown rather than being guessed.
+
+`usage_update` is sent fire-and-forget (`vibe/acp/agent.py:1947`), so the last snapshot of a turn can arrive after the
+reply it belongs to. It is still the session's newest counters: it moves the baseline the next turn starts from. A turn
+whose stream ends at a bridged host call reports what it has used so far, and the continuation reports only the
+remainder (§4.6).
 
 Consequences, stated rather than worked around: `cacheWrite` is never reported (Vibe publishes no cache-write counter);
 `usage_update.size` is Vibe's compaction budget and is not reported as the context window; and accumulated input and
@@ -364,9 +372,9 @@ The provider stream that carried the injection ends at the park: the request's s
 that stream open. Holding it open deadlocks, because the host ends the step only when the stream closes, the stream
 waits on the ACP turn, the turn waits on the MCP call, and that call waits on a continuation the closed step has not
 been asked for yet. Events the detached turn emits between the hand-off and the continuation are dropped; the
-continuation request's stream becomes the sink, and the turn's real finish and its usage are re-derived onto it, so
-each request's stream is well formed on its own. With no continuation the park is bounded by the abandonment paths
-below, never by another timer.
+continuation request's stream becomes the sink. What the turn had already used travels with the parked `finish`, and the
+turn's real finish on the continuation carries only what ran after the park (§3.6), so each request's stream is well
+formed on its own. With no continuation the park is bounded by the abandonment paths below, never by another timer.
 
 A policy `ask` cannot approve a bridged tool. The ask is raised while the host executes the call a park injected, on
 the step whose stream the plugin closed at the park, and the parked `tools/call` carries Vibe's fixed 60 s bound as
