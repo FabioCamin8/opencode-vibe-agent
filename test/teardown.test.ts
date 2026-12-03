@@ -7,7 +7,7 @@
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import { running } from "../src/runtime/process.ts"
-import { harness, userPrompt, waitFor } from "./lib/harness.ts"
+import { harness, alive, userPrompt, waitFor } from "./lib/harness.ts"
 
 describe("the fence", () => {
   test("a queued turn never spawns after session.deleted", async () => {
@@ -36,6 +36,20 @@ describe("the fence", () => {
     await h.dispose()
     await expect(h.drive({ prompt: userPrompt("late") })).rejects.toThrow(/shutting down/)
     expect(h.log()).toEqual([])
+  })
+
+  test("dispose terminates a spare no session adopted", async () => {
+    const h = harness({ turns: [[{ text: "never" }]] })
+    h.sessions.warm(h.cwd)
+    // The spare is contained the moment it starts, so it is one owned child already.
+    expect(running()).toBe(1)
+    const spare = await waitFor(() => h.entries("start")[0])
+    await h.dispose()
+
+    // Ended and confirmed: the process is gone, not merely asked to leave.
+    expect(running()).toBe(0)
+    expect(h.events.some((event) => event.event === "teardown.unconfirmed")).toBe(false)
+    expect(await waitFor(() => (alive(Number(spare.pid)) ? undefined : true))).toBe(true)
   })
 
   test("two overlapping assertions are both joined, and each deregisters itself", async () => {

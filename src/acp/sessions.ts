@@ -363,6 +363,26 @@ interface Entry {
 }
 
 /**
+ * One child started before any session asked for it (ARCHITECTURE §3.1), so a session's
+ * first turn does not pay the runtime's cold start. It is contained the moment it
+ * starts, like every other child, and it never opens a Vibe session: it waits for the
+ * entry that adopts it, and `dispose` ends it with the rest of this owner's trees.
+ *
+ * The callbacks `warm` binds read `target` rather than the registry, because the spare is
+ * cleared the moment it is adopted: an update, a retry notice or a permission that
+ * arrived before adoption has no session to belong to and is dropped, and every one that
+ * arrives afterwards reaches exactly the entry that adopted it.
+ */
+interface Spare {
+  readonly client: AcpClient
+  /** The directory it was warmed for; a session elsewhere never adopts it. */
+  readonly cwd: string
+  /** The handshake, awaited by the adopter instead of a second process being started. */
+  readonly ready: Promise<void>
+  target?: Entry
+}
+
+/**
  * One bridged `tools/call`, parked until OpenCode's own execution of the
  * native tool answers it (ARCHITECTURE §4.6). Bound to the served session and
  * the transport that carried it; keyed `(sessionID, rpcId)` in the registry.
@@ -622,6 +642,8 @@ export class Sessions {
    */
   private skill?: string
   private disposed = false
+  /** The one pre-started child this instance holds, until a session adopts it (§3.1). */
+  private spare?: Spare
 
   constructor(private readonly options: SessionOptions) {
     if (options.hostTools !== undefined) {
@@ -752,6 +774,9 @@ export class Sessions {
     await Promise.all(entries.map((entry) => (entry.live ? this.fence(entry.live, "dispose") : undefined)))
     await Promise.all(entries.map((entry) => this.retire(entry, "graceful")))
     this.entries.clear()
+    // No session owns the spare, so it is not in `entries`: `stopAll` below ends it with
+    // every other tree of this owner (§3.5), and the reference goes with them.
+    this.spare = undefined
     await Promise.allSettled(this.pending)
     const results = await stopAll(this.owner).catch(() => undefined)
     for (const result of results?.values() ?? []) {
@@ -1419,6 +1444,10 @@ export class Sessions {
       )
     }
     if (this.disposed || this.closed.has(entry.sessionID)) throw new Refused("vibe-agent: the session is closed")
+    // A spare warmed for this very directory is this entry's child, already contained
+    // and already initializing: adopting it is what the pre-start is for (§3.1).
+    const adopted = await this.adopt(entry, live)
+    if (adopted !== undefined) return adopted
     const client = AcpClient.start({
       binary: launcher.binary,
       args: launcher.args,
@@ -1441,6 +1470,115 @@ export class Sessions {
       throw error
     }
     return client
+  }
+
+  /**
+   * Starts one spare child for `cwd`, so the first turn of a session there does not wait
+   * for the runtime to boot (§3.1). Nothing happens while this instance already holds a
+   * spare, after dispose, or with no runtime to start.
+   *
+   * The child is contained by `AcpClient.start` before anything is sent, exactly as a
+   * spawned child is, and `stopAll(this.owner)` in `dispose` ends it. A child that cannot
+   * be contained is refused and killed there (§3.5); that refusal takes the spare with it
+   * and nothing else, because the pre-start is an optimisation — the turn that needs a
+   * child meets the same refusal itself, and it is the one that must fail closed.
+   */
+  warm(cwd: string): void {
+    const launcher = this.options.launcher
+    if (this.spare !== undefined || this.disposed || launcher.binary === undefined) return
+    // Declared before the client so its callbacks can name it: they read `spare.target`,
+    // which adoption sets, and do nothing until it is.
+    let spare: Spare | undefined
+    try {
+      const client = AcpClient.start({
+        binary: launcher.binary,
+        args: launcher.args,
+        cwd,
+        env: launcher.env,
+        owner: this.owner,
+        seam: launcher.seam,
+        onUpdate: (notification) => {
+          const target = spare?.target
+          if (target !== undefined) this.update(target, notification.sessionId, notification.update)
+        },
+        onRetrying: (notice) => {
+          const target = spare?.target
+          if (target !== undefined) this.retrying(target, notice)
+        },
+        onPermission: (request) => {
+          const target = spare?.target
+          // A spare opens no session, so an ask on one names no session of ours: it is
+          // cancelled rather than answered for some other entry.
+          return target === undefined ? Promise.resolve<PermissionAnswer>("cancelled") : this.permission(target, request)
+        },
+      })
+      const ready = client.initialize().then(() => undefined)
+      // An unadopted spare's failure is read by `adopt`, if a session ever asks for it.
+      // Rejecting here with no adopter would be an unhandled rejection, not a diagnosis.
+      void ready.catch(() => {})
+      spare = { client, cwd, ready }
+      this.spare = spare
+      this.note("child.warmed", { cwd })
+      client.onExit(() => this.spareExited(client))
+    } catch (error) {
+      this.note("child.spare-failed", { cwd, reason: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  /**
+   * Adopts the spare for this entry, or answers `undefined` when there is nothing this
+   * session may take (§3.1): a spare warmed for another directory, one that already
+   * exited, and one whose handshake failed all leave the turn to spawn as it always did.
+   * A spare that is still initializing is awaited rather than skipped, so a turn that
+   * arrives during its cold start never starts a second process beside it.
+   */
+  private async adopt(entry: Entry, live: Live): Promise<AcpClient | undefined> {
+    const spare = this.spare
+    if (spare === undefined || spare.cwd !== entry.cwd) return undefined
+    // It is this entry's child from here: a fence during the handshake retires it with
+    // `entry.child`, exactly as it retires a freshly spawned one.
+    this.spare = undefined
+    spare.target = entry
+    entry.child = spare.client
+    spare.client.onExit(() => this.exited(entry, spare.client))
+    try {
+      await spare.ready
+    } catch (error) {
+      // The handshake is the spare's problem, never the turn's: it is discarded and the
+      // session spawns as before. Its tree is ended first, because containment is not the
+      // soft part (§3.5).
+      this.note("child.spare-failed", {
+        sessionID: entry.sessionID,
+        reason: error instanceof Error ? error.message : String(error),
+      })
+      await this.retire(entry, "immediate")
+      // Containment is the one thing a spare never softens (§3.5): a tree that cannot be
+      // proven gone refuses the replacement instead of starting beside it.
+      await this.reap(entry)
+      if (live.fenced.value) throw cancelled()
+      return undefined
+    }
+    this.note("child.adopted", { sessionID: entry.sessionID })
+    // One behind it, so the next session's first turn is warm too.
+    this.warm(entry.cwd)
+    return spare.client
+  }
+
+  /** A spare that exits before adoption is dropped: the next turn spawns as usual. */
+  private spareExited(client: AcpClient): void {
+    const spare = this.spare
+    if (spare?.client !== client) return
+    this.spare = undefined
+    this.note("child.spare-exited", { cwd: spare.cwd })
+    // A dead child can still leave a tree behind, so it is ended like any other and its
+    // outcome reported the way a session's child reports it (§3.5).
+    client.terminate()
+    void client.close().then(
+      (teardown) => {
+        if (!teardown.confirmed) this.note("teardown.unconfirmed", { cwd: spare.cwd, note: teardown.note })
+      },
+      () => this.note("teardown.unconfirmed", { cwd: spare.cwd, note: "the close call threw" }),
+    )
   }
 
   /**

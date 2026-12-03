@@ -81,6 +81,7 @@ restart. The provider appears as **Vibe Agent** (`vibe-agent`).
 | --- | --- | --- |
 | `binary` | absolute path | The `vibe-acp` executable. Must be an absolute path to an existing file; anything else is treated as no runtime found. |
 | `args` | string array | Extra arguments for `vibe-acp`. |
+| `prestart` | boolean | On by default. Starts one `vibe-acp` at activation and completes its handshake, so a session's first message does not wait for the runtime to boot. See below, including what it costs. |
 | `hostTools` | string array, or `null` | On by default, and by default it exposes whatever tools OpenCode passes the provider, minus the ones Vibe already has (`bash`, `shell`, `read`, `write`, `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task`). An explicit array is an allowlist by name. `[]` or `null` turns off the bridge and only the bridge: no bridge process, no MCP server, no host-tool hooks. The AGENTS.md de-dup, the 3.2.0 floor and the `thought_level` lookup apply either way. See below. |
 | `bridgeBinary` | absolute path | The JavaScript runtime that runs the private host-tool bridge. Must be an absolute path to an existing file — anything else fails activation. Defaults to `node` on `PATH`; with no runtime at all the bridge is disabled with a `hostTools.disabled` log line and everything else keeps working. |
 
@@ -97,6 +98,15 @@ activation (`[vibe-agent] runtime.resolved … v3.2.0`). When nothing is found �
 3.2.0 — activation still succeeds, with exactly one placeholder model (`vibe-agent/vibe-not-installed` or
 `vibe-agent/vibe-outdated`) whose reply is the command that fixes it, and the TUI shows the same sentence at startup.
 A user with no usable runtime can still select that model and read the fix.
+
+`prestart` is on by default: at activation, once the runtime resolves, the plugin starts one `vibe-acp` for the
+directory this OpenCode instance opened and drives it through `initialize`, so the runtime's boot is already paid when
+the first message arrives. A session whose directory matches adopts that process rather than spawning one, and the
+plugin starts the next spare behind it; a session in another directory, as a worktree session usually is, adopts
+nothing. A spare that exits, or whose handshake fails, is dropped and the session spawns as it always did: the
+pre-start is a head start, never a dependency. The cost is one idle `vibe-acp` per activation — one per OpenCode
+location — for as long as the plugin runs, even when every message goes to another provider, because the process
+cannot be un-started once its first message needs it. `false` turns it off.
 
 `hostTools` is on by default and exposes whatever OpenCode passes this provider on each request, minus the tools Vibe
 already has natively: bridging `bash` or `read` would only give the model two ways to do one thing. What is left is

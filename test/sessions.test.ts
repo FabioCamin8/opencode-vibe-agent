@@ -7,7 +7,7 @@
 
 import { describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { AGENT_HEADER, KIND_HEADER, ROUTE_HEADER, SESSION_HEADER, STORAGE_SESSION } from "../src/config.ts"
@@ -692,6 +692,128 @@ describe("A10 child exit", () => {
     expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
     expect(h.prompts()).toHaveLength(2)
     expect(h.prompts()[1]).toContain("two")
+    await h.dispose()
+  })
+})
+
+describe("the pre-started spare", () => {
+  test("a warmed spare is adopted by the first turn", async () => {
+    const h = harness({
+      turns: [[{ retrying: { category: "rate_limit", detail: "slow down" } }, { text: "warm answer" }]],
+    })
+    h.sessions.warm(h.cwd)
+    // The spare's own process is up before any session exists.
+    expect(await waitFor(() => h.entries("start")[0])).toBeDefined()
+    const result = await driveTurn(h.sessions, { prompt: userPrompt("first") })
+
+    // The turn ran on the warmed child: nothing was spawned for it.
+    expect(h.events.filter((event) => event.event === "child.started")).toHaveLength(0)
+    expect(h.events.filter((event) => event.event === "child.adopted")).toHaveLength(1)
+    expect(text(result)).toContain("warm answer")
+    // Every callback routes through the adopting entry, Vibe's retry notice included.
+    expect(parts(result, "text-delta").map((part) => part.delta)).toContain(
+      "\n[Vibe is retrying: rate_limit: slow down]\n",
+    )
+    // One spare starts behind it, so the next session's first turn is warm too.
+    expect(await waitFor(() => (h.entries("start").length === 2 ? true : undefined))).toBe(true)
+    await h.dispose()
+  })
+
+  test("a spare still initializing is awaited, not duplicated", async () => {
+    // The handshake is in flight when the turn arrives, which is the window a second
+    // spawn would open.
+    const h = harness({ stallInitializeMs: 200, turns: [[{ text: "ready" }]] })
+    h.sessions.warm(h.cwd)
+    const result = await driveTurn(h.sessions, { prompt: userPrompt("go") })
+
+    expect(text(result)).toBe("ready")
+    expect(h.events.filter((event) => event.event === "child.adopted")).toHaveLength(1)
+    expect(h.events.filter((event) => event.event === "child.started")).toHaveLength(0)
+    await h.dispose()
+  })
+
+  test("a spare that dies during its handshake is discarded, and the turn spawns", async () => {
+    // A cold runtime can die in the handshake, and that is the spare's failure, not the
+    // turn's: the child is retired and the session starts one of its own.
+    const h = harness({ stallInitializeMs: 300, turns: [[{ text: "spawned" }]] })
+    h.sessions.warm(h.cwd)
+    const spare = await waitFor(() => h.entries("start")[0])
+    const turn = settleTurn(h.sessions, { prompt: userPrompt("go") })
+    process.kill(Number(spare.pid))
+    const result = await turn
+
+    expect(result.error).toBeUndefined()
+    expect(text(result.parts)).toBe("spawned")
+    expect(h.events.filter((event) => event.event === "child.spare-failed")).toHaveLength(1)
+    expect(h.events.filter((event) => event.event === "child.started")).toHaveLength(1)
+    expect(h.prompts()).toHaveLength(1)
+    await h.dispose()
+  })
+
+  // Only Windows contains a child at all (POSIX uses the process group), so this is the
+  // one platform where a containment refusal can be provoked.
+  test.skipIf(!WINDOWS)("a spare that cannot be contained is dropped, and the turn meets the refusal", async () => {
+    // The pre-start is an optimisation: a child refused containment is killed before it
+    // runs (§3.5), and refusing it must not take the plugin down with it. The turn that
+    // actually needs a child is where that refusal has to be fatal.
+    const h = harness({ turns: [[{ text: "never" }]] }, { contain: () => undefined })
+    h.sessions.warm(h.cwd)
+
+    expect(running()).toBe(0)
+    expect(h.events.some((event) => event.event === "child.spare-failed")).toBe(true)
+    const result = await h.settle({ prompt: userPrompt("go") })
+    expect(String(result.error)).toContain("Job Object")
+    expect(h.prompts()).toHaveLength(0)
+    await h.dispose()
+  })
+
+  test("an adopted child's exit retires its entry", async () => {
+    const h = harness({ turns: [[{ text: "first" }], [{ text: "second" }]] })
+    h.sessions.warm(h.cwd)
+    const spare = await waitFor(() => h.entries("start")[0])
+    expect(text(await driveTurn(h.sessions, { prompt: userPrompt("one") }))).toBe("first")
+
+    // The adopted process dies on its own, as a crashed runtime does.
+    process.kill(Number(spare.pid))
+    await waitFor(() => (h.events.some((event) => event.event === "child.exited") ? true : undefined))
+
+    // The entry retired it, and the next turn reopens the same Vibe session.
+    const second = await driveTurn(h.sessions, { prompt: conversation("one", "two") })
+    expect(text(second)).toBe("second")
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    await h.dispose()
+  })
+
+  const NOT_ADOPTED: ReadonlyArray<readonly [string, (h: Harness) => Promise<void> | void]> = [
+    [
+      "cwd differs",
+      (h) => {
+        const elsewhere = join(h.dir, "elsewhere")
+        mkdirSync(elsewhere, { recursive: true })
+        h.sessions.warm(elsewhere)
+      },
+    ],
+    [
+      "spare exited",
+      async (h) => {
+        h.sessions.warm(h.cwd)
+        const spare = await waitFor(() => h.entries("start")[0])
+        process.kill(Number(spare.pid))
+        // The spare is dropped rather than kept as a corpse a turn could adopt.
+        await waitFor(() => (h.events.some((event) => event.event === "child.spare-exited") ? true : undefined))
+      },
+    ],
+  ]
+
+  test.each(NOT_ADOPTED)("a spare is not adopted when %s", async (_reason, arrange) => {
+    const h = harness({ turns: [[{ text: "spawned" }]] })
+    await arrange(h)
+    const result = await driveTurn(h.sessions, { prompt: userPrompt("go") })
+
+    // A fresh child, taken through the spawn path exactly as before the spare existed.
+    expect(h.events.filter((event) => event.event === "child.adopted")).toHaveLength(0)
+    expect(h.events.filter((event) => event.event === "child.started")).toHaveLength(1)
+    expect(text(result)).toBe("spawned")
     await h.dispose()
   })
 })

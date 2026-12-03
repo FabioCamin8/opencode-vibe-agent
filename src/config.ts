@@ -231,6 +231,18 @@ export function decideHostTools(value: unknown): HostToolsDecision {
 }
 
 /**
+ * What the `prestart` option means (ARCHITECTURE §3.1): absent is on, a boolean is
+ * itself, anything else is a configuration error. The spare costs one idle `vibe-acp`
+ * per OpenCode instance, so the switch that turns it off is read here, before any
+ * runtime is started.
+ */
+export function parsePrestart(value: unknown): boolean {
+  if (value === undefined) return true
+  if (typeof value === "boolean") return value
+  throw new Error("vibe-agent: the `prestart` plugin option must be true or false")
+}
+
+/**
  * The name of the private stdio MCP server that exposes the allowlisted host
  * tools to Vibe. Vibe announces its tools as `mcp_<name>.<tool>` with the name
  * sanitised, so this name fixes the wire prefix the permission relay matches.

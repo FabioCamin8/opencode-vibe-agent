@@ -53,6 +53,15 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   the fix reads the same in the TUI and the GUI. A TUI entrypoint (§3.10) is meant to toast the same sentence at startup; in OpenCode 2.4.3 it does not. Neither
   message downloads anything. An unparsed version is logged and accepted: §2.4 fails closed for credentials and
   containment, not for a fact the runtime reports about itself.
+- One spare `vibe-acp` is started ahead of the sessions it serves, unless the `prestart` option is `false`: at
+  activation, once the runtime resolves and any catalogue refresh has finished, one child is started for the location's
+  directory and driven through `initialize`. A session adopts it instead of spawning when the cwd matches, and the next
+  spare starts behind it; a spare still initializing is awaited rather than duplicated, and one warmed for another
+  directory, one that exited, and one whose handshake failed are all dropped, so the session spawns as it always did.
+  Containment is unchanged and owes the spare nothing new: it is inside its job or process group before the first ACP
+  byte, its `session/update`, `_session/retrying` and permission callbacks are routed through the entry that adopted it
+  and dropped before that, and dispose ends it with every other tree of that instance. It costs one idle process per
+  activation (README).
 - One persistent ACP session per OpenCode session (`session/new`, `cwd` = the session directory).
   `clientCapabilities` advertises no fs or terminal, so Vibe keeps its native tools.
 - The child uses the user's ordinary Vibe home (`~/.vibe`, or the user's `VIBE_HOME`). No generated home, no tool

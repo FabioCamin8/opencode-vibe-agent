@@ -36,6 +36,7 @@ import {
   VIBE_NOT_INSTALLED,
   VIBE_OUTDATED,
   WAKE_CHANNEL,
+  parsePrestart,
   type HostToolsDecision,
 } from "./config.ts"
 import {
@@ -99,6 +100,9 @@ export default Plugin.define({
       const binary = resolved.runtime?.binary
       const args = argsOption(options.args)
       const env = process.env
+      // On by default; a value that is not a boolean fails activation here, before any
+      // child is started on the strength of it.
+      const prestart = parsePrestart(options.prestart)
 
       // The host's storage domain is Effect-based; the session registry is plain
       // promises, so this is the one adapter between them.
@@ -346,6 +350,13 @@ export default Plugin.define({
           ),
       )
 
+      // The pre-started spare (§3.1): one idle child warmed for this location's directory,
+      // so a session's first turn is not the one that pays the runtime's boot. A session in
+      // another directory, as a worktree session is, simply spawns its own.
+      const warm = () => {
+        if (prestart) sessions.warm(ctx.location.directory)
+      }
+
       // A refresh that starts after teardown must not spawn a child, so the
       // controller is aborted by the finalizer above (which also joins it).
       const refresh = Effect.gen(function* () {
@@ -381,8 +392,14 @@ export default Plugin.define({
         )
         yield* ctx.provider.reload()
       }).pipe(Effect.catchCause(() => Effect.void))
-      // Only a missing or stale cache is refreshed; a fresh one is served as is.
-      if (!cached || Date.now() - cached.fetched > CATALOG_TTL_MS) yield* Effect.forkScoped(refresh)
+      // Only a missing or stale cache is refreshed; a fresh one is served as is. The spare
+      // starts after that fiber ends rather than beside it: discovery boots a runtime of
+      // its own, and two Python cold starts at once only make each other slower (§3.1).
+      if (!cached || Date.now() - cached.fetched > CATALOG_TTL_MS) {
+        yield* Effect.forkScoped(refresh.pipe(Effect.ensuring(Effect.sync(warm))))
+      } else {
+        warm()
+      }
 
     }).pipe(Effect.orDie),
 })
