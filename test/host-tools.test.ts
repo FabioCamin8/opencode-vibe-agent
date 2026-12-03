@@ -739,6 +739,26 @@ describe("a parked bridged call", () => {
     await h.dispose()
   })
 
+  test("a steer while a bridged call is parked does not cancel", async () => {
+    // The continuation delivers a steer the same request also carries (§4.6), so the
+    // parked turn must be left to answer it: cancelling here would drop the result.
+    const { h, turn1, toolCallId } = await parkedTurn()
+    h.sessions.inboxEvent("session.inbox.enqueued", {
+      sessionID: "session-1",
+      inboxID: "in_park",
+      item: { type: "user", delivery: "steer", payload: {} },
+    })
+    expect(h.entries("cancel")).toHaveLength(0)
+    expect(h.events.some((entry) => entry.event === "turn.steered")).toBe(false)
+    const turn2 = await h.settle({
+      prompt: continuation("delegate this", toolCallId, { type: "text", value: "child ses_9 is working" }),
+    })
+    await turn1.done
+    expect(text(turn2.parts)).toContain("delegated")
+    expect(h.entries("cancel")).toHaveLength(0)
+    await h.dispose()
+  })
+
   test("the tool-calls finish carries the usage so far, and the continuation only the remainder", async () => {
     // One model call before the park and one after it. The stream that ends at the park
     // reports what the turn has already used, and the continuation reports its own
@@ -1531,13 +1551,13 @@ describe("the wake ledger", () => {
   test("the pending set is fed by inbox events and drained by delivery", async () => {
     const h = harness({ turns: [[{ text: "woken" }]] }, { hostTools: ["subagent"] })
     await h.ready()
-    h.sessions.inboxEnqueued({
+    h.sessions.inboxEvent("session.inbox.enqueued", {
       sessionID: "session-1",
       inboxID: "msg_in",
       item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
     })
     // Not a subagent synthetic: never enters the pending set.
-    h.sessions.inboxEnqueued({
+    h.sessions.inboxEvent("session.inbox.enqueued", {
       sessionID: "session-1",
       inboxID: "msg_other",
       item: { type: "synthetic", payload: { metadata: { source: "shell" } } },
@@ -1558,7 +1578,7 @@ describe("the wake ledger", () => {
     // A first turn, so a session row exists at all.
     await h.drive({ prompt: userPrompt("hello") })
     // The child's result lands between two requests, which is the case a reload loses.
-    h.sessions.inboxEnqueued({
+    h.sessions.inboxEvent("session.inbox.enqueued", {
       sessionID: "session-1",
       inboxID: "msg_after",
       item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
@@ -1595,7 +1615,7 @@ describe("the wake ledger", () => {
   test("a delivered id leaves the pending set on acceptance, and stays out of it afterwards", async () => {
     const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { hostTools: [] })
     await h.ready()
-    h.sessions.inboxEnqueued({
+    h.sessions.inboxEvent("session.inbox.enqueued", {
       sessionID: "session-1",
       inboxID: "msg_one",
       item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
@@ -1639,7 +1659,7 @@ describe("the wake ledger", () => {
     await h.ready()
     await h.drive({ prompt: userPrompt(wakeBlock("dup")), wakes: ["msg_dup"] })
     // The same notification id arrives again after it was delivered.
-    h.sessions.inboxEnqueued({
+    h.sessions.inboxEvent("session.inbox.enqueued", {
       sessionID: "session-1",
       inboxID: "msg_dup",
       item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },

@@ -294,39 +294,47 @@ export default Plugin.define({
               Effect.catchCause(() => Effect.void),
             ),
         )
-
-        // The wake channel (§3.9): a subagent background notification is enqueued
-        // on the bus before the request that carries it is built, and the ids
-        // cannot travel in the prompt itself — core strips them — so the
-        // `context` hook intersects the pending set with the request's message
-        // ids and publishes them as a provider option the model reads back in
-        // `doStream`. With the bridge off neither hook nor subscription exists.
-        yield* ctx.session.hook(
-          "context",
-          (event) =>
-            Effect.sync(() => {
-              const ids = sessions.wakeIdsFor(
-                event.sessionID,
-                event.messages.map((message) => message.id),
-              )
-              if (ids.length > 0) event.options[WAKE_CHANNEL] = { notifications: ids }
-            }),
-          { providerID: PROVIDER_ID },
-        )
-        yield* Effect.forkScoped(
-          ctx.event
-            .subscribe({ types: ["session.inbox.enqueued"] })
-            .pipe(
-              Stream.runForEach((event) =>
-                Effect.promise(async () => {
-                  const data = (event as { data?: unknown }).data
-                  if (data !== undefined) sessions.inboxEnqueued(data)
-                }),
-              ),
-              Effect.catchCause(() => Effect.void),
-            ),
-        )
       }
+
+      // The `context` hook is not the bridge's: the request's message ids are what keep
+      // a steer from cancelling the turn its own message starts, because the host
+      // publishes an inbox event for every prompt and the inbox id is the message id
+      // (§3.5). The wake publication inside it stays the bridge's (§3.9): a subagent
+      // background notification is enqueued on the bus before the request that carries
+      // it is built, and the ids cannot travel in the prompt itself — core strips them —
+      // so the intersection of the pending set with those ids is published as a provider
+      // option the model reads back in `doStream`. With the bridge off nothing is
+      // tracked and no option is written.
+      yield* ctx.session.hook(
+        "context",
+        (event) =>
+          Effect.sync(() => {
+            const ids = event.messages.map((message) => message.id)
+            sessions.requestIds(
+              event.sessionID,
+              ids.filter((id): id is string => id !== undefined),
+            )
+            if (!hostBridge) return
+            const wakes = sessions.wakeIdsFor(event.sessionID, ids)
+            if (wakes.length > 0) event.options[WAKE_CHANNEL] = { notifications: wakes }
+          }),
+        { providerID: PROVIDER_ID },
+      )
+      // Both inbox events decide something for a running turn: an enqueue is a steer or a
+      // wake, and a delivery change can promote a queued message into a steer (§3.5).
+      yield* Effect.forkScoped(
+        ctx.event
+          .subscribe({ types: ["session.inbox.enqueued", "session.inbox.delivery.changed"] })
+          .pipe(
+            Stream.runForEach((event) =>
+              Effect.promise(async () => {
+                const data = (event as { data?: unknown }).data
+                if (data !== undefined) sessions.inboxEvent(event.type, data)
+              }),
+            ),
+            Effect.catchCause(() => Effect.void),
+          ),
+      )
 
       // A refresh that starts after teardown must not spawn a child, so the
       // controller is aborted by the finalizer above (which also joins it).

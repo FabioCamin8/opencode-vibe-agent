@@ -18,10 +18,14 @@ import {
   fakeJob,
   finish,
   harness,
+  MemoryStorage,
   settleTurn,
   text,
   userPrompt,
   waitFor,
+  type Harness,
+  type HarnessOptions,
+  type Settled,
 } from "./lib/harness.ts"
 
 const WINDOWS = process.platform === "win32"
@@ -248,6 +252,163 @@ describe("A10 cancellation", () => {
     expect(text(third.parts)).toBe("recovered")
     expect(h.entries("start")).toHaveLength(2)
     expect(h.events.some((entry) => entry.event === "teardown.confirmed")).toBe(true)
+    await h.dispose()
+  })
+})
+
+// Steering (ARCHITECTURE §3.5): a message the host delivers as a `steer` while a turn
+// runs cancels that turn and nothing else — no retirement, no settle bound, no replay.
+// The turn ends through its own settle path, so the host's next request carries the
+// steer to the same child. Everything else the inbox publishes leaves the turn alone:
+// a queued delivery, a synthetic item, the turn's own message, and a session whose
+// turn has already ended.
+describe("A10 steering", () => {
+  /** A turn held at its gate, and the turn that answers the steer's own message. */
+  const STEERED = {
+    turns: [
+      [{ text: "starting" }, { gate: "turn-may-end" }, { text: "done" }],
+      [{ text: "steered" }],
+    ],
+  }
+
+  /** One turn running and held at its gate, so an inbox event lands while it is live. */
+  async function runningTurn(options: HarnessOptions = {}): Promise<{ h: Harness; turn: Promise<Settled> }> {
+    const h = harness(STEERED, { cancelSettleMs: 500, ...options })
+    const turn = settleTurn(h.sessions, { prompt: userPrompt("run it") })
+    await waitFor(() => (h.entries("recv").some((entry) => entry.method === "session/prompt") ? true : undefined))
+    return { h, turn }
+  }
+
+  /** The `item` of an `enqueued` event, as the host publishes it. */
+  interface Item {
+    readonly type: string
+    readonly delivery: string
+    readonly payload?: { readonly metadata?: { readonly source?: string } }
+  }
+
+  /** The item of a user message the host delivers as a steer. */
+  const USER: Item = { type: "user", delivery: "steer", payload: {} }
+
+  /** One enqueued item the host might publish for a message. */
+  const ITEMS: ReadonlyArray<[string, Item]> = [
+    ["a queued delivery", { type: "user", delivery: "queue", payload: {} }],
+    ["a synthetic item", { type: "synthetic", delivery: "steer" }],
+  ]
+
+  /** One promotion of a queued message, and the number of cancels it earns. */
+  const CHANGES: ReadonlyArray<[string, number]> = [
+    ["steer", 1],
+    ["queue", 0],
+  ]
+
+  /** One enqueued item, as the host publishes it for a message. */
+  function enqueued(inboxID: string, item: Item) {
+    return { sessionID: "session-1", inboxID, item }
+  }
+
+  /** How many steers the plugin decided on, as its own notes recorded them. */
+  function steered(h: Harness): number {
+    return h.events.filter((entry) => entry.event === "turn.steered").length
+  }
+
+  /**
+   * One turn running, the inbox events applied while it is live, then the gate released.
+   * When the plugin decided to steer, the cancel is awaited before the release, so the
+   * fake answers `cancelled` instead of running to its end.
+   */
+  async function drivenBy(
+    offer: (h: Harness) => void,
+    options: HarnessOptions = {},
+  ): Promise<{ h: Harness; result: Settled }> {
+    const { h, turn } = await runningTurn(options)
+    offer(h)
+    if (steered(h) > 0) await waitFor(() => h.entries("cancel")[0])
+    h.open("turn-may-end")
+    return { h, result: await turn }
+  }
+
+  test("a user steer cancels the running turn without retiring the child", async () => {
+    const { h, result } = await drivenBy((h) =>
+      h.sessions.inboxEvent("session.inbox.enqueued", enqueued("in_1", { type: "user", delivery: "steer", payload: {} })),
+    )
+    expect(steered(h)).toBe(1)
+    expect(h.entries("cancel")).toHaveLength(1)
+    expect(finish(result.parts)?.finishReason).toEqual({ unified: "stop", raw: "cancelled" })
+    // The child is kept, so the next request carries the steer to the same Vibe session.
+    const second = await h.settle({ prompt: conversation("run it", "and this") })
+    expect(second.error).toBeUndefined()
+    expect(text(second.parts)).toBe("steered")
+    expect(h.entries("start")).toHaveLength(1)
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(0)
+    await h.dispose()
+  })
+
+  test.each(ITEMS)("an enqueued item carrying %s does not cancel", async (_name, item) => {
+    const { h, result } = await drivenBy((h) => h.sessions.inboxEvent("session.inbox.enqueued", enqueued("in_2", item)))
+    expect(steered(h)).toBe(0)
+    // The turn ends as its own script ended, never as a cancellation.
+    expect(finish(result.parts)?.finishReason).toEqual({ unified: "stop", raw: "end_turn" })
+    expect(h.entries("cancel")).toHaveLength(0)
+    await h.dispose()
+  })
+
+  test("a steer for an idle session does nothing", async () => {
+    const h = harness(STEERED)
+    h.sessions.inboxEvent("session.inbox.enqueued", enqueued("in_3", USER))
+    expect(steered(h)).toBe(0)
+    expect(h.entries("cancel")).toHaveLength(0)
+    await h.dispose()
+  })
+
+  test.each(CHANGES)("a delivery changed to %s cancels %i turn(s)", async (delivery, cancels) => {
+    const { h, result } = await drivenBy((h) =>
+      h.sessions.inboxEvent("session.inbox.delivery.changed", { sessionID: "session-1", inboxID: "in_4", delivery }),
+    )
+    expect(steered(h)).toBe(cancels)
+    expect(finish(result.parts)?.finishReason.raw).toBe(cancels > 0 ? "cancelled" : "end_turn")
+    expect(h.entries("cancel")).toHaveLength(cancels)
+    await h.dispose()
+  })
+
+  test("the enqueued event of the turn's own message does not cancel it", async () => {
+    const { h, result } = await drivenBy((h) => {
+      // The host publishes an enqueued event for every prompt, including the one this turn
+      // is serving; the ids come from the `context` hook of the request being built.
+      h.sessions.requestIds("session-1", ["msg_1"])
+      h.sessions.inboxEvent("session.inbox.enqueued", enqueued("msg_1", USER))
+      expect(steered(h)).toBe(0)
+      // The guard is the id, not the event: another message is a steer like any other.
+      h.sessions.inboxEvent("session.inbox.enqueued", enqueued("msg_2", USER))
+    })
+    expect(steered(h)).toBe(1)
+    expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
+    await h.dispose()
+  })
+
+  test("a steer during setup cancels as soon as the prompt is sent", async () => {
+    const storage = new MemoryStorage()
+    let reached = false
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    // The in-flight marker is the last write before the prompt, so holding it keeps the
+    // turn in setup: spawned, loaded, attested, but with no prompt out yet.
+    storage.holdSet = async () => {
+      reached = true
+      await held
+    }
+    const h = harness(STEERED, { storage, cancelSettleMs: 500 })
+    const turn = settleTurn(h.sessions, { prompt: userPrompt("run it") })
+    await waitFor(() => (reached ? true : undefined))
+    h.sessions.inboxEvent("session.inbox.enqueued", enqueued("in_5", USER))
+    // There is no prompt to cancel yet…
+    expect(h.entries("cancel")).toHaveLength(0)
+    storage.holdSet = undefined
+    release()
+    // …and the turn cancels the prompt it sends once the marker is written.
+    await waitFor(() => h.entries("cancel")[0])
+    h.open("turn-may-end")
+    const result = await turn
+    expect(finish(result.parts)?.finishReason).toEqual({ unified: "stop", raw: "cancelled" })
     await h.dispose()
   })
 })

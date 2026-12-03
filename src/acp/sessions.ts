@@ -270,6 +270,11 @@ interface Live {
   readonly done: Promise<void>
   /** The background-notification ids this turn's prompt delivers (§3.9). */
   wakes?: readonly string[]
+  /**
+   * Set when a steer arrived before this turn's prompt was sent: there was nothing to
+   * cancel yet, so the turn cancels as soon as the prompt is out (§3.5).
+   */
+  steer?: boolean
 }
 
 interface Entry {
@@ -585,6 +590,12 @@ export class Sessions {
    * request's message ids; the turn that delivers them commits and removes them.
    */
   private readonly pendingWakes = new Map<string, Set<string>>()
+  /**
+   * The message ids of the request the host is building, per OpenCode session (§3.5).
+   * The `context` hook writes it before the turn exists, and a steer whose inbox id is
+   * in it is that turn's own message, never a reason to cancel.
+   */
+  private readonly serving = new Map<string, readonly string[]>()
   /** The tools the host offered each session, as the last request carried them. */
   private readonly tools = new Map<string, readonly BridgeTool[]>()
   /** Sessions whose passed tools already carried no `subagent`, so it is said once. */
@@ -711,6 +722,7 @@ export class Sessions {
     this.closed.add(sessionID)
     this.abandonParks(sessionID, `session stopped: ${reason}`)
     this.pendingWakes.delete(sessionID)
+    this.serving.delete(sessionID)
     this.tools.delete(sessionID)
     const entry = this.entries.get(sessionID)
     if (!entry) return
@@ -1248,6 +1260,10 @@ export class Sessions {
       // answer — establishes that it was taken, which is what the record follows.
       live.delivered = true
       live.pending = pending
+      // A steer that arrived while this turn was still setting up had nothing to
+      // cancel then: it cancels the prompt that is now out, which the host's next
+      // request carries (§3.5).
+      if (live.steer === true) void this.steer(live)
       // A prompt the client abandons never answers, so the turn races its own
       // cancellation instead of waiting for a reply that cannot come.
       const settle = pending.then(
@@ -2282,31 +2298,62 @@ export class Sessions {
   }
 
   /**
-   * `session.inbox.enqueued` (ARCHITECTURE §3.9): a synthetic subagent
-   * notification is remembered per session until a request delivers it. Only
-   * the notification id is kept — never the child session, state or text.
+   * The host's inbox events (ARCHITECTURE §3.5, §3.9). An enqueued synthetic subagent
+   * notification is remembered per session until a request delivers it — only the
+   * notification id is kept, never the child session, state or text. A user message the
+   * host enqueued (or promoted) as a `steer` cancels the running turn so the request
+   * that follows carries it. Everything else changes nothing: a queued delivery, an item
+   * of another kind, the turn's own message, a session with no live turn.
    */
-  inboxEnqueued(data: unknown): void {
-    if (this.bridge === undefined) return
+  inboxEvent(type: "session.inbox.enqueued" | "session.inbox.delivery.changed", data: unknown): void {
     const record = data as
       | {
           sessionID?: unknown
           inboxID?: unknown
-          item?: { type?: unknown; payload?: { metadata?: { source?: unknown } } }
+          delivery?: unknown
+          item?: { type?: unknown; delivery?: unknown; payload?: { metadata?: { source?: unknown } } }
         }
       | undefined
     if (typeof record?.sessionID !== "string" || typeof record.inboxID !== "string") return
-    if (record.item?.type !== "synthetic" || record.item.payload?.metadata?.source !== "subagent") return
-    // An id the ledger already commits was delivered: publishing it again would refuse
-    // every later request that still carries it (§3.9). Before `restore` has read the
-    // row this reading is empty; `restore` subtracts the row's committed ids from the
-    // set for that case.
-    const committed = this.entries.get(record.sessionID)?.wakes
-    if (committed !== undefined && committed.includes(record.inboxID)) return
-    const set = this.pendingWakes.get(record.sessionID) ?? new Set<string>()
-    set.add(record.inboxID)
-    this.pendingWakes.set(record.sessionID, set)
-    this.note("wake.enqueued", { sessionID: record.sessionID, notification: record.inboxID })
+    const { sessionID, inboxID } = record
+    if (type === "session.inbox.enqueued" && record.item?.type === "synthetic") {
+      // The wake ledger is the bridge's (§3.9): with it off nothing reads it, and a
+      // synthetic item is a background result, never a steer.
+      if (this.bridge === undefined || record.item.payload?.metadata?.source !== "subagent") return
+      // An id the ledger already commits was delivered: publishing it again would refuse
+      // every later request that still carries it (§3.9). Before `restore` has read the
+      // row this reading is empty; `restore` subtracts the row's committed ids from the
+      // set for that case.
+      const committed = this.entries.get(sessionID)?.wakes
+      if (committed !== undefined && committed.includes(inboxID)) return
+      const set = this.pendingWakes.get(sessionID) ?? new Set<string>()
+      set.add(inboxID)
+      this.pendingWakes.set(sessionID, set)
+      this.note("wake.enqueued", { sessionID, notification: inboxID })
+      return
+    }
+    const steer =
+      type === "session.inbox.enqueued"
+        ? record.item?.type === "user" && record.item.delivery === "steer"
+        : record.delivery === "steer"
+    if (!steer) return
+    // The host publishes an enqueued event for every prompt — the one that starts the
+    // running turn included — and the inbox id is the message id, so a steer the request
+    // being served already carries is that turn's own message (§3.5).
+    if (this.serving.get(sessionID)?.includes(inboxID) === true) return
+    const live = this.entries.get(sessionID)?.live
+    if (live === undefined) return
+    void this.steer(live)
+  }
+
+  /**
+   * The message ids of the request the host is building, read from the `context` hook
+   * before the request reaches `run()`. Held per session rather than on the entry,
+   * because the hook runs before the entry a turn creates exists, and a turn's own
+   * message must not cancel it (ARCHITECTURE §3.5).
+   */
+  requestIds(sessionID: string, ids: readonly string[]): void {
+    this.serving.set(sessionID, ids)
   }
 
   /**
@@ -2375,6 +2422,39 @@ export class Sessions {
     })
     await this.retire(entry, "immediate")
     live.abandon()
+  }
+
+  /**
+   * Steers a running turn: the host enqueued a message as a `steer`, so this turn is
+   * cancelled for the prompt the host sends next (ARCHITECTURE §3.5). Nothing is awaited
+   * before the cancel, and nothing else is done to the turn: an await here lets this turn
+   * end and the follow-up start, and the late cancel would then hit the turn carrying the
+   * steer. The prompt's own `cancelled` answer ends the turn through the settle path,
+   * which joins the fibers and keeps the child — no settle bound, no retirement, no
+   * abandon. A turn that has not prompted yet cannot be cancelled: it records the steer
+   * and cancels as soon as its prompt is out (`start`).
+   */
+  private async steer(live: Live): Promise<void> {
+    if (live.fenced.value || live.closing.value) return
+    // A parked bridged call is answered by the continuation of the same request, which
+    // carries the steer too (§4.6): cancelling here would discard the native result.
+    const parked = [...this.parks.values()].some(
+      (park) => park.sessionID === live.sessionID && park.state === "injected",
+    )
+    if (parked) return
+    if (!live.delivered) {
+      live.steer = true
+      return
+    }
+    const entry = this.entryOf(live)
+    const client = entry?.child
+    const vibeSessionId = entry?.vibeSessionId
+    if (client === undefined || vibeSessionId === undefined) return
+    // No await sits between this decision and the cancel: one would let this turn end
+    // and the follow-up start, and the late cancel would hit the turn carrying the steer.
+    live.closing.value = true
+    this.note("turn.steered", { sessionID: live.sessionID })
+    await client.cancel(vibeSessionId)
   }
 
   /** The entry a live turn belongs to, if the registry still holds it. */

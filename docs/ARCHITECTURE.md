@@ -154,6 +154,14 @@ the model reads the text render alone.
   member other than `vibe-acp`, or membership cannot be read, terminate the job; the next turn respawns the child and
   `session/load`s the session. A prompt with an unknown outcome is never resubmitted; the cancelled turn, its external
   effects and a cache hit are not guaranteed.
+- Steer: a message the host enqueues with `delivery: "steer"` for a session whose turn is live cancels that turn with
+  `session/cancel` alone — no wait before it, no retirement after it — so the host's next request carries the message to
+  the same child and the same Vibe session. The turn ends through its own settle path, which joins the turn's fibers and
+  keeps a child that answered `cancelled`, so a steer costs neither a respawn nor a `session/load`. Nothing cancels for
+  a queued delivery, an item of another kind, a session with no live turn, the inbox event of the message the running
+  turn is already serving (the `context` hook records that request's message ids), or a turn whose bridged host-tool
+  call is parked (§4.6: the continuation of the same request delivers the steer). A steer that arrives before the turn's
+  prompt is sent cannot cancel anything yet: the turn records it and cancels as soon as the prompt is out.
 - `session.deleted`, dispose and child crash terminate the job; kill-on-close covers a plugin crash. No Vibe process the
   plugin did not start is ever signalled.
 
@@ -226,14 +234,16 @@ the runtime, and a stale finalizer cannot remove a newer registration of the sam
 was running: the models are routed, the interrupted stream is not resumed.
 
 ### 3.9 Wake delivery (host-tool bridge only)
-With `hostTools` off this section does nothing: no hook is registered, no ids are tracked and `input.wakes` is ignored.
-With it on, a background child's result reaches the parent as a durable `session.inbox.enqueued` notification; the
-plugin keeps a per-session pending set of `notificationID`s (filtered to synthetic subagent items), and the `context`
-hook intersects it with the ids of the messages the reopened session replays, publishing the intersection as
-`event.options["wakes"]`. `doStream` reads that back as `providerOptions["vibe-agent"]["wakes"]`, so one drained
-batch becomes exactly one `session/prompt` carrying every pending block in order — one message per turn, advancing
-the §3.1 arithmetic by exactly one. Identity is the `notificationID` alone: never the child session id, state or text,
-so repeat rounds of the same child and several notifications arriving together each deliver as their own message.
+With `hostTools` off this section does nothing: no ids are tracked and `input.wakes` is ignored. The `context` hook it
+reads through is registered either way, because §3.5 needs the request's message ids to tell the turn's own message from
+a steer; with the bridge off the hook publishes no wake and writes no provider option. With it on, a background child's
+result reaches the parent as a durable `session.inbox.enqueued` notification; the plugin keeps a per-session pending set
+of `notificationID`s (filtered to synthetic subagent items), and the `context` hook intersects it with the ids of the
+messages the reopened session replays, publishing the intersection as `event.options["wakes"]`. `doStream` reads that
+back as `providerOptions["vibe-agent"]["wakes"]`, so one drained batch becomes exactly one `session/prompt`
+carrying every pending block in order — one message per turn, advancing the §3.1 arithmetic by exactly one. Identity is
+the `notificationID` alone: never the child session id, state or text, so repeat rounds of the same child and several
+notifications arriving together each deliver as their own message.
 Committed ids are persisted in the session row (and inside the in-flight marker, so a proven §3.1 recovery commits
 them); a request carrying an already-committed id is refused rather than replayed, and delivery is idempotent across
 reloads. Nothing is deduplicated by content. The pending set travels in the session row beside the committed ids —
@@ -421,15 +431,18 @@ not list keeps OpenCode's 200 000 default.
 A project-level `session.compaction.buffer` did not take effect in either of two live workspaces while manual
 compaction on the same session succeeded, so automatic compaction relies on the per-model `auto_compact_threshold` Vibe
 reports. A turn Vibe ends deliberately — `cancelled`, `refusal` or `max_turn_requests`, as `end_turn` — finishes
-with `stop` (`max_tokens` with `length`), never the `other` the host reports as a provider failure, although a
-cancelled turn still retires the child and the session survives (§3.5). Skills are advertised by both sides: OpenCode's
-catalogue is forwarded with the system prompt while Vibe lists what it discovers itself, so a role whose catalogue is broad can load skills the host already
-described; the per-role catalogue belongs to the host's agent configuration. A plugin reload interrupts a running turn
-and does not resume its stream (§3.8): the delivered messages survive, so the next message continues the session, but
-the interrupted answer is not continued. Reconciliation is positive-only — a replay that does not end with the marker's
-payload keeps the session refused rather than risk a second execution (§3.1). A request served while no plugin
-generation is registered, as when the plugin fails to load, is refused with a message stating that nothing was sent;
-reloading the location or restarting OpenCode recovers it (§3.8).
+with `stop` (`max_tokens` with `length`), never the `other` the host reports as a provider failure, although a forced
+cancel still retires the child and the session survives (§3.5). A message typed while a turn runs cancels that turn
+(§3.5): what it had already streamed stays, its tool call is interrupted, and the answer it was writing is not
+continued — the message itself arrives as the next prompt, and only a cancel that cannot settle costs a respawn.
+Skills are advertised by both sides: OpenCode's catalogue is forwarded with the system prompt while Vibe lists what it
+discovers itself, so a role whose catalogue is broad can load skills the host already described; the per-role catalogue
+belongs to the host's agent configuration. A plugin reload interrupts a running turn and does not resume its stream
+(§3.8): the delivered messages survive, so the next message continues the session, but the interrupted answer is not
+continued. Reconciliation is positive-only — a replay that does not end with the marker's payload keeps the session
+refused rather than risk a second execution (§3.1). A request served while no plugin generation is registered, as when
+the plugin fails to load, is refused with a message stating that nothing was sent; reloading the location or restarting
+OpenCode recovers it (§3.8).
 
 Unverified against the host: four bridge integration points are exercised in the suite only against the fake ACP
 agent, never against a live OpenCode — the `context` hook publishing `event.options["wakes"]` that core wraps into

@@ -513,10 +513,19 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 ## Sessions, reloads and recovery
 
 - **One persistent Vibe session per OpenCode session.** A plugin restart, a cancelled turn or a crashed child respawns
-  `vibe-acp` and `session/load`s the same Vibe session, so context survives host reloads.
+  `vibe-acp` and `session/load`s the same Vibe session, so context survives host reloads. A steer is the exception: it
+  keeps the child it cancelled.
+- **A message sent while a turn runs steers it.** OpenCode delivers a message typed mid-turn as a steer: the plugin
+  cancels the running Vibe turn with `session/cancel`, and the host's next request carries the message to the same
+  session, so neither the child nor the conversation is lost. The cancelled turn ends as a normal stop, keeps what it
+  had already streamed, and any tool call it was running is settled as an error. A message sent with
+  `delivery: "queue"`, a notification from a background child, and a session with no turn running all leave the running
+  turn alone. A steer typed while a bridged host-tool call runs is delivered by the continuation that carries the tool
+  result, so that call is not cancelled.
 - **Interrupted turns end safely; they are not resumed automatically.** A turn cut off by a reload, a crash or a cancel
-  finishes as an error, and nothing is replayed on your behalf. Send another message and the conversation continues on
-  the same Vibe session — the delivery accounting below is what decides whether that message *or the lost one* is sent.
+  ends without continuing the answer it was writing, and nothing is replayed on your behalf. Send another message and
+  the conversation continues on the same Vibe session — the delivery accounting below is what decides whether that
+  message *or the lost one* is sent.
 - **A request of unknown outcome is never replayed.** The plugin records a request as in flight before the prompt
   leaves, then replaces that record with the delivered counts as soon as Vibe's own first notification arrives, because
   Vibe journals a prompt and echoes it before it runs anything. Only acceptance is recorded, never dispatch: a request
@@ -577,9 +586,6 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   writes migration notes, session logs and caches there. Starting an adapter session can change what `vibe` runs by
   default; `mode` is per session and does not leak. Upstream:
   [mistral-vibe#1704](https://github.com/mistralai/mistral-vibe/issues/1704).
-- **A cancelled turn finishes as `error`, not as an interrupted turn.** The turn is torn down correctly — the session
-  stays usable, the next prompt answers, and the child returns to the baseline process count — but the assistant message
-  carries `finish: "error"` and the running tool `status: "error"`, so a client cannot tell a cancel from a failure.
 - **A forced cancel restarts the child.** On cancel the plugin sends `session/cancel` and waits a bounded time. If the
   prompt does not settle, or the child's tree holds anything besides `vibe-acp`, the tree is terminated; the next turn
   joins that retirement, respawns and `session/load`s the session. A cancelled turn's external effects and cache state
