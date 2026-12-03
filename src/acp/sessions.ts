@@ -592,9 +592,9 @@ export class Sessions {
   private readonly parks = new Map<string, Park>()
   private parkSeq = 0
   /**
-   * Plans published so far, so no two `todowrite` ids repeat within a session
-   * (§3.6). It lives on `Sessions`, not on the turn, for the same reason `parkSeq`
-   * does: the panel outlives the turn that last wrote it.
+   * Plans published so far, so no two `todowrite` ids repeat within one plugin
+   * instance (§3.6). It lives on `Sessions`, not on the turn, for the same reason
+   * `parkSeq` does: the panel outlives the turn that last wrote it.
    */
   private planSeq = 0
   /**
@@ -1838,10 +1838,7 @@ export class Sessions {
         // travel; a plan entry's `priority` has no reader on that side.
         const entries = update.entries
         if (!Array.isArray(entries)) return
-        const todos = entries.map((entry: { content?: unknown; status?: unknown }) => ({
-          content: entry.content,
-          status: entry.status,
-        }))
+        const todos = entries.map(({ content, status }) => ({ content, status }))
         const id = `vibe-plan-${++this.planSeq}`
         live.emit({ type: "tool-call", id, tool: "todowrite", input: { todos } })
         live.emit({ type: "tool-result", id, tool: "todowrite", text: "", isError: false })
