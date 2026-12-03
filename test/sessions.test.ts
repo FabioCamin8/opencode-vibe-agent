@@ -803,6 +803,24 @@ describe("retry notices", () => {
     expect(text(result.parts)).toContain("answer")
     await h.dispose()
   })
+
+  test("a notice that names another session says nothing", async () => {
+    // A lineage restart retires the old child under a turn that is already live and has not
+    // prompted yet, so a notice still on that child's wire names the session the restart
+    // left behind. It belongs to no turn here, and must not print in this one.
+    const h = harness({
+      turns: [
+        [{ retrying: { sessionId: "sess-other", category: "rate_limit", detail: "slow down" } }, { text: "answer" }],
+      ],
+    })
+    const result = await h.settle({ prompt: userPrompt("go") })
+
+    expect(result.error).toBeUndefined()
+    expect(text(result.parts)).not.toContain("Vibe is retrying")
+    // The turn's own answer is all that is left, unchanged.
+    expect(text(result.parts)).toContain("answer")
+    await h.dispose()
+  })
 })
 
 describe("A9 streaming and usage", () => {

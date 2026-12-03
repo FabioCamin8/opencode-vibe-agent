@@ -1717,10 +1717,21 @@ export class Sessions {
   /**
    * Vibe's own retry notice (`_session/retrying`): a text part in the turn it belongs to,
    * the way §3.4's restart notice is one, so a retry has a reason on screen where the wait
-   * is spent. A notice that arrives with no turn live has nothing to say it in.
+   * is spent. Only the turn that prompted into that session is its reader: a lineage
+   * restart retires the old child under a turn that is already live and has not prompted
+   * yet, so a notice still on that child's wire names the session the restart left behind.
    */
   private retrying(entry: Entry, notice: RetryingNotification): void {
-    entry.live?.emit({ type: "text", text: `\n[Vibe is retrying: ${notice.category}: ${notice.detail}]\n` })
+    const live = entry.live
+    // The rule the stream follows: a fenced, finished or not-yet-delivered turn is not the
+    // one a notice from this session belongs to (§3.5).
+    if (live === undefined || live.fenced.value || live.finished.value || !live.delivered) return
+    if (entry.vibeSessionId !== undefined && notice.sessionId !== entry.vibeSessionId) return
+    // Only a string category and detail are the notice; anything else would print as junk.
+    const category = valueOf(notice, "category")
+    const detail = valueOf(notice, "detail")
+    if (category === undefined || detail === undefined) return
+    live.emit({ type: "text", text: `\n[Vibe is retrying: ${category}: ${detail}]\n` })
   }
 
   private update(entry: Entry, sessionId: string, update: Record<string, unknown> & { sessionUpdate?: string }): void {

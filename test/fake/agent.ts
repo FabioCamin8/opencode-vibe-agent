@@ -50,7 +50,8 @@
 //   { "profile": { "model": "m2", "mode": "auto-approve" } }  // unsolicited switch
 //   { "usage": { "promptTokens": 10, "completionTokens": 2 } }
 //   { "retrying": { "category": "rate_limit", "detail": "slow down" } }
-//                                  // Vibe's `_session/retrying` extension notice
+//                                  // Vibe's `_session/retrying` extension notice; its
+//                                  // `sessionId` defaults to the session being prompted
 //   { "permission": { "id": "c1", "scope": ["outside_directory"] } }
 //   { "permissions": [{ "id": "c1" }, { "id": "c2" }] }   // concurrent asks
 //   { "backgroundPermission": { "id": "c1" } }            // ask, without waiting
@@ -266,8 +267,12 @@ interface Step {
   /** An unsolicited profile switch: Vibe re-pushes the whole selector. */
   readonly profile?: { readonly model?: string; readonly mode?: string }
   readonly usage?: Record<string, unknown>
-  /** Vibe's `_session/retrying` extension notice, sent mid-turn while it retries. */
-  readonly retrying?: { readonly category: string; readonly detail: string }
+  /**
+   * Vibe's `_session/retrying` extension notice, sent mid-turn while it retries. A step
+   * that names its own `sessionId` scripts a notice still on the wire from a session the
+   * turn no longer serves, as a lineage restart leaves behind.
+   */
+  readonly retrying?: { readonly category: string; readonly detail: string; readonly sessionId?: string }
   readonly permission?: Ask
   readonly permissions?: ReadonlyArray<Ask>
   readonly backgroundPermission?: Ask
@@ -704,7 +709,11 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
     if (step.retrying !== undefined) {
       // An extension notification: the `_` prefix is what makes it one
       // (`vibe/acp/agent.py:478-481,905-914`).
-      notify("_session/retrying", { sessionId, category: step.retrying.category, detail: step.retrying.detail })
+      notify("_session/retrying", {
+        sessionId: step.retrying.sessionId ?? sessionId,
+        category: step.retrying.category,
+        detail: step.retrying.detail,
+      })
       continue
     }
     if (step.permission) {
