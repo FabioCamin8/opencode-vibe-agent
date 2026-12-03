@@ -9,7 +9,7 @@
 
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
-import { CLIENT_INFO, PACKAGE_NAME, parsePrestart } from "../src/config.ts"
+import { CLIENT_INFO, PACKAGE_NAME, PRESTART_REFUSAL, isPrestart } from "../src/config.ts"
 
 /** The manifest this package ships as, read independently of the plugin. */
 const MANIFEST = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
@@ -27,16 +27,23 @@ describe("the client identity", () => {
 })
 
 describe("the prestart option", () => {
+  // What the guard answers is whether the value is usable, not what the spare then does:
+  // absent and either boolean are usable, everything else is activation's refusal. Absent
+  // resolves to on at that call site, which is the one thing the guard cannot say.
   test.each([
     [undefined, true],
     [true, true],
-    [false, false],
-  ])("parsePrestart(%p) is %p", (value, expected) => {
-    expect(parsePrestart(value)).toBe(expected)
+    [false, true],
+    ["yes", false],
+    [1, false],
+    [null, false],
+  ])("isPrestart(%p) is %p", (value, expected) => {
+    expect(isPrestart(value)).toBe(expected)
   })
 
-  test("parsePrestart rejects a non-boolean", () => {
-    // A stray string is a configuration error, not a silently enabled spare.
-    expect(() => parsePrestart("yes")).toThrow("`prestart`")
+  test("the refusal names the option and the two values it takes", () => {
+    // Activation raises this exact sentence, so it is what a user has to act on. A stray
+    // string is a configuration error, never a silently enabled spare.
+    expect(PRESTART_REFUSAL).toBe("vibe-agent: the `prestart` plugin option must be true or false")
   })
 })

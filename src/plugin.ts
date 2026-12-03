@@ -36,7 +36,8 @@ import {
   VIBE_NOT_INSTALLED,
   VIBE_OUTDATED,
   WAKE_CHANNEL,
-  parsePrestart,
+  PRESTART_REFUSAL,
+  isPrestart,
   type HostToolsDecision,
 } from "./config.ts"
 import {
@@ -100,9 +101,11 @@ export default Plugin.define({
       const binary = resolved.runtime?.binary
       const args = argsOption(options.args)
       const env = process.env
-      // On by default; a value that is not a boolean fails activation here, before any
-      // child is started on the strength of it.
-      const prestart = parsePrestart(options.prestart)
+      // The spare is on unless the option says otherwise; a value that is neither absent
+      // nor a boolean fails activation here, before any child is started on its strength.
+      const raw = options.prestart
+      if (!isPrestart(raw)) throw new Error(PRESTART_REFUSAL)
+      const prestart = raw ?? true
 
       // The host's storage domain is Effect-based; the session registry is plain
       // promises, so this is the one adapter between them.

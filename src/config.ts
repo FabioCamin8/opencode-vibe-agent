@@ -231,16 +231,19 @@ export function decideHostTools(value: unknown): HostToolsDecision {
 }
 
 /**
- * What the `prestart` option means (ARCHITECTURE §3.1): absent is on, a boolean is
- * itself, anything else is a configuration error. The spare costs one idle `vibe-acp`
- * per OpenCode instance, so the switch that turns it off is read here, before any
- * runtime is started.
+ * What a `prestart` value may be (ARCHITECTURE §3.1): absent, which means on, or a boolean,
+ * which means itself. A type guard rather than a parser, so the value keeps its type where it
+ * is read and the call site decides what a wrong one costs.
  */
-export function parsePrestart(value: unknown): boolean {
-  if (value === undefined) return true
-  if (typeof value === "boolean") return value
-  throw new Error("vibe-agent: the `prestart` plugin option must be true or false")
+export function isPrestart(value: unknown): value is boolean | undefined {
+  return value === undefined || value === true || value === false
 }
+
+/**
+ * The one sentence a `prestart` value that is neither costs at activation. It lives here, so
+ * the guard and the refusal a user reads cannot drift apart.
+ */
+export const PRESTART_REFUSAL = "vibe-agent: the `prestart` plugin option must be true or false"
 
 /**
  * The name of the private stdio MCP server that exposes the allowlisted host
