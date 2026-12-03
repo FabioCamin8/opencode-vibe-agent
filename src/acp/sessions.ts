@@ -36,6 +36,7 @@ import {
   type PermissionAnswer,
   type PermissionRequest,
   type PromptResponse,
+  type RetryingNotification,
   type SessionResponse,
   type WorkspaceTrust,
   workspaceTrust,
@@ -1420,6 +1421,7 @@ export class Sessions {
       owner: this.owner,
       seam: launcher.seam,
       onUpdate: (notification) => this.update(entry, notification.sessionId, notification.update),
+      onRetrying: (notice) => this.retrying(entry, notice),
       onPermission: (request) => this.permission(entry, request),
     })
     entry.child = client
@@ -1705,6 +1707,15 @@ export class Sessions {
   }
 
   // -------------------------------------------------------------------- stream
+
+  /**
+   * Vibe's own retry notice (`_session/retrying`): a text part in the turn it belongs to,
+   * the way §3.4's restart notice is one, so a retry has a reason on screen where the wait
+   * is spent. A notice that arrives with no turn live has nothing to say it in.
+   */
+  private retrying(entry: Entry, notice: RetryingNotification): void {
+    entry.live?.emit({ type: "text", text: `\n[Vibe is retrying: ${notice.category}: ${notice.detail}]\n` })
+  }
 
   private update(entry: Entry, sessionId: string, update: Record<string, unknown> & { sessionUpdate?: string }): void {
     if (entry.vibeSessionId !== undefined && sessionId !== entry.vibeSessionId) return

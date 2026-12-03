@@ -785,6 +785,26 @@ describe("A7 lineage", () => {
   })
 })
 
+describe("retry notices", () => {
+  test("a retrying turn shows Vibe's notice as a text part of that turn", async () => {
+    // `_session/retrying` is an extension notification (`vibe/acp/agent.py:478-481,905-914`)
+    // that arrives mid-turn, while the retry is being waited on.
+    const h = harness({
+      turns: [[{ retrying: { category: "rate_limit", detail: "slow down" } }, { text: "answer" }]],
+    })
+    const result = await h.settle({ prompt: userPrompt("go") })
+
+    expect(result.error).toBeUndefined()
+    // One part of its own, wrapped in the newlines that keep it off the answer's line.
+    expect(parts(result.parts, "text-delta").map((part) => part.delta)).toContain(
+      "\n[Vibe is retrying: rate_limit: slow down]\n",
+    )
+    // The notice changes nothing about the turn's own answer.
+    expect(text(result.parts)).toContain("answer")
+    await h.dispose()
+  })
+})
+
 describe("A9 streaming and usage", () => {
   test("text, reasoning and one call are streamed once each", async () => {
     const h = harness({
