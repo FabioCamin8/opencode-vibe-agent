@@ -1914,7 +1914,8 @@ export class Sessions {
    * `other` becomes `unknown` and is reported as invalid output
    * (`core/src/aisdk.ts:895-897`, `core/src/session/runner/step.ts:212-222`) — and a
    * failed one stays `other` because its error is thrown separately and must not be
-   * hidden behind a normal stop.
+   * hidden behind a normal stop. Both come from `finishReason`, so this path and a
+   * turn that answered share one mapping.
    */
   private stopped(live: Live, reason: "cancelled" | "failed", usage: LanguageModelV3Usage): void {
     if (live.finished.value) return
@@ -1922,7 +1923,7 @@ export class Sessions {
     // What Vibe already counted is not lost because the turn ended early: the
     // counters the turn did report travel with its finish.
     if (usage !== EMPTY_USAGE) live.emit({ type: "usage", usage })
-    live.emit({ type: "finish", reason: reason === "cancelled" ? "stop" : "other", raw: reason })
+    live.emit({ type: "finish", reason: finishReason(reason), raw: reason })
   }
 
   // --------------------------------------------------------------- permissions
