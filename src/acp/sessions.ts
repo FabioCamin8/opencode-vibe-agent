@@ -12,7 +12,7 @@
 // retirement before it respawns. A process this plugin did not start is never
 // signalled.
 
-import { createHash } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import { statSync } from "node:fs"
 import { isAbsolute } from "node:path"
 import type { LanguageModelV3Prompt, LanguageModelV3Usage } from "@ai-sdk/provider"
@@ -617,6 +617,13 @@ export class Sessions {
    * `parkSeq` does: the panel outlives the turn that last wrote it.
    */
   private planSeq = 0
+  /**
+   * This instance's half of a plan id. `planSeq` starts at 1 again after a reload, and a
+   * reload goes on serving the same OpenCode session, so the counter alone would hand the
+   * host an id it has already seen. Six hex characters keep that out of reach; the id is
+   * only ever an identifier the panel settles.
+   */
+  private readonly planTag = randomBytes(3).toString("hex")
   /**
    * Background-notification ids seen on the bus but not yet delivered, per
    * OpenCode session (§3.9). The `context` hook intersects this with a
@@ -1863,9 +1870,12 @@ export class Sessions {
    */
   private retrying(entry: Entry, notice: RetryingNotification): void {
     const live = entry.live
-    // The rule the stream follows: a fenced, finished or not-yet-delivered turn is not the
-    // one a notice from this session belongs to (§3.5).
-    if (live === undefined || live.fenced.value || live.finished.value || !live.delivered) return
+    // The rule the stream follows: a fenced, closing, finished or not-yet-delivered turn
+    // is not the one a notice from this session belongs to (§3.5). A steered turn is
+    // closing, and its retry is not something the user is waiting for any more.
+    if (live === undefined || live.fenced.value || live.closing.value || live.finished.value || !live.delivered) {
+      return
+    }
     if (entry.vibeSessionId !== undefined && notice.sessionId !== entry.vibeSessionId) return
     // Only a string category and detail are the notice; anything else would print as junk.
     const category = valueOf(notice, "category")
@@ -1981,10 +1991,14 @@ export class Sessions {
         // arrives as that call and is settled in the same breath — a todo write the
         // host must not run itself (§3.6). Only the two fields that panel reads
         // travel; a plan entry's `priority` has no reader on that side.
+        //
+        // A closing turn publishes none: a steer ends the turn whose panel this was, and
+        // a todo write the turn did not finish would outlive it, like the text it sends.
+        if (live.closing.value) return
         const entries = update.entries
         if (!Array.isArray(entries)) return
         const todos = entries.map(({ content, status }) => ({ content, status }))
-        const id = `vibe-plan-${++this.planSeq}`
+        const id = `vibe-plan-${this.planTag}-${++this.planSeq}`
         live.emit({ type: "tool-call", id, tool: "todowrite", input: { todos } })
         live.emit({ type: "tool-result", id, tool: "todowrite", text: "", isError: false })
         return

@@ -48,6 +48,12 @@ function count(h: Harness, kind: string): number {
 /** The session id the fake hands out first. */
 const FIRST = "sess-1"
 
+/** The prefix a plan id carries: this plugin instance's tag, without its counter. */
+function planTag(list: readonly LanguageModelV3StreamPart[]) {
+  const id = String(toolCalls(list)[0]?.toolCallId)
+  return id.slice(0, id.lastIndexOf("-"))
+}
+
 /** The `seen` value the registry would store after delivering one prompt. */
 function seenOf(prompt: LanguageModelV3Prompt, count: number) {
   const users = transcript(prompt).users
@@ -1031,7 +1037,11 @@ describe("A9 streaming and usage", () => {
 
     const calls = toolCalls(first)
     expect(calls).toHaveLength(1)
-    expect(calls[0]).toMatchObject({ toolCallId: "vibe-plan-1", toolName: "todowrite", providerExecuted: true })
+    // The instance's own tag leads the id, and the counter follows it: a reload restarts
+    // the counter, so only the tag keeps the host from seeing an id twice.
+    const tag = planTag(first)
+    expect(tag).toMatch(/^vibe-plan-[0-9a-f]{6}$/)
+    expect(calls[0]).toMatchObject({ toolCallId: `${tag}-1`, toolName: "todowrite", providerExecuted: true })
     expect(JSON.parse(calls[0]!.input)).toEqual({
       todos: [
         { content: "read the tests", status: "in_progress" },
@@ -1043,24 +1053,39 @@ describe("A9 streaming and usage", () => {
     const at = first.findIndex((part) => part.type === "tool-call")
     expect(first[at + 1]).toMatchObject({
       type: "tool-result",
-      toolCallId: "vibe-plan-1",
+      toolCallId: `${tag}-1`,
       toolName: "todowrite",
       isError: false,
     })
     // The counter lives on the session: a later turn's plan cannot reuse an id
     // OpenCode has already seen.
-    expect(toolCalls(second)[0]).toMatchObject({ toolCallId: "vibe-plan-2", toolName: "todowrite" })
+    expect(toolCalls(second)[0]).toMatchObject({ toolCallId: `${tag}-2`, toolName: "todowrite" })
     expect(JSON.parse(toolCalls(second)[0]!.input)).toEqual({ todos: [{ content: "run them", status: "completed" }] })
     // An empty plan is still a plan: it clears the panel rather than leaving the
     // last one standing.
-    expect(toolCalls(third)[0]).toMatchObject({ toolCallId: "vibe-plan-3", toolName: "todowrite", providerExecuted: true })
+    expect(toolCalls(third)[0]).toMatchObject({ toolCallId: `${tag}-3`, toolName: "todowrite", providerExecuted: true })
     expect(JSON.parse(toolCalls(third)[0]!.input)).toEqual({ todos: [] })
     expect(parts(third, "tool-result")[0]).toMatchObject({
-      toolCallId: "vibe-plan-3",
+      toolCallId: `${tag}-3`,
       toolName: "todowrite",
       isError: false,
     })
     await h.dispose()
+  })
+
+  test("a reloaded plugin's plan ids cannot repeat one the host already saw", async () => {
+    const storage = new MemoryStorage()
+    const first = harness({ turns: [[{ plan: [{ content: "a", status: "pending" }] }]] }, { storage })
+    const before = planTag(await driveTurn(first.sessions, { prompt: userPrompt("go") }))
+    await first.dispose()
+    // The same OpenCode session, served by a new plugin instance: its counter starts at 1
+    // again, so the tag is the only thing keeping the id from repeating.
+    const second = harness({ turns: [[{ plan: [{ content: "b", status: "pending" }] }]] }, { storage })
+    const reloaded = await driveTurn(second.sessions, { prompt: conversation("go", "again") })
+    expect(planTag(reloaded)).toMatch(/^vibe-plan-[0-9a-f]{6}$/)
+    expect(planTag(reloaded)).not.toBe(before)
+    expect(toolCalls(reloaded)[0]!.toolCallId).toBe(`${planTag(reloaded)}-1`)
+    await second.dispose()
   })
 
   test("per-turn output is the difference from the baseline, and input the final call's prompt", async () => {

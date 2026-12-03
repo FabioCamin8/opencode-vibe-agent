@@ -555,8 +555,9 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   session, so neither the child nor the conversation is lost. The cancelled turn ends as a normal stop, keeps what it
   had already streamed, and any tool call it was running is settled as an error. A message sent with
   `delivery: "queue"`, a notification from a background child, and a session with no turn running all leave the running
-  turn alone. A steer typed while a bridged host-tool call runs is delivered by the continuation that carries the tool
-  result, so that call is not cancelled.
+  turn alone; a delivery change that promotes anything to `steer` cancels it, because that event carries no item type
+  and a compaction or a background result promoted that way steers like a typed message. A steer typed while a bridged
+  host-tool call runs is delivered by the continuation that carries the tool result, so that call is not cancelled.
 - **Interrupted turns end safely; they are not resumed automatically.** A turn cut off by a reload, a crash or a cancel
   ends without continuing the answer it was writing, and nothing is replayed on your behalf. Send another message and
   the conversation continues on the same Vibe session — the delivery accounting below is what decides whether that
