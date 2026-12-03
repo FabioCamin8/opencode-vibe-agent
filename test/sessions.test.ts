@@ -911,6 +911,38 @@ describe("A9 streaming and usage", () => {
     await h.dispose()
   })
 
+  test("a fence that retires the child still reports the turn's own output", async () => {
+    // `retire` drops the counters the dead child was started with, so a turn that is
+    // fenced after the retirement has no baseline left in the entry. Its output is still
+    // the delta from the baseline the child ran on: reading the reset one reports the
+    // session's whole total as this turn's, and carrying it back would keep a dead
+    // child's counters as the next turn's starting point.
+    const h = harness(
+      {
+        onCancel: "hang",
+        turns: [
+          [{ usage: { promptTokens: 100, completionTokens: 100, used: 200 } }, { text: "a" }],
+          [{ usage: { promptTokens: 160, completionTokens: 130 } }, { afterMs: 60_000 }],
+        ],
+      },
+      { cancelSettleMs: 100 },
+    )
+    const first = await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    expect(finish(first)!.usage.outputTokens.total).toBe(100)
+    const abort = new AbortController()
+    const second = settleTurn(h.sessions, { prompt: conversation("one", "two"), signal: abort.signal })
+    // The snapshot is out before the fence, so only the retired baseline can make this
+    // turn's output look like the session's. `session/new` sent one of its own and
+    // turn 1's step another, so this is the third.
+    await waitFor(() => (h.prompts().length === 2 ? true : undefined))
+    await waitFor(() => (count(h, "usage_update") >= 3 ? true : undefined))
+    abort.abort()
+    const result = await second
+    expect(result.error).toBeUndefined()
+    expect(finish(result.parts)!.usage.outputTokens.total).toBe(30)
+    await h.dispose()
+  })
+
   test("a failed turn's counters advance the baseline, so the next turn is not charged", async () => {
     const h = harness({
       usages: [{ inputTokens: 100, outputTokens: 10 }, null, { inputTokens: 40, outputTokens: 10 }],

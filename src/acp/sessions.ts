@@ -261,6 +261,12 @@ interface Live {
   /** Vibe's measurement of its newest model call (`usage_update.used`), if any. */
   context?: number
   /**
+   * The baseline this turn's counters are measured from, set only when a retirement took
+   * the entry's copy away with the child: the turn still reports against it, while the
+   * entry starts the next turn from whatever it loads (§3.6).
+   */
+  baseline?: Counts
+  /**
    * Resolves when a cancelled turn abandons its prompt: a retired child may never
    * answer it, so the turn must not wait for a reply that cannot come (§3.5).
    */
@@ -1187,6 +1193,8 @@ export class Sessions {
     input.signal.addEventListener("abort", onAbort, { once: true })
     let failure: unknown
     let response: PromptResponse | undefined
+    /** The child this turn's prompt went to, so a retirement is visible at settle time. */
+    let child: AcpClient | undefined
     try {
       // A lineage restart begins on a child of its own: the old Vibe session's
       // child is retired before the seeded session opens (§3.4).
@@ -1255,6 +1263,9 @@ export class Sessions {
         await this.unmark(entry)
         throw error
       }
+      // The child this turn's prompt goes to, so the settle block can tell a kept child
+      // from a retired one: `retire` clears the entry's child (§3.6).
+      child = client
       const pending = this.dispatch(client, entry, opened.sessionId, content(text, images), live)
       // Dispatched from here on: the prompt is out, but only Vibe's evidence — or its
       // answer — establishes that it was taken, which is what the record follows.
@@ -1320,16 +1331,21 @@ export class Sessions {
       // A turn that settled for any reason still consumed what Vibe counted: the
       // next turn's delta starts where this one ended (§3.6).
       const cumulative = live.usage
+      // The baseline this turn's counters are measured from. A retirement takes the
+      // entry's copy away with the child, so `retire` leaves it on the turn (§3.6).
+      const baseline = live.baseline ?? entry.baseline
       // The reply holds that turn's own delta, never the session's counters
       // (`vibe/acp/agent.py:1906-1914`), so it can only speak for the output of a turn
       // that reported no snapshot at all.
       const usage =
-        lastCallUsage(cumulative, live.before, live.context, entry.baseline) ??
+        lastCallUsage(cumulative, live.before, live.context, baseline) ??
         outputUsage(countsFromResponse(response?.usage)) ??
         EMPTY_USAGE
       // A snapshot that omits a counter leaves that counter's baseline where it
-      // was, so the omission never becomes a spike in a later turn.
-      entry.baseline = carryCounters(cumulative, entry.baseline)
+      // was, so the omission never becomes a spike in a later turn. Only a child that is
+      // still there keeps this turn's counters: a retirement reset the baseline on
+      // purpose, and writing a dead child's counters back would override that reset.
+      if (child !== undefined && entry.child === child) entry.baseline = carryCounters(cumulative, baseline)
       // The finish is emitted from the state the turn ended in: a fence that raced
       // the closing path still reports a normal stop, never `other`, which OpenCode
       // reads as an unknown finish reason and reports as a provider failure.
@@ -2494,6 +2510,10 @@ export class Sessions {
     entry.options = undefined
     entry.pinned = undefined
     entry.checkedModel = undefined
+    // The counters this child wrote are gone with it, so the entry starts the next turn
+    // from what it loads. The turn that ran on this child still reports against them, so
+    // they move to it instead of being dropped (§3.6).
+    if (entry.live !== undefined && entry.live.baseline === undefined) entry.live.baseline = entry.baseline
     entry.baseline = undefined
     const closing = this.closing(entry, client, mode)
     entry.closing = closing
