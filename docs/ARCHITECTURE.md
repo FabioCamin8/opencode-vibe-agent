@@ -420,9 +420,10 @@ not list keeps OpenCode's 200 000 default.
 
 A project-level `session.compaction.buffer` did not take effect in either of two live workspaces while manual
 compaction on the same session succeeded, so automatic compaction relies on the per-model `auto_compact_threshold` Vibe
-reports. A cancelled turn ends with `finish: "error"` rather than an interrupted finish, although the session survives
-and the child is retired (§3.5). Skills are advertised by both sides: OpenCode's catalogue is forwarded with the system
-prompt while Vibe lists what it discovers itself, so a role whose catalogue is broad can load skills the host already
+reports. A turn Vibe ends deliberately — `cancelled`, `refusal` or `max_turn_requests`, as `end_turn` — finishes
+with `stop` (`max_tokens` with `length`), never the `other` the host reports as a provider failure, although a
+cancelled turn still retires the child and the session survives (§3.5). Skills are advertised by both sides: OpenCode's
+catalogue is forwarded with the system prompt while Vibe lists what it discovers itself, so a role whose catalogue is broad can load skills the host already
 described; the per-role catalogue belongs to the host's agent configuration. A plugin reload interrupts a running turn
 and does not resume its stream (§3.8): the delivered messages survive, so the next message continues the session, but
 the interrupted answer is not continued. Reconciliation is positive-only — a replay that does not end with the marker's

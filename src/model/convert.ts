@@ -362,10 +362,17 @@ export function outputUsage(counts: Counts | undefined): LanguageModelV3Usage | 
   return counts?.output === undefined ? undefined : usageOf({ output: counts.output })
 }
 
-/** Vibe's `stopReason` in the AI SDK's vocabulary. */
+/**
+ * Vibe's `stopReason` in the AI SDK's vocabulary. Every deliberate ending is a
+ * `stop` for the host: `other` reads as an unknown reason there and is reported
+ * as a provider failure.
+ */
 export function finishReason(stopReason: string | undefined): FinishReason {
   switch (stopReason) {
     case "end_turn":
+    case "cancelled":
+    case "refusal":
+    case "max_turn_requests":
       return "stop"
     case "max_tokens":
       return "length"

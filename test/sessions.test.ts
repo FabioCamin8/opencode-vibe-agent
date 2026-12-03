@@ -12,6 +12,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { AGENT_HEADER, KIND_HEADER, ROUTE_HEADER, SESSION_HEADER, STORAGE_SESSION } from "../src/config.ts"
 import { NOTICE, followUp, transcript } from "../src/model/prompt.ts"
+import { finishReason, type FinishReason } from "../src/model/convert.ts"
 import { VibeLanguageModel } from "../src/model/language-model.ts"
 import { running } from "../src/runtime/process.ts"
 import { register, retire } from "../src/runtime/router.ts"
@@ -1087,6 +1088,24 @@ describe("A9 streaming and usage", () => {
     expect(finish(result)!.usage.inputTokens.cacheRead).toBe(60)
     expect(finish(result)!.usage.inputTokens.noCache).toBeUndefined()
     await h.dispose()
+  })
+})
+
+// A turn Vibe ends deliberately — cancelled, refused, or out of turn budget — is a
+// normal stop for the host: `other` reads there as an unknown finish reason and is
+// reported as a provider failure (ARCHITECTURE §6).
+describe("stop reasons", () => {
+  const rows: ReadonlyArray<[string | undefined, FinishReason]> = [
+    ["end_turn", "stop"],
+    ["cancelled", "stop"],
+    ["refusal", "stop"],
+    ["max_turn_requests", "stop"],
+    ["max_tokens", "length"],
+    ["something_new", "other"],
+    [undefined, "other"],
+  ]
+  test.each(rows)("stopReason %p maps to %p", (raw, unified) => {
+    expect(finishReason(raw)).toBe(unified)
   })
 })
 
