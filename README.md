@@ -421,22 +421,20 @@ recognise.
 
 ## Vibe commands
 
-Vibe's own slash commands are registered as OpenCode commands under a `vibe-` prefix, because OpenCode's own commands
-take the plain names — `/compact` among them. Each one sends `/<name>` and whatever you typed after it into the current
-Vibe session:
+Vibe's commands that OpenCode lacks are registered as OpenCode commands under a `vibe-` prefix, because OpenCode's own
+commands take the plain names. Each one sends `/<name>` and whatever you typed after it into the current Vibe session:
 
 | Command | What it does |
 | --- | --- |
-| `/vibe-help` | Lists Vibe's commands and keyboard shortcuts. |
-| `/vibe-compact [instructions]` | Compacts the conversation by summarizing; your instructions guide the summary. |
 | `/vibe-usage` | Shows Vibe plan usage and when it resets. |
-| `/vibe-retry [instructions]` | Retries a failed or interrupted response. |
 | `/vibe-mcp [status \| login <alias> \| logout <alias>]` | Shows MCP OAuth status, logs in to a server, or logs one out. |
 | `/vibe-reload` | Reloads Vibe's configuration, agent instructions and skills from disk. |
 | `/vibe-log` | Shows the path to the current session's log directory. |
 
-Vibe's other commands are not registered: `/proxy-setup`, `/leanstall`, `/unleanstall` and `/data-retention` typed in a
-session reach Vibe as text and run there, as long as OpenCode has no command of that name.
+Vibe's other commands are not registered: `/proxy-setup`, `/leanstall`, `/unleanstall`, `/data-retention`, `/help` and
+`/retry` typed in a session reach Vibe as text and run there, as long as OpenCode has no command of that name.
+`/compact` runs OpenCode's own compaction, which needs a non-Vibe `agents.compaction.model`
+([Title and compaction need a non-Vibe model](#title-and-compaction-need-a-non-vibe-model)).
 
 The list is offered for every model in the location; with a non-Vibe model selected the text goes to that model
 unchanged. Whether a command steers or queues is OpenCode's own delivery setting for the message: a steered command

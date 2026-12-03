@@ -417,21 +417,13 @@ describe("the Vibe commands", () => {
     expect(commandText(name, args)).toBe(text)
   })
 
-  test("the seven commands, in Vibe's own order", () => {
-    expect(VIBE_COMMANDS.map((command) => command.name)).toEqual([
-      "help",
-      "compact",
-      "usage",
-      "retry",
-      "mcp",
-      "reload",
-      "log",
-    ])
+  test("the four commands OpenCode lacks, in Vibe's own order", () => {
+    expect(VIBE_COMMANDS.map((command) => command.name)).toEqual(["usage", "mcp", "reload", "log"])
     // A description is what the command picker shows, so none may be blank.
     expect(VIBE_COMMANDS.every((command) => command.description.length > 0)).toBe(true)
   })
 
-  test("activation registers them as the commands the picker lists", async () => {
+  test("registerCommands adds one entry per command, as the picker lists them", async () => {
     const { domain, added } = recordingCommands()
     await Effect.runPromise(Effect.scoped(registerCommands(domain, { prompt: () => Effect.void })))
     expect(added.map((entry) => entry.name)).toEqual(VIBE_COMMANDS.map((command) => `vibe-${command.name}`))
@@ -444,12 +436,12 @@ describe("the Vibe commands", () => {
     const { domain, added } = recordingCommands()
     const { submitter, submitted } = recordingPrompt()
     await Effect.runPromise(Effect.scoped(registerCommands(domain, submitter)))
-    const compact = added.find((entry) => entry.name === "vibe-compact")
-    if (compact === undefined) throw new Error("vibe-compact was not registered")
+    const mcp = added.find((entry) => entry.name === "vibe-mcp")
+    if (mcp === undefined) throw new Error("vibe-mcp was not registered")
     await Effect.runPromise(
-      compact.execute({ sessionID: "session-1", prompt: { text: "  keep the API notes " }, delivery: "steer" }),
+      mcp.execute({ sessionID: "session-1", prompt: { text: "  login flow " }, delivery: "steer" }),
     )
-    expect(submitted).toEqual([{ sessionID: "session-1", text: "/compact keep the API notes", delivery: "steer" }])
+    expect(submitted).toEqual([{ sessionID: "session-1", text: "/mcp login flow", delivery: "steer" }])
   })
 })
 

@@ -93,17 +93,16 @@ export function parseMode(value: unknown): ApprovalMode {
 }
 
 /**
- * Vibe's own slash commands, registered as OpenCode commands named `vibe-<name>`
- * (`.upstream/mistral-vibe/vibe/acp/commands/registry.py:52-115`). The prefix keeps
- * them apart from OpenCode's commands, which take the bare names — `/compact` is one
- * of OpenCode's. The descriptions are Vibe's, shortened to the one line a command
- * picker shows.
+ * The Vibe commands OpenCode lacks, registered as OpenCode commands named
+ * `vibe-<name>` (`.upstream/mistral-vibe/vibe/acp/commands/registry.py:52-115`). The
+ * rest are left out on purpose: `/compact` already compacts a session on this provider
+ * and a second compact command confuses people, `/help` mostly lists Vibe's terminal
+ * shortcuts, which do not apply here, and `/retry` would make OpenCode record a second
+ * answer. The prefix keeps these apart from OpenCode's commands, which take the plain
+ * names. The descriptions are Vibe's, shortened to the one line a command picker shows.
  */
 export const VIBE_COMMANDS: ReadonlyArray<{ name: string; description: string }> = [
-  { name: "help", description: "Show Vibe's commands and keyboard shortcuts" },
-  { name: "compact", description: "Compact the conversation by summarizing, optionally with instructions to guide it" },
   { name: "usage", description: "Show Vibe plan usage and when it resets" },
-  { name: "retry", description: "Retry a failed or interrupted response, optionally with additional instructions" },
   { name: "mcp", description: "Show MCP OAuth status, log in to a server, or log one out" },
   { name: "reload", description: "Reload Vibe's configuration, agent instructions and skills from disk" },
   { name: "log", description: "Show the path to the current session's log directory" },
@@ -112,8 +111,8 @@ export const VIBE_COMMANDS: ReadonlyArray<{ name: string; description: string }>
 /**
  * What a registered command submits: `/<name>`, then the arguments typed after it when
  * there are any. Vibe reads a command out of a prompt only when the prompt opens with
- * `/name` (`.upstream/mistral-vibe/vibe/acp/commands/controller.py:123-126`), so the
- * command has to be the whole prompt.
+ * `/name`, arguments following
+ * (`.upstream/mistral-vibe/vibe/acp/commands/controller.py:123-126`).
  */
 export function commandText(name: string, args: string): string {
   const trimmed = args.trim()
