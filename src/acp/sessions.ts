@@ -1307,6 +1307,16 @@ export class Sessions {
       if (live.accepted === true) this.commitWakes(entry, live)
       const stored =
         live.accepted === true ? await this.persist(entry, seenOf(plan.keys), live.messages) : undefined
+      // A fenced turn is not over until its cancellation path has decided whether
+      // the child is kept: otherwise the next turn on this session could start
+      // while the retirement is in flight and reuse a child being terminated.
+      if (live.stop) await live.stop
+      // Then, and only then, what the turn counted. Vibe sends `usage_update`
+      // fire-and-forget (`vibe/acp/agent.py:1947`), so a snapshot that lands across the
+      // fence above is absorbed by `update` while the turn is still the live one; reading
+      // it here keeps the finish and the next baseline on that snapshot, and leaves only
+      // the synchronous emit between the baseline write and `finished`.
+      //
       // A turn that settled for any reason still consumed what Vibe counted: the
       // next turn's delta starts where this one ended (§3.6).
       const cumulative = live.usage
@@ -1320,10 +1330,6 @@ export class Sessions {
       // A snapshot that omits a counter leaves that counter's baseline where it
       // was, so the omission never becomes a spike in a later turn.
       entry.baseline = carryCounters(cumulative, entry.baseline)
-      // A fenced turn is not over until its cancellation path has decided whether
-      // the child is kept: otherwise the next turn on this session could start
-      // while the retirement is in flight and reuse a child being terminated.
-      if (live.stop) await live.stop
       // The finish is emitted from the state the turn ended in: a fence that raced
       // the closing path still reports a normal stop, never `other`, which OpenCode
       // reads as an unknown finish reason and reports as a provider failure.
