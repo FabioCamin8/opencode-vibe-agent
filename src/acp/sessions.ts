@@ -278,8 +278,8 @@ interface Live {
   /** The background-notification ids this turn's prompt delivers (§3.9). */
   wakes?: readonly string[]
   /**
-   * Set when a steer arrived before this turn's prompt was sent: there was nothing to
-   * cancel yet, so the turn cancels as soon as the prompt is out (§3.5).
+   * Set when a steer arrived before Vibe had taken this turn: there was nothing to cancel
+   * yet, so the turn cancels on the first evidence that Vibe is running it (§3.5).
    */
   steer?: boolean
 }
@@ -1300,13 +1300,12 @@ export class Sessions {
       child = client
       const pending = this.dispatch(client, entry, opened.sessionId, content(text, images), live)
       // Dispatched from here on: the prompt is out, but only Vibe's evidence — or its
-      // answer — establishes that it was taken, which is what the record follows.
+      // answer — establishes that it was taken, which is what the record follows. A steer
+      // recorded before this point is not cancelled here: a cancel now would race the
+      // turn's own start and be dropped, so `update` sends it when Vibe shows it is
+      // running (§3.5).
       live.delivered = true
       live.pending = pending
-      // A steer that arrived while this turn was still setting up had nothing to
-      // cancel then: it cancels the prompt that is now out, which the host's next
-      // request carries (§3.5).
-      if (live.steer === true) this.steer(live)
       // A prompt the client abandons never answers, so the turn races its own
       // cancellation instead of waiting for a reply that cannot come.
       const settle = pending.then(
@@ -1884,6 +1883,11 @@ export class Sessions {
     const kind = update.sessionUpdate
     if (live?.delivered === true && kind !== undefined && ACCEPTANCE.has(kind)) live.accepted = true
     this.acknowledge(entry, live)
+    // A steer that arrived while this turn had nothing Vibe was running: this update is
+    // the first evidence that it is running the turn, so the cancel lands now (§3.5). It
+    // comes after `acknowledge`, which a closing turn would skip — and the acceptance this
+    // notification proves is exactly what makes the cancel safe to send.
+    if (live?.steer === true) this.steer(live)
     if (update.sessionUpdate === "usage_update") {
       const counts = countsFromUpdate(update)
       if (counts === undefined) return
@@ -2640,8 +2644,13 @@ export class Sessions {
    * follow-up start, and the late cancel would then hit the turn carrying the steer.
    * Nothing else is done to the turn either — the prompt's own `cancelled` answer ends it
    * through the settle path, which joins the fibers and keeps the child: no settle bound,
-   * no retirement, no abandon. A turn that has not prompted yet cannot be cancelled: it
-   * records the steer and cancels as soon as its prompt is out (`start`).
+   * no retirement, no abandon.
+   *
+   * A turn Vibe has not taken yet is not cancelled: the runtime ignores `session/cancel`
+   * while no turn is active (`vibe/acp/session.py:40-43`), so the cancel would be dropped
+   * and this turn would close with nothing left to end it — every later ask answered
+   * `cancelled`, every later steer swallowed. Such a turn records the steer instead, and
+   * `update` cancels on the first evidence that Vibe is running it.
    */
   private steer(live: Live): void {
     if (live.fenced.value || live.closing.value) return
@@ -2651,7 +2660,7 @@ export class Sessions {
       (park) => park.sessionID === live.sessionID && park.state === "injected",
     )
     if (parked) return
-    if (!live.delivered) {
+    if (live.accepted !== true) {
       live.steer = true
       return
     }

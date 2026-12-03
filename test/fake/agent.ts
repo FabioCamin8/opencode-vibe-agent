@@ -27,6 +27,13 @@
 //                                      // every prompt as `user_message_chunk` before it
 //                                      // runs anything, and only a silent fake can model
 //                                      // the window where no acceptance evidence exists
+//     "deafCancel": true,              // ignore `session/cancel` until the turn is
+//                                      // running, as Vibe does while no turn is active
+//                                      // (vibe/acp/session.py:40-43); the dropped cancel
+//                                      // is logged as `cancel-dropped`
+//     "echoGate": "turn-running",      // hold the acceptance echo until that marker
+//                                      // exists, so a test owns the window before the
+//                                      // turn is running instead of racing it
 //     "trust": "trusted",              // `_meta.workspace_trust.status` on session/new and
 //                                      // session/load (`"session"`, `"untrusted"`, …);
 //                                      // absent leaves `_meta` off entirely
@@ -326,6 +333,18 @@ interface Script {
    * to model the window in which dispatch is not yet acceptance.
    */
   readonly silent?: boolean
+  /**
+   * Ignore a `session/cancel` that arrives before the turn is running, as Vibe does while
+   * no turn is active (`vibe/acp/session.py:40-43`). The ignored cancel is logged as
+   * `cancel-dropped`, so a test can tell it from one that ended the turn.
+   */
+  readonly deafCancel?: boolean
+  /**
+   * Hold the acceptance echo until this marker exists in the state directory. The window
+   * in which a cancel is too early is then the test's to open, never a race against the
+   * fixture's own start-up.
+   */
+  readonly echoGate?: string
   readonly usage?: Record<string, number> | null
   /** One `PromptResponse.usage` per prompt, in order; overrides `usage`. */
   readonly usages?: ReadonlyArray<Record<string, number> | null>
@@ -409,6 +428,14 @@ let currentThinking = models[0]!.thinking?.[0]
 let currentMode = "accept-edits"
 let catalogLoaded = false
 let cancelled = false
+/**
+ * Whether this process has a turn to cancel. Vibe's `cancel_prompt` returns before it
+ * interrupts anything while no turn is active, so a cancel that arrives too early is
+ * lost: `turn_active` only becomes true once `_run_turn` has started the turn.
+ */
+let turnActive = false
+/** Whether a `session/prompt` is being served, so only its updates mark the turn active. */
+let promptServing = false
 /** Sessions that wrote their own model or level, as Vibe scopes them per session. */
 const wroteModel = new Set<string>()
 const wroteThinking = new Set<string>()
@@ -455,6 +482,9 @@ function notify(method: string, params: unknown): void {
 }
 
 function update(payload: Record<string, unknown>, sessionId: string): void {
+  // The first update a prompt sends is what makes its turn cancellable, exactly as
+  // `_run_turn` marks the turn active before it forwards anything.
+  if (promptServing) turnActive = true
   notify("session/update", { sessionId, update: payload })
 }
 
@@ -877,6 +907,7 @@ async function handle(line: string): Promise<void> {
     }
     case "session/new": {
       cancelled = false
+      turnActive = false
       const sessionId = nextSessionId()
       log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
       // Vibe spawns every declared MCP server when the session opens.
@@ -889,6 +920,7 @@ async function handle(line: string): Promise<void> {
     }
     case "session/load": {
       cancelled = false
+      turnActive = false
       const sessionId = String(params.sessionId)
       log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
       mcpSpawnAll(params.mcpServers)
@@ -973,9 +1005,19 @@ async function handle(line: string): Promise<void> {
     }
     case "session/prompt": {
       cancelled = false
+      turnActive = false
+      promptServing = true
       const sessionId = String(params.sessionId)
       log({ ev: "recv", method, sessionId, prompt: params.prompt })
       if (script.silent !== true) {
+        if (script.echoGate !== undefined) {
+          // The turn is not running until Vibe starts it. Holding its first update leaves
+          // that window open for the test, instead of ending it somewhere inside this
+          // fixture's own start-up.
+          log({ ev: "turn-pending" })
+          const path = isAbsolute(script.echoGate) ? script.echoGate : join(stateDir, script.echoGate)
+          if (!(await waitForFile(path, 10_000))) log({ ev: "echo-timeout", gate: script.echoGate })
+        }
         // What Vibe does on acceptance, before any work: the user message becomes a
         // journal entry and is streamed back as its own chunk.
         const text = (params.prompt as ReadonlyArray<{ text?: string }> | undefined)
@@ -1001,6 +1043,9 @@ async function handle(line: string): Promise<void> {
       const scripted = script.usages === undefined ? script.usage : script.usages[turn]
       const usage =
         scripted === null ? undefined : (scripted ?? { inputTokens: 11, outputTokens: 3, totalTokens: 14 })
+      // The reply ends the turn: a cancel that arrives after it has nothing to interrupt.
+      promptServing = false
+      turnActive = false
       send({ id, result: { stopReason, ...(usage === undefined ? {} : { usage }) } })
       // Vibe does not wait for its last `usage_update` to reach the client, so the
       // one a turn ends on can follow the reply that turn already answered with.
@@ -1013,6 +1058,12 @@ async function handle(line: string): Promise<void> {
       return
     }
     case "session/cancel": {
+      // Vibe ignores a cancel while no turn is active (`vibe/acp/session.py:40-43`), so a
+      // client that cancels before its prompt reached the turn loses the cancel entirely.
+      if (script.deafCancel === true && !turnActive) {
+        log({ ev: "cancel-dropped" })
+        return
+      }
       cancelled = true
       log({ ev: "cancel" })
       return

@@ -385,7 +385,7 @@ describe("A10 steering", () => {
     await h.dispose()
   })
 
-  test("a steer during setup cancels as soon as the prompt is sent", async () => {
+  test("a steer during setup waits for Vibe to start the turn, then cancels once", async () => {
     const storage = new MemoryStorage()
     let reached = false
     let release = () => {}
@@ -396,7 +396,14 @@ describe("A10 steering", () => {
       reached = true
       await held
     }
-    const h = harness(STEERED, { storage, cancelSettleMs: 500 })
+    const h = harness(
+      // This fixture drops a cancel that arrives before the turn is running, as Vibe does
+      // while no turn is active (`vibe/acp/session.py:40-43`), and holds the turn's first
+      // update until this test opens the gate — so the window is the test's, never a race
+      // against the fixture's own start-up.
+      { ...STEERED, deafCancel: true, echoGate: "turn-running" },
+      { storage, cancelSettleMs: 500 },
+    )
     const turn = settleTurn(h.sessions, { prompt: userPrompt("run it") })
     await waitFor(() => (reached ? true : undefined))
     h.sessions.inboxEvent("session.inbox.enqueued", enqueued("in_5", USER))
@@ -405,10 +412,19 @@ describe("A10 steering", () => {
     expect(steered(h)).toBe(0)
     storage.holdSet = undefined
     release()
-    // …and the turn cancels the prompt it sends once the marker is written, exactly once.
-    await waitFor(() => h.entries("cancel")[0])
+    // …and once it is out, Vibe has not started its turn: a cancel now is one Vibe
+    // ignores, and the turn would close with nothing left to end it.
+    await waitFor(() => h.entries("turn-pending")[0])
+    expect(h.entries("cancel")).toHaveLength(0)
+    h.open("turn-running")
+    // The turn's own first update is the evidence that it is running. Only then is the
+    // cancel sent, and only then can it end anything.
+    await waitFor(() => h.entries("send").find((entry) => entry.update === "user_message_chunk"))
+    expect(h.entries("cancel-dropped")).toHaveLength(0)
+    await waitFor(() => h.entries("cancel")[0], 2_000)
     expect(h.entries("cancel")).toHaveLength(1)
     expect(steered(h)).toBe(1)
+    // The fixture is held at its gate, so it ends on the cancel it has already taken.
     h.open("turn-may-end")
     const result = await turn
     expect(finish(result.parts)?.finishReason).toEqual({ unified: "stop", raw: "cancelled" })

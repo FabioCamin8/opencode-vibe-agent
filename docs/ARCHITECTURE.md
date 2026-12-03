@@ -173,8 +173,11 @@ the model reads the text render alone.
   `PATCH /api/session/:sessionID/inbox/:inboxID` (`session.inbox.update`), included. Nothing else cancels: a queued
   delivery, an enqueued item that is not a user message, a session with no live turn, the inbox event of the message the
   running turn is already serving (the `context` hook records that request's message ids), or a turn whose bridged
-  host-tool call is parked (§4.6: the continuation of the same request delivers the steer). A steer that arrives before
-  the turn's prompt is sent cannot cancel anything yet: the turn records it and cancels as soon as the prompt is out.
+  host-tool call is parked (§4.6: the continuation of the same request delivers the steer). A steer that arrives
+  before Vibe has taken the turn cannot cancel anything yet — the runtime ignores `session/cancel` while no turn is
+  active (`vibe/acp/session.py:40-43`), so one sent early is dropped and leaves a turn that closes with nothing left to
+  end it. The turn records that steer instead and sends the cancel on Vibe's first evidence that it is running it: the
+  first `session/update` of the turn, which a turn the runtime has not started never sends.
 - `session.deleted`, dispose and child crash terminate the job; kill-on-close covers a plugin crash. No Vibe process the
   plugin did not start is ever signalled.
 
