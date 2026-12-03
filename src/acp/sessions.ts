@@ -1274,7 +1274,7 @@ export class Sessions {
       // A steer that arrived while this turn was still setting up had nothing to
       // cancel then: it cancels the prompt that is now out, which the host's next
       // request carries (§3.5).
-      if (live.steer === true) void this.steer(live)
+      if (live.steer === true) this.steer(live)
       // A prompt the client abandons never answers, so the turn races its own
       // cancellation instead of waiting for a reply that cannot come.
       const settle = pending.then(
@@ -2037,7 +2037,10 @@ export class Sessions {
       this.note("park.refused", { sessionID, tool: call.tool, reason: "not advertised" })
       return
     }
-    if (!live || live.fenced.value || live.finished.value) {
+    // A turn that is closing takes no new park: a steer closes it while the call that
+    // passed its ask is still on its way here, and injecting into it would end a stream
+    // the host is already abandoning (§3.5, §4.6).
+    if (!live || live.fenced.value || live.finished.value || live.closing.value) {
       transport.reply(call.rpcId, {
         ok: false,
         isError: true,
@@ -2366,7 +2369,7 @@ export class Sessions {
     if (this.serving.get(sessionID)?.includes(inboxID) === true) return
     const live = this.entries.get(sessionID)?.live
     if (live === undefined) return
-    void this.steer(live)
+    this.steer(live)
   }
 
   /**
@@ -2449,15 +2452,15 @@ export class Sessions {
 
   /**
    * Steers a running turn: the host enqueued a message as a `steer`, so this turn is
-   * cancelled for the prompt the host sends next (ARCHITECTURE §3.5). Nothing is awaited
-   * before the cancel, and nothing else is done to the turn: an await here lets this turn
-   * end and the follow-up start, and the late cancel would then hit the turn carrying the
-   * steer. The prompt's own `cancelled` answer ends the turn through the settle path,
-   * which joins the fibers and keeps the child — no settle bound, no retirement, no
-   * abandon. A turn that has not prompted yet cannot be cancelled: it records the steer
-   * and cancels as soon as its prompt is out (`start`).
+   * cancelled for the prompt the host sends next (ARCHITECTURE §3.5). It is synchronous,
+   * so no await can ever sit before the cancel: one would let this turn end and the
+   * follow-up start, and the late cancel would then hit the turn carrying the steer.
+   * Nothing else is done to the turn either — the prompt's own `cancelled` answer ends it
+   * through the settle path, which joins the fibers and keeps the child: no settle bound,
+   * no retirement, no abandon. A turn that has not prompted yet cannot be cancelled: it
+   * records the steer and cancels as soon as its prompt is out (`start`).
    */
-  private async steer(live: Live): Promise<void> {
+  private steer(live: Live): void {
     if (live.fenced.value || live.closing.value) return
     // A parked bridged call is answered by the continuation of the same request, which
     // carries the steer too (§4.6): cancelling here would discard the native result.
@@ -2473,11 +2476,11 @@ export class Sessions {
     const client = entry?.child
     const vibeSessionId = entry?.vibeSessionId
     if (client === undefined || vibeSessionId === undefined) return
-    // No await sits between this decision and the cancel: one would let this turn end
-    // and the follow-up start, and the late cancel would hit the turn carrying the steer.
     live.closing.value = true
     this.note("turn.steered", { sessionID: live.sessionID })
-    await client.cancel(vibeSessionId)
+    // `cancel` never rejects and swallows its own transport failure, so the notice needs
+    // nothing awaited and nothing caught here.
+    void client.cancel(vibeSessionId)
   }
 
   /** The entry a live turn belongs to, if the registry still holds it. */

@@ -402,10 +402,13 @@ describe("A10 steering", () => {
     h.sessions.inboxEvent("session.inbox.enqueued", enqueued("in_5", USER))
     // There is no prompt to cancel yet…
     expect(h.entries("cancel")).toHaveLength(0)
+    expect(steered(h)).toBe(0)
     storage.holdSet = undefined
     release()
-    // …and the turn cancels the prompt it sends once the marker is written.
+    // …and the turn cancels the prompt it sends once the marker is written, exactly once.
     await waitFor(() => h.entries("cancel")[0])
+    expect(h.entries("cancel")).toHaveLength(1)
+    expect(steered(h)).toBe(1)
     h.open("turn-may-end")
     const result = await turn
     expect(finish(result.parts)?.finishReason).toEqual({ unified: "stop", raw: "cancelled" })
