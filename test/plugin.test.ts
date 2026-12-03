@@ -9,7 +9,7 @@
 import { describe, expect, test } from "bun:test"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { Model } from "@opencode/plugin/effect"
-import { Effect } from "effect"
+import { Effect, Fiber } from "effect"
 import {
   AGENT_HEADER,
   DEFAULT_APPROVAL_MODE,
@@ -30,6 +30,7 @@ import {
   registerCommands,
   sessionDirectory,
   vetRetry,
+  warmAfterRefresh,
   wireBridge,
   type CommandDomain,
   type CommandEntry,
@@ -39,7 +40,7 @@ import {
 } from "../src/plugin.ts"
 import { VibeLanguageModel, providerOptions } from "../src/model/language-model.ts"
 import { register } from "../src/runtime/router.ts"
-import { parts, text, userPrompt, harness, type Harness } from "./lib/harness.ts"
+import { parts, text, userPrompt, harness, waitFor, type Harness } from "./lib/harness.ts"
 
 function event(overrides: Partial<ModelRequestEvent> = {}): ModelRequestEvent {
   return {
@@ -374,6 +375,28 @@ describe("a failed discovery reports itself", () => {
 
   test("a value that is not an error is still reported", () => {
     expect(discoveryFailureLine("the child refused", false)).toContain("the child refused")
+  })
+})
+
+describe("the spare waits for the refresh", () => {
+  test("a refresh that finished warms one child", async () => {
+    let warmed = 0
+    await Effect.runPromise(warmAfterRefresh(Effect.void, () => (warmed += 1)))
+    expect(warmed).toBe(1)
+  })
+
+  test("a refresh cut short by teardown warms nothing", async () => {
+    // The scope closes in reverse order, so the fork's interrupt runs while the discovery
+    // child is still being torn down. A finalizer would spawn a spare at that moment, beside
+    // the very child it must not overlap.
+    let started = 0
+    let warmed = 0
+    const refresh = Effect.sync(() => (started += 1)).pipe(Effect.andThen(Effect.never))
+    const fiber = Effect.runFork(warmAfterRefresh(refresh, () => (warmed += 1)))
+    // The interruption lands inside the refresh, not before it began.
+    await waitFor(() => (started > 0 ? true : undefined))
+    await Effect.runPromise(Fiber.interrupt(fiber))
+    expect(warmed).toBe(0)
   })
 })
 

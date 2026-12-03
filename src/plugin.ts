@@ -393,10 +393,10 @@ export default Plugin.define({
         yield* ctx.provider.reload()
       }).pipe(Effect.catchCause(() => Effect.void))
       // Only a missing or stale cache is refreshed; a fresh one is served as is. The spare
-      // starts after that fiber ends rather than beside it: discovery boots a runtime of
+      // starts after that fiber finishes rather than beside it: discovery boots a runtime of
       // its own, and two Python cold starts at once only make each other slower (§3.1).
       if (!cached || Date.now() - cached.fetched > CATALOG_TTL_MS) {
-        yield* Effect.forkScoped(refresh.pipe(Effect.ensuring(Effect.sync(warm))))
+        yield* Effect.forkScoped(warmAfterRefresh(refresh, warm))
       } else {
         warm()
       }
@@ -417,6 +417,18 @@ export function discoveryFailureLine(error: unknown, stopped: boolean): string |
   const reason = error instanceof Error ? error.message : String(error)
   const cause = (error as { cause?: { message?: string } }).cause?.message
   return `[vibe-agent] discovery.failed ${sanitize(cause ? `${reason} <- ${cause}` : reason)}`
+}
+
+/**
+ * Warms the spare once the refresh has finished, and only then (ARCHITECTURE §3.1).
+ *
+ * It is `andThen`, not a finalizer on the refresh: a scope's finalizers run in reverse
+ * order, so the fork's interrupt arrives at teardown while the discovery child is still
+ * being waited on. A finalizer would start a spare at that moment — beside the process it
+ * exists not to compete with, and at shutdown, where nothing would adopt it.
+ */
+export function warmAfterRefresh(refresh: Effect.Effect<void>, warm: () => void): Effect.Effect<void> {
+  return refresh.pipe(Effect.andThen(Effect.sync(warm)))
 }
 
 /**
