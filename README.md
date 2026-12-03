@@ -419,6 +419,33 @@ reads a parent's file only through its own trust store, and a subdirectory's onl
 it — and so are `CLAUDE.md`, OpenCode's own `~/.config/opencode/AGENTS.md`, and any layout this build does not
 recognise.
 
+## Vibe commands
+
+Vibe's own slash commands are registered as OpenCode commands under a `vibe-` prefix, because OpenCode's own commands
+take the plain names — `/compact` among them. Each one sends `/<name>` and whatever you typed after it into the current
+Vibe session:
+
+| Command | What it does |
+| --- | --- |
+| `/vibe-help` | Lists Vibe's commands and keyboard shortcuts. |
+| `/vibe-compact [instructions]` | Compacts the conversation by summarizing; your instructions guide the summary. |
+| `/vibe-usage` | Shows Vibe plan usage and when it resets. |
+| `/vibe-retry [instructions]` | Retries a failed or interrupted response. |
+| `/vibe-mcp [status \| login <alias> \| logout <alias>]` | Shows MCP OAuth status, logs in to a server, or logs one out. |
+| `/vibe-reload` | Reloads Vibe's configuration, agent instructions and skills from disk. |
+| `/vibe-log` | Shows the path to the current session's log directory. |
+
+Vibe's other commands are not registered: `/proxy-setup`, `/leanstall`, `/unleanstall` and `/data-retention` typed in a
+session reach Vibe as text and run there, as long as OpenCode has no command of that name.
+
+The list is offered for every model in the location; with a non-Vibe model selected the text goes to that model
+unchanged. Whether a command steers or queues is OpenCode's own delivery setting for the message: a steered command
+cancels the running turn, a queued one waits its turn.
+
+Vibe runs a command only when the prompt opens with it. A session's first message carries the plugin's system seed in
+front of your text, so a command sent as a session's first message reaches Vibe as plain text — send anything else
+first, then the command.
+
 ## Parallel agents
 
 Each OpenCode session gets its own `vibe-acp` child and its own persistent Vibe session, so several agents run at once:

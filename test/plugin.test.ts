@@ -17,17 +17,24 @@ import {
   PROVIDER_ID,
   ROUTE_HEADER,
   SESSION_HEADER,
+  VIBE_COMMANDS,
   VIBE_NOT_INSTALLED,
   VIBE_OUTDATED,
+  commandText,
 } from "../src/config.ts"
 import {
   discoveryFailureLine,
   modelInfo,
   modelRequest,
   placeholders,
+  registerCommands,
   sessionDirectory,
   vetRetry,
   wireBridge,
+  type CommandDomain,
+  type CommandEntry,
+  type CommandSubmission,
+  type CommandSubmitter,
   type ModelRequestEvent,
 } from "../src/plugin.ts"
 import { VibeLanguageModel, providerOptions } from "../src/model/language-model.ts"
@@ -367,6 +374,82 @@ describe("a failed discovery reports itself", () => {
 
   test("a value that is not an error is still reported", () => {
     expect(discoveryFailureLine("the child refused", false)).toContain("the child refused")
+  })
+})
+
+/** A command domain that records the definitions the plugin adds, the way OpenCode's editor takes them. */
+function recordingCommands(): { readonly domain: CommandDomain; readonly added: CommandEntry[] } {
+  const added: CommandEntry[] = []
+  return {
+    added,
+    domain: {
+      transform: (callback) =>
+        Effect.sync(() => {
+          callback({ add: (entry) => added.push(entry) })
+          return { dispose: Effect.void }
+        }),
+    },
+  }
+}
+
+/** A session prompt that records what a command submitted. */
+function recordingPrompt(): { readonly submitter: CommandSubmitter; readonly submitted: CommandSubmission[] } {
+  const submitted: CommandSubmission[] = []
+  return {
+    submitted,
+    submitter: {
+      prompt: (input) =>
+        Effect.sync(() => {
+          submitted.push(input)
+        }),
+    },
+  }
+}
+
+describe("the Vibe commands", () => {
+  test.each([
+    ["compact", "", "/compact"],
+    ["compact", "  keep the API notes ", "/compact keep the API notes"],
+    ["help", "   ", "/help"],
+    ["log", "\t", "/log"],
+    ["mcp", "login flow", "/mcp login flow"],
+  ])("commandText(%p, %p) is %p", (name, args, text) => {
+    expect(commandText(name, args)).toBe(text)
+  })
+
+  test("the seven commands, in Vibe's own order", () => {
+    expect(VIBE_COMMANDS.map((command) => command.name)).toEqual([
+      "help",
+      "compact",
+      "usage",
+      "retry",
+      "mcp",
+      "reload",
+      "log",
+    ])
+    // A description is what the command picker shows, so none may be blank.
+    expect(VIBE_COMMANDS.every((command) => command.description.length > 0)).toBe(true)
+  })
+
+  test("activation registers them as the commands the picker lists", async () => {
+    const { domain, added } = recordingCommands()
+    await Effect.runPromise(Effect.scoped(registerCommands(domain, { prompt: () => Effect.void })))
+    expect(added.map((entry) => entry.name)).toEqual(VIBE_COMMANDS.map((command) => `vibe-${command.name}`))
+    expect(added.map((entry) => entry.description)).toEqual(VIBE_COMMANDS.map((command) => command.description))
+  })
+
+  test("a command submits `/<name> <args>` into the invoking session, with the delivery unchanged", async () => {
+    // The user's own steer or queue choice is what reaches Vibe: a steered command cancels
+    // the running turn, a queued one waits its turn.
+    const { domain, added } = recordingCommands()
+    const { submitter, submitted } = recordingPrompt()
+    await Effect.runPromise(Effect.scoped(registerCommands(domain, submitter)))
+    const compact = added.find((entry) => entry.name === "vibe-compact")
+    if (compact === undefined) throw new Error("vibe-compact was not registered")
+    await Effect.runPromise(
+      compact.execute({ sessionID: "session-1", prompt: { text: "  keep the API notes " }, delivery: "steer" }),
+    )
+    expect(submitted).toEqual([{ sessionID: "session-1", text: "/compact keep the API notes", delivery: "steer" }])
   })
 })
 

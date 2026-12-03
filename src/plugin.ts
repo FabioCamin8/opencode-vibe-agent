@@ -18,9 +18,10 @@
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { Model, Plugin, Provider } from "@opencode/plugin/effect"
-import { Effect, Stream } from "effect"
+import { Effect, Stream, type Scope } from "effect"
 import {
   AGENT_HEADER,
+  commandText,
   DEFAULT_APPROVAL_MODE,
   decideHostTools,
   KIND_HEADER,
@@ -31,6 +32,7 @@ import {
   PROVIDER_PACKAGE,
   ROUTE_HEADER,
   STORAGE_CATALOG,
+  VIBE_COMMANDS,
   VIBE_NOT_INSTALLED,
   VIBE_OUTDATED,
   WAKE_CHANNEL,
@@ -224,6 +226,14 @@ export default Plugin.define({
         })
       })
 
+      // Vibe's commands, listed as `/vibe-<name>` beside OpenCode's own (README).
+      yield* registerCommands(ctx.command, {
+        // SAFETY: the command submits the session id it was invoked with, unchanged; the
+        // host brands that id itself, and nothing here invents one.
+        prompt: (input) =>
+          ctx.session.prompt(input as unknown as Parameters<typeof ctx.session.prompt>[0]).pipe(Effect.asVoid),
+      })
+
       yield* ctx.aisdk.hook(
         "sdk",
         (event) => {
@@ -414,6 +424,87 @@ export function vetRetry(): (event: { decision: { retry: boolean; delay?: number
     Effect.sync(() => {
       event.decision = { retry: false }
     })
+}
+
+/** What the host hands a command when it runs: the arguments typed after it, and how to deliver it. */
+export interface CommandInvocation {
+  readonly sessionID: string
+  readonly prompt: { readonly text: string }
+  readonly delivery: unknown
+}
+
+/** One command as the host's editor takes it: the name it is listed under, its line, and what it does. */
+export interface CommandEntry {
+  readonly name: string
+  readonly description?: string
+  readonly execute: (input: CommandInvocation) => Effect.Effect<void, unknown>
+}
+
+/** What the editor offered to the callback holds; only `add` is called. */
+export interface CommandDraft {
+  add(entry: CommandEntry): void
+}
+
+/** A registration the plugin never disposes separately: the host's own reload drops it. */
+export interface CommandRegistration {
+  readonly dispose: Effect.Effect<void>
+}
+
+/**
+ * The part of the host's command domain this plugin depends on. Structural on purpose,
+ * the way `SkillDomain` is: the host's editor carries methods this plugin never calls.
+ */
+export interface CommandDomain {
+  readonly transform: (callback: (draft: CommandDraft) => void) => Effect.Effect<CommandRegistration, never, Scope.Scope>
+}
+
+/** What a command submits with: the session it ran in, the command text, and the caller's delivery. */
+export interface CommandSubmission {
+  readonly sessionID: string
+  readonly text: string
+  readonly delivery: unknown
+}
+
+/** The session prompt a command submits through. */
+export interface CommandSubmitter {
+  prompt(input: CommandSubmission): Effect.Effect<unknown, unknown>
+}
+
+/**
+ * Vibe's own slash commands, as the commands OpenCode lists (README "Vibe commands"):
+ * each is registered as `vibe-<name>` and submits `/<name> <args>` into the session it
+ * ran in. The delivery is the one OpenCode chose, unchanged: a steered command cancels
+ * the running turn and a queued one waits, because that is the user's own choice.
+ *
+ * Vibe receives the text as an ordinary prompt and runs it as a command only when the
+ * whole prompt starts with `/name`
+ * (`.upstream/mistral-vibe/vibe/acp/commands/controller.py:123-126`), so a command sent
+ * as a session's first message — the one carrying the system seed — is plain text.
+ */
+export function registerCommands(
+  domain: CommandDomain,
+  session: CommandSubmitter,
+): Effect.Effect<void, never, Scope.Scope> {
+  return domain
+    .transform((draft) => {
+      for (const command of VIBE_COMMANDS) {
+        draft.add({
+          name: `vibe-${command.name}`,
+          description: command.description,
+          execute: (input) =>
+            session
+              .prompt({
+                // The typed text becomes the command; whatever else the invocation carries stays.
+                ...input.prompt,
+                sessionID: input.sessionID,
+                text: commandText(command.name, input.prompt.text),
+                delivery: input.delivery,
+              })
+              .pipe(Effect.asVoid),
+        })
+      }
+    })
+    .pipe(Effect.asVoid)
 }
 
 /** The fields of the public `model.request` hook this plugin reads. */
