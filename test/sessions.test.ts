@@ -900,10 +900,12 @@ describe("A9 streaming and usage", () => {
           },
         ],
         [{ plan: [{ content: "run them", status: "completed", priority: "low" }] }],
+        [{ plan: [] }],
       ],
     })
     const first = await driveTurn(h.sessions, { prompt: userPrompt("go") })
     const second = await driveTurn(h.sessions, { prompt: conversation("go", "again") })
+    const third = await driveTurn(h.sessions, { prompt: conversation("go", "again", "once more") })
 
     const calls = toolCalls(first)
     expect(calls).toHaveLength(1)
@@ -927,6 +929,15 @@ describe("A9 streaming and usage", () => {
     // OpenCode has already seen.
     expect(toolCalls(second)[0]).toMatchObject({ toolCallId: "vibe-plan-2", toolName: "todowrite" })
     expect(JSON.parse(toolCalls(second)[0]!.input)).toEqual({ todos: [{ content: "run them", status: "completed" }] })
+    // An empty plan is still a plan: it clears the panel rather than leaving the
+    // last one standing.
+    expect(toolCalls(third)[0]).toMatchObject({ toolCallId: "vibe-plan-3", toolName: "todowrite", providerExecuted: true })
+    expect(JSON.parse(toolCalls(third)[0]!.input)).toEqual({ todos: [] })
+    expect(parts(third, "tool-result")[0]).toMatchObject({
+      toolCallId: "vibe-plan-3",
+      toolName: "todowrite",
+      isError: false,
+    })
     await h.dispose()
   })
 
