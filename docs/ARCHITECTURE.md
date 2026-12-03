@@ -178,8 +178,9 @@ snapshots, and the reply speaks only for the output of a turn that reported none
 number, because OpenCode reads two different things from one message.
 
 `outputTokens` is the turn's accumulated output: the difference from a baseline initialised at `session/new` or
-`session/load`, tolerant of absent counters, errors and resets. Output does not repeat from call to call, so this is
-also its consumption.
+`session/load`, tolerant of absent counters, errors and resets. A fresh Vibe session's baseline is a known zero, while a
+prompt with no usage measurement stays unknown, never guessed. Output does not repeat from call to call, so this is also
+its consumption.
 
 `inputTokens` is context occupancy, not consumption. OpenCode shows occupancy from one assistant message's token sum and
 compacts on that same anchor (`packages/tui/src/util/session.ts:46-60`,
@@ -436,21 +437,20 @@ Vibe session (§3.4); a forced cancel restarts the child (§3.5); title/compacti
 non-managed deployments only. The context window is catalogue-derived, not protocol-derived (§3.7), so a model Vibe does
 not list keeps OpenCode's 200 000 default.
 
-A project-level `session.compaction.buffer` did not take effect in either of two live workspaces while manual
-compaction on the same session succeeded, so automatic compaction relies on the per-model `auto_compact_threshold` Vibe
-reports. A turn Vibe ends deliberately — `cancelled`, `refusal` or `max_turn_requests`, as `end_turn` — finishes
-with `stop` (`max_tokens` with `length`), never the `other` the host reports as a provider failure, although a forced
-cancel still retires the child and the session survives (§3.5). A message typed while a turn runs cancels that turn
-(§3.5): what it had already streamed stays, its tool call is interrupted, and the answer it was writing is not
-continued — the message itself arrives as the next prompt, and only a cancel that cannot settle costs a respawn.
-Skills are advertised by both sides: OpenCode's catalogue is forwarded with the system prompt while Vibe lists what it
-discovers itself, so a role whose catalogue is broad can load skills the host already described; the per-role catalogue
-belongs to the host's agent configuration. A plugin reload interrupts a running turn and does not resume its stream
-(§3.8): the delivered messages survive, so the next message continues the session, but the interrupted answer is not
-continued. Reconciliation is positive-only — a replay that does not end with the marker's payload keeps the session
-refused rather than risk a second execution (§3.1). A request served while no plugin generation is registered, as when
-the plugin fails to load, is refused with a message stating that nothing was sent; reloading the location or restarting
-OpenCode recovers it (§3.8).
+A project-level `session.compaction.buffer` did not take effect in either of two live workspaces while manual compaction
+on the same session succeeded, so automatic compaction relies on the per-model `auto_compact_threshold` Vibe reports. A
+turn Vibe ends deliberately — `end_turn`, `cancelled`, `refusal` or `max_turn_requests` — finishes with `stop`
+(`max_tokens` with `length`), never the `other` the host reports as a provider failure, although a forced cancel still
+retires the child and the session survives (§3.5). A message typed while a turn runs cancels that turn (§3.5): what it
+had already streamed stays, its tool call is interrupted, and the answer it was writing is not continued — the message
+itself arrives as the next prompt, and only a cancel that cannot settle costs a respawn. Skills are advertised by both
+sides: OpenCode's catalogue is forwarded with the system prompt while Vibe lists what it discovers itself, so a role
+whose catalogue is broad can load skills the host already described; the per-role catalogue belongs to the host's agent
+configuration. A plugin reload interrupts a running turn and does not resume its stream (§3.8): the delivered messages
+survive, so the next message continues the session, but the interrupted answer is not continued. Reconciliation is
+positive-only — a replay that does not end with the marker's payload keeps the session refused rather than risk a second
+execution (§3.1). A request served while no plugin generation is registered, as when the plugin fails to load, is
+refused with a message stating that nothing was sent; reloading the location or restarting OpenCode recovers it (§3.8).
 
 Unverified against the host: four bridge integration points are exercised in the suite only against the fake ACP
 agent, never against a live OpenCode — the `context` hook publishing `event.options["wakes"]` that core wraps into
