@@ -728,8 +728,14 @@ describe("workspace trust from the wire", () => {
 
 describe("A7 lineage", () => {
   test("an edited history starts a seeded session with a visible notice", async () => {
-    const h = harness({ turns: [[{ text: "first" }], [{ text: "second" }]] })
-    await driveTurn(h.sessions, { prompt: conversation("original") })
+    const h = harness({
+      turns: [
+        [{ usage: { promptTokens: 100, completionTokens: 100, used: 200 } }, { text: "first" }],
+        // The seeded session counts from nothing of its own, so its snapshot is its turn.
+        [{ usage: { promptTokens: 120, completionTokens: 120, used: 240 } }, { text: "second" }],
+      ],
+    })
+    const first = await driveTurn(h.sessions, { prompt: conversation("original") })
     // The host rewrote the history: same length, different content.
     const result = await h.settle({ prompt: conversation("edited") })
 
@@ -745,6 +751,12 @@ describe("A7 lineage", () => {
     expect(second).toContain("edited")
     expect(second).not.toContain("original")
     expect(h.events.some((entry) => entry.event === "session.restarted")).toBe(true)
+    // The retired session's counters are not the seeded session's baseline: the restart
+    // turn reports what its own snapshot says, not the difference from the old session's.
+    expect(finish(first)!.usage.outputTokens.total).toBe(100)
+    const restarted = finish(result.parts)!
+    expect(restarted.usage.outputTokens.total).toBe(120)
+    expect(restarted.usage.inputTokens.total).toBe(120)
     await h.dispose()
   })
 

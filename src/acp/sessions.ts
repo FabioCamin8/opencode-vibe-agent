@@ -2514,9 +2514,11 @@ export class Sessions {
     entry.pinned = undefined
     entry.checkedModel = undefined
     // The counters this child wrote are gone with it, so the entry starts the next turn
-    // from what it loads. The turn that ran on this child still reports against them, so
-    // they move to it instead of being dropped (§3.6).
-    if (entry.live !== undefined && entry.live.baseline === undefined) entry.live.baseline = entry.baseline
+    // from what it loads. The turn that already prompted this child still reports against
+    // them, so they move to it instead of being dropped (§3.6) — and only to it: a turn
+    // that has not prompted yet, as a lineage restart's does not, is measured from its own
+    // new session, never from the one this retirement is ending.
+    if (entry.live?.delivered === true && entry.live.baseline === undefined) entry.live.baseline = entry.baseline
     entry.baseline = undefined
     const closing = this.closing(entry, client, mode)
     entry.closing = closing
