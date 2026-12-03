@@ -759,6 +759,48 @@ describe("a parked bridged call", () => {
     await h.dispose()
   })
 
+  test("a call that passed its ask is refused once a steer has closed the turn", async () => {
+    // The steer lands between the admitted ask and the `tools/call` that would park it, so
+    // the turn is already closing when the call arrives: injecting it would end a stream
+    // the host is abandoning (§3.5, §4.6).
+    const h = harness(
+      {
+        // A hung cancel is what keeps the fake's step list running past its own
+        // cancelled check, so the call can arrive after the steer.
+        onCancel: "hang",
+        turns: [
+          [
+            { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
+            { permission: { id: "c1" } },
+            { gate: "park" },
+            { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
+            { text: "a tail behind the steer" },
+          ],
+        ],
+      },
+      { hostTools: ["subagent"], cancelSettleMs: 100 },
+    )
+    await h.ready()
+    const turn = h.driveLive({ prompt: userPrompt("delegate this") })
+    await waitFor(() => h.entries("permission-answer")[0])
+    h.sessions.inboxEvent("session.inbox.enqueued", {
+      sessionID: "session-1",
+      inboxID: "in_before_park",
+      item: { type: "user", delivery: "steer", payload: {} },
+    })
+    expect(h.events.some((entry) => entry.event === "turn.steered")).toBe(true)
+    // Released only after the turn started closing, so the ordering is the test's.
+    h.open("park")
+    // Whichever way the plugin decided, it decided once the call arrived.
+    await waitFor(() =>
+      h.events.some((entry) => entry.event === "park.refused" || entry.event === "park.injected") ? true : undefined,
+    )
+    expect(h.events.some((entry) => entry.event === "park.refused")).toBe(true)
+    expect(hostCallCount(turn)).toBe(0)
+    await h.dispose()
+    await turn.done
+  })
+
   test("the tool-calls finish carries the usage so far, and the continuation only the remainder", async () => {
     // One model call before the park and one after it. The stream that ends at the park
     // reports what the turn has already used, and the continuation reports its own
