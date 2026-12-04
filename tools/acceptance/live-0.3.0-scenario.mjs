@@ -8,12 +8,17 @@
 //              steer, an attachment on a command, a failing tool call in a plain turn, and
 //              the two steering shapes as a smoke
 //   recheck-p  only the failing-tool turn
+//   recheck2   the 354d5af/91fd445 re-check: a command before a stopped turn, a stopped and a
+//              crashed command turn, commands before a restart, a multi-line /log and a plain
+//              /usage
 //
 // Every verdict is recorded through ctx.record and the raw evidence is left in the run
 // directory; nothing here asserts a pass it did not observe. A failed check is recorded and
 // the run continues, so one failure does not hide the others.
 
 import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 
 const sorted = (messages) => [...messages].sort((a, b) => (a?.time?.created ?? 0) - (b?.time?.created ?? 0))
 const assistants = (messages) => sorted(messages).filter((message) => message?.type === "assistant")
@@ -71,6 +76,7 @@ export default async function (ctx) {
   if (ctx.phase === "bridge-off") return bridgeOff(ctx)
   if (ctx.phase === "recheck") return recheck(ctx)
   if (ctx.phase === "recheck-p") return recheckP(ctx)
+  if (ctx.phase === "recheck2") return recheck2(ctx)
   throw new Error(`unknown phase ${ctx.phase}`)
 }
 
@@ -1376,4 +1382,562 @@ async function recheckP(ctx) {
   await ctx.setModel(s1)
   await firstTurn(ctx, s1, "Reply with exactly READY-R and nothing else.")
   await checkFailingTool(ctx, s1, run)
+}
+
+// ------------------------------------------------------------------------------- recheck2
+
+/**
+ * The targeted re-check of 354d5af and 91fd445. A Vibe command turn adds no user message to
+ * the session's history, so the plugin must not count one; a marker stranded after a command
+ * turn is proven by the count the history starts from. s1-s3 restart the OpenCode server, so
+ * the next message has to `session/load` the Vibe session and read the stored row back.
+ */
+const REFUSAL =
+  /cannot be resumed|cannot be confirmed|start a new OpenCode session|its replay does not contain|the saved Vibe session was reopened/i
+
+/** The plugin's own storage row for one OpenCode session, as the next generation reads it. */
+function pluginRow(ctx, sessionID) {
+  const rows = ctx.db("select value from kv where key like ?", [`%:session/${sessionID}`])
+  const value = asText(rows[0]?.value)
+  if (value === undefined) return undefined
+  try {
+    return JSON.parse(value)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Whether the runtime has journalled a prompt in this Vibe session's own journal. That entry
+ * is what `session/load` replays; the gap between it and the plugin's first acceptance update
+ * is the only span in which a stranded marker can be proven by the replay (§3.1).
+ */
+function journalHasText(vibeSessionID, needle) {
+  const home = process.env.USERPROFILE ?? process.env.HOME ?? os.homedir()
+  if (vibeSessionID === undefined || home.length === 0) return false
+  const dir = path.join(home, ".vibe", "logs", "session", "unified", vibeSessionID, "journal")
+  try {
+    if (!fs.existsSync(dir)) return false
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith(".jsonl")) continue
+      if (fs.readFileSync(path.join(dir, name), "utf8").includes(needle)) return true
+    }
+  } catch {
+    return false
+  }
+  return false
+}
+
+/** Every structured error a session carries, so one refusal in one idle message is not missed. */
+function sessionErrors(messages) {
+  return sorted(messages)
+    .filter((message) => message?.error !== undefined)
+    .map((message) => JSON.stringify(message.error))
+}
+
+const refusalsIn = (messages) => sessionErrors(messages).filter((error) => REFUSAL.test(error))
+const errorSummary = (messages) => sessionErrors(messages).map((error) => error.slice(0, 160)).join(" ; ") || "none"
+
+const interrupt = (ctx, sessionID) =>
+  ctx.api("POST", `/session/${sessionID}/interrupt?resume=false`, undefined, 20000)
+
+/**
+ * A restart is a crash from the plugin's point of view. The next request resolves the runtime
+ * lazily, reloads the catalogue and is re-posted once if it arrived before that (`sessionTurn`).
+ */
+async function restartServer(ctx) {
+  await ctx.restart()
+  await ctx.sleep(500)
+}
+
+/**
+ * One prompt whose turn must settle. The first request of a generation can fail
+ * `provider.no-route` until the runtime has resolved and the catalogue has reloaded, so the
+ * post is retried once that activation is visible; a turn that makes no progress or outlives
+ * its cap is stopped and tried again on the next attempt. `needle` names the answer to look for.
+ */
+async function sessionTurn(ctx, sessionID, text, options = {}) {
+  const stallMs = options.stallMs ?? 90000
+  const maxTurnMs = options.maxTurnMs ?? 180000
+  const maxAttempts = options.maxAttempts ?? 3
+  const needle = options.needle
+  const noteBefore = ctx.noteIndex()
+  let noRouteRetries = 0
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    let at = Date.now()
+    let ends = ctx.endCount(sessionID)
+    let sent = await ctx.post(sessionID, text)
+    if (sent.status >= 400) throw new Error(`prompt refused: ${sent.status} ${JSON.stringify(sent.json).slice(0, 300)}`)
+    let outcome = "ended"
+    let lastSignature = ""
+    let lastProgress = Date.now()
+    for (;;) {
+      await ctx.sleep(700)
+      if (Date.now() > ctx.deadline) throw new Error("the run deadline passed")
+      const messages = await ctx.messagesOf(sessionID)
+      if (needle !== undefined && assistants(sorted(messages)).some((message) => textOf(message).includes(needle))) {
+        outcome = "answered"
+        break
+      }
+      if (ctx.endCount(sessionID) > ends) break
+      const idle = messages.find((message) => message?.type === "idle" && message?.error !== undefined && (message.time?.created ?? 0) >= at)
+      if (idle?.error?.type === "provider.no-route") {
+        if (noRouteRetries >= 2) break
+        const ready =
+          ctx.notesSince(noteBefore).some((entry) => /runtime\.(resolved|placeholder)/.test(entry.note)) &&
+          providerUpdates(ctx.opencodeLog) >= 2
+        if (!ready) {
+          lastProgress = Date.now()
+          continue
+        }
+        noRouteRetries += 1
+        await ctx.setModel(sessionID)
+        await ctx.sleep(1500)
+        at = Date.now()
+        ends = ctx.endCount(sessionID)
+        lastProgress = Date.now()
+        sent = await ctx.post(sessionID, text)
+        if (sent.status >= 400) throw new Error(`re-post refused: ${sent.status}`)
+        ctx.whisper(`re-posted after provider.no-route (${sent.status})`)
+        continue
+      }
+      const signature = JSON.stringify(
+        sorted(messages).map((message) => [message.id, message.type, message.finish ?? "", textOf(message).length, (message.content ?? []).length]),
+      )
+      const busy = messages.some((message) =>
+        toolsOf(message).some((part) => part.state?.status === "running" || part.state?.status === "pending"),
+      )
+      if (busy || signature !== lastSignature) {
+        lastSignature = signature
+        lastProgress = Date.now()
+      } else if (Date.now() - lastProgress > stallMs) {
+        outcome = "stalled"
+        break
+      }
+      if (Date.now() - at > maxTurnMs) {
+        outcome = "stalled"
+        break
+      }
+    }
+    if (outcome === "answered" || outcome === "ended") return { sent, attempts: attempt, messages: await ctx.messagesOf(sessionID) }
+    if (outcome === "stalled") {
+      ctx.whisper(`attempt ${attempt} made no progress within ${maxTurnMs} ms; interrupting it`)
+      await interrupt(ctx, sessionID)
+      try {
+        await ctx.waitFor(() => ctx.endCount(sessionID) > ends, { timeoutMs: 60000, intervalMs: 300, label: "the stalled turn to end" })
+      } catch {
+        /* the next attempt still proves or fails on the answer */
+      }
+    }
+    if (attempt === maxAttempts) break
+  }
+  throw new Error(`no answer after ${maxAttempts} attempts for "${text.slice(0, 40)}"`)
+}
+
+/**
+ * Stops a running turn through the session API a moment after it is posted, which is between
+ * its durable marker and the runtime's own acceptance of it whenever that window can be hit.
+ * The row and the journal are read after the turn ends, so the caller can report which path
+ * the runtime took.
+ */
+async function abortWithMarker(ctx, sessionID, needle, endBefore) {
+  const rowBefore = pluginRow(ctx, sessionID)
+  const vibeSessionID = asText(rowBefore?.vibeSessionId)
+  await ctx.sleep(50)
+  const stopped = await interrupt(ctx, sessionID)
+  await ctx.waitFor(() => ctx.endCount(sessionID) > endBefore, {
+    timeoutMs: 90000,
+    intervalMs: 200,
+    label: "the aborted turn to end",
+  })
+  const row = pluginRow(ctx, sessionID)
+  const journalled = needle === undefined ? false : journalHasText(vibeSessionID, needle)
+  ctx.whisper(`abort: journalled=${journalled}, rowAfter=${JSON.stringify(row)}`)
+  return { journalled, stopped, row }
+}
+
+/**
+ * Kills the server between the marker and the turn's settle, which is the crash the fix also
+ * covers: no finaliser runs, so the durable in-flight marker is what the next generation reads.
+ */
+async function crashWithMarker(ctx, sessionID, needle) {
+  const rowBefore = pluginRow(ctx, sessionID)
+  const vibeSessionID = asText(rowBefore?.vibeSessionId)
+  await ctx.sleep(50)
+  let journalled = needle === undefined
+  if (needle !== undefined) {
+    try {
+      journalled = await ctx.waitFor(() => (journalHasText(vibeSessionID, needle) ? true : undefined), {
+        timeoutMs: 30000,
+        intervalMs: 5,
+        label: "the runtime journal to take the prompt",
+      })
+    } catch {
+      journalled = false
+    }
+  }
+  ctx.whisper(`crash: journalled=${journalled}`)
+  await restartServer(ctx)
+  const row = pluginRow(ctx, sessionID)
+  return { journalled, row }
+}
+
+/** The answer, the notes and the errors after a restarted turn, in the shape every check reports. */
+function afterRestart(ctx, messages, needle, notesBeforeRestart) {
+  const since = ctx.notesSince(notesBeforeRestart).map((entry) => entry.note)
+  return {
+    answered: assistants(sorted(messages)).some((message) => textOf(message).includes(needle)),
+    refusals: refusalsIn(messages),
+    loaded: since.some((note) => note.startsWith("session.loaded ")),
+    restarted: since.some((note) => note.startsWith("session.restarted ")),
+    notice: assistants(sorted(messages)).some((message) => textOf(message).includes("<opencode-notice>")),
+    errors: errorSummary(messages),
+  }
+}
+
+/**
+ * The verdict for a check whose turn was stopped before it settled. The stated outcome is the
+ * stop not costing the session; `markerPresent` records whether confirm was the path taken.
+ */
+function stopVerdict(check) {
+  const { markerPresent, refusals, answered, loaded, restarted, notice, row, extra = "" } = check
+  const marker =
+    row?.inflight === undefined ? "none" : `messages=${String(row.inflight.messages)}, seen.count=${String(row.inflight.count)}`
+  const evidence =
+    `in-flight marker left by the stop=${markerPresent} (${marker}); session.loaded=${loaded}, ` +
+    `session.restarted=${restarted}${notice === undefined ? "" : `, restart notice=${notice}`}; ` +
+    `answered=${answered}${extra}; refusals=${refusals.length === 0 ? "none" : refusals.join(" ; ")}`
+  if (refusals.length > 0) return { status: "FAIL", evidence }
+  if (!loaded) return { status: "FAIL", evidence: `the restarted generation did not session/load the Vibe session; ${evidence}` }
+  if (!answered) return { status: "FAIL", evidence }
+  if (markerPresent === false) return { status: "PASS", evidence: `the runtime had already taken the stopped turn, so confirm was not the path taken; ${evidence}` }
+  return { status: "PASS", evidence }
+}
+
+/** A command turn's own answer and row, to prove a command adds no accepted message (`messages`). */
+async function commandThenRow(ctx, sessionID, name, text = "") {
+  const at = Date.now()
+  const ends = ctx.endCount(sessionID)
+  const sent = await ctx.command(sessionID, name, text, { delivery: "queue" })
+  await ctx.waitFor(() => ctx.endCount(sessionID) > ends, { timeoutMs: 120000, intervalMs: 400, label: `the ${name} turn end` })
+  const answer = lastAssistantSince(await ctx.messagesOf(sessionID), at)
+  return { sent, answer, text: answer ? textOf(answer) : "", row: pluginRow(ctx, sessionID) }
+}
+
+/**
+ * s1: an ordinary first message, a command, then a long turn stopped through the session API.
+ * The next message after a server restart must confirm the command turn's zero-addition and
+ * answer instead of refusing the session for good.
+ */
+async function checkCommandThenAbort(ctx, run) {
+  await check(ctx, "s1-command-abort-restart", async () => {
+    const sessionID = await ctx.createSession("t9-recheck2-s1")
+    run.s1 = { sessionID }
+    await ctx.setModel(sessionID)
+    await sessionTurn(ctx, sessionID, "hello")
+    const afterHello = pluginRow(ctx, sessionID)
+    const usage = await commandThenRow(ctx, sessionID, "vibe-usage")
+    const commandAddedMessages =
+      afterHello === undefined || usage.row === undefined ? undefined : usage.row.messages - afterHello.messages
+
+    const longEnds = ctx.endCount(sessionID)
+    const long = "Use your shell tool to run exactly this command: sleep 40. When it finishes, reply S1-LONG."
+    let aborted
+    await withAsks(ctx, sessionID, "once", async () => {
+      const posted = await ctx.post(sessionID, long)
+      if (posted.status >= 400) throw new Error(`prompt refused: ${posted.status} ${JSON.stringify(posted.json).slice(0, 300)}`)
+      aborted = await abortWithMarker(ctx, sessionID, "S1-LONG", longEnds)
+    })
+    Object.assign(run.s1, { afterHello, usage, commandAddedMessages, aborted })
+
+    const notesBeforeRestart = ctx.noteIndex()
+    await restartServer(ctx)
+    const resumed = await sessionTurn(ctx, sessionID, "reply S1-OK", { needle: "S1-OK" })
+    const state = afterRestart(ctx, resumed.messages, "S1-OK", notesBeforeRestart)
+    Object.assign(run.s1, { resumed, state, finalRow: pluginRow(ctx, sessionID) })
+    return stopVerdict({
+      markerPresent: aborted.row?.inflight !== undefined,
+      refusals: state.refusals,
+      answered: state.answered,
+      loaded: state.loaded,
+      restarted: state.restarted,
+      notice: state.notice,
+      row: aborted.row,
+      extra: `; command output=${EXPECTED_COMMAND_OUTPUT["vibe-usage"].test(usage.text)}, command messages added=${String(commandAddedMessages)}`,
+    })
+  })
+}
+
+/**
+ * s1b: the same shape as s1, but the server is killed once the runtime has journalled the
+ * prompt. No finaliser runs, so the durable marker survives and `confirm` has to prove the
+ * command turn added nothing. A crash is the other case the fix names beside Escape.
+ */
+async function checkCommandThenCrash(ctx, run) {
+  await check(ctx, "s1b-command-crash-restart", async () => {
+    const sessionID = await ctx.createSession("t9-recheck2-s1b")
+    run.s1b = { sessionID }
+    await ctx.setModel(sessionID)
+    await sessionTurn(ctx, sessionID, "hello")
+    const afterHello = pluginRow(ctx, sessionID)
+    const usage = await commandThenRow(ctx, sessionID, "vibe-usage")
+    const commandAddedMessages =
+      afterHello === undefined || usage.row === undefined ? undefined : usage.row.messages - afterHello.messages
+
+    const longEnds = ctx.endCount(sessionID)
+    const long = "Use your shell tool to run exactly this command: sleep 45. When it finishes, reply S1B-LONG."
+    let posted
+    let crashed
+    await withAsks(ctx, sessionID, "once", async () => {
+      posted = await ctx.post(sessionID, long)
+      if (posted.status >= 400) throw new Error(`prompt refused: ${posted.status} ${JSON.stringify(posted.json).slice(0, 300)}`)
+      crashed = await crashWithMarker(ctx, sessionID, "S1B-LONG")
+    })
+    Object.assign(run.s1b, { afterHello, usage, commandAddedMessages, posted, crashed })
+
+    const notesBeforeRestart = ctx.noteIndex()
+    const resumed = await sessionTurn(ctx, sessionID, "reply S1B-OK", { needle: "S1B-OK" })
+    const state = afterRestart(ctx, resumed.messages, "S1B-OK", notesBeforeRestart)
+    Object.assign(run.s1b, { resumed, state, finalRow: pluginRow(ctx, sessionID) })
+    const ended = ctx.endCount(sessionID) > longEnds
+    const verdict = stopVerdict({
+      markerPresent: crashed.row?.inflight !== undefined,
+      refusals: state.refusals,
+      answered: state.answered,
+      loaded: state.loaded,
+      restarted: state.restarted,
+      notice: state.notice,
+      row: crashed.row,
+      extra: `; crash journalled=${crashed.journalled}, the killed turn ended=${ended}`,
+    })
+    if (verdict.status === "PASS" && crashed.row?.inflight === undefined) {
+      return { status: "NOT-RUN", evidence: `the crash landed after the turn was confirmed, so confirm was not exercised; ${verdict.evidence}` }
+    }
+    return verdict
+  })
+}
+
+/**
+ * s2: a command submitted and stopped at once. A command handler adds no user message and no
+ * acceptance update, so the stop can leave a command marker; either way the next message answers.
+ */
+async function checkAbortedCommand(ctx, run) {
+  await check(ctx, "s2-aborted-command-restart", async () => {
+    const sessionID = await ctx.createSession("t9-recheck2-s2")
+    run.s2 = { sessionID }
+    await ctx.setModel(sessionID)
+    await sessionTurn(ctx, sessionID, "hello")
+    const before = pluginRow(ctx, sessionID)
+    const ends = ctx.endCount(sessionID)
+    const sent = await ctx.command(sessionID, "vibe-usage", "")
+    const stopped = await interrupt(ctx, sessionID)
+    const endedBeforeInterrupt = ctx.endCount(sessionID) > ends
+    let ended = true
+    try {
+      await ctx.waitFor(() => ctx.endCount(sessionID) > ends, { timeoutMs: 60000, intervalMs: 150, label: "the aborted command turn end" })
+    } catch {
+      ended = false
+    }
+    const afterAbort = pluginRow(ctx, sessionID)
+    Object.assign(run.s2, { before, sent, stopped, ended, endedBeforeInterrupt, afterAbort })
+
+    const notesBeforeRestart = ctx.noteIndex()
+    await restartServer(ctx)
+    const resumed = await sessionTurn(ctx, sessionID, "reply S2-OK", { needle: "S2-OK" })
+    const state = afterRestart(ctx, resumed.messages, "S2-OK", notesBeforeRestart)
+    Object.assign(run.s2, { resumed, state, finalRow: pluginRow(ctx, sessionID) })
+    return stopVerdict({
+      markerPresent: afterAbort?.inflight !== undefined,
+      refusals: state.refusals,
+      answered: state.answered,
+      loaded: state.loaded,
+      restarted: state.restarted,
+      notice: state.notice,
+      row: afterAbort,
+      extra:
+        `; command status ${sent.status}, ended before the interrupt=${endedBeforeInterrupt}, ` +
+        `interrupted=${String(stopped.json?.data?.interrupted)}, turn ended=${ended}`,
+    })
+  })
+}
+
+/**
+ * s2b: a slower command (`/reload`) is killed the instant its marker exists. A command marker
+ * has no history entry to match, so this is the branch `confirm` may prove by count alone.
+ */
+async function checkCrashedCommand(ctx, run) {
+  await check(ctx, "s2b-crashed-command-restart", async () => {
+    const sessionID = await ctx.createSession("t9-recheck2-s2b")
+    run.s2b = { sessionID }
+    await ctx.setModel(sessionID)
+    await sessionTurn(ctx, sessionID, "hello")
+    const before = pluginRow(ctx, sessionID)
+    const ends = ctx.endCount(sessionID)
+    const sent = await ctx.command(sessionID, "vibe-reload", "")
+    await ctx.sleep(50)
+    const markerCount = ctx.endCount(sessionID) > ends
+    await restartServer(ctx)
+    const row = pluginRow(ctx, sessionID)
+    Object.assign(run.s2b, { before, sent, markerCount, row })
+
+    const notesBeforeRestart = ctx.noteIndex()
+    const resumed = await sessionTurn(ctx, sessionID, "reply S2B-OK", { needle: "S2B-OK" })
+    const state = afterRestart(ctx, resumed.messages, "S2B-OK", notesBeforeRestart)
+    Object.assign(run.s2b, { resumed, state, finalRow: pluginRow(ctx, sessionID) })
+    const verdict = stopVerdict({
+      markerPresent: row?.inflight !== undefined,
+      refusals: state.refusals,
+      answered: state.answered,
+      loaded: state.loaded,
+      restarted: state.restarted,
+      notice: state.notice,
+      row,
+      extra: `; command status ${sent.status}, the command turn had ended before the crash=${markerCount}`,
+    })
+    if (verdict.status === "PASS" && row?.inflight === undefined) {
+      return { status: "NOT-RUN", evidence: `the crash landed after the command was confirmed, so confirm was not exercised; ${verdict.evidence}` }
+    }
+    return verdict
+  })
+}
+
+/** s3: two command turns, no abort, then a restart. The session must load, not restart lineage. */
+async function checkCommandsThenRestart(ctx, run) {
+  await check(ctx, "s3-commands-restart", async () => {
+    const sessionID = await ctx.createSession("t9-recheck2-s3")
+    run.s3 = { sessionID }
+    await ctx.setModel(sessionID)
+    await sessionTurn(ctx, sessionID, "hello")
+    const before = pluginRow(ctx, sessionID)
+    const logAt = Date.now()
+    const log = await commandTurn(ctx, sessionID, "vibe-log", "", { delivery: "queue" })
+    const logAnswer = lastAssistantSince(log.messages, logAt)
+    const logText = logAnswer ? textOf(logAnswer) : ""
+    const reloadAt = Date.now()
+    const reload = await commandTurn(ctx, sessionID, "vibe-reload", "", { delivery: "queue" })
+    const reloadAnswer = lastAssistantSince(reload.messages, reloadAt)
+    const reloadText = reloadAnswer ? textOf(reloadAnswer) : ""
+    const afterCommands = pluginRow(ctx, sessionID)
+    Object.assign(run.s3, { before, afterCommands, logText, reloadText })
+
+    const notesBeforeRestart = ctx.noteIndex()
+    await restartServer(ctx)
+    const resumed = await sessionTurn(ctx, sessionID, "reply S3-OK", { needle: "S3-OK" })
+    const state = afterRestart(ctx, resumed.messages, "S3-OK", notesBeforeRestart)
+    Object.assign(run.s3, { resumed, state, finalRow: pluginRow(ctx, sessionID) })
+    const evidence =
+      `log matched=${EXPECTED_COMMAND_OUTPUT["vibe-log"].test(logText)}, reload matched=${EXPECTED_COMMAND_OUTPUT["vibe-reload"].test(reloadText)}; ` +
+      `messages before=${String(before?.messages)}, after the commands=${String(afterCommands?.messages)}; ` +
+      `session.loaded=${state.loaded}, session.restarted=${state.restarted}, restart notice=${state.notice}; ` +
+      `answered=${state.answered}; refusals=${state.refusals.length === 0 ? "none" : state.refusals.join(" ; ")}`
+    if (state.refusals.length > 0) return { status: "FAIL", evidence }
+    if (!state.loaded) return { status: "FAIL", evidence }
+    if (state.restarted || state.notice) return { status: "FAIL", evidence }
+    if (!state.answered) return { status: "FAIL", evidence }
+    return { status: "PASS", evidence }
+  })
+}
+
+/** The bare `/vibe-log` handler text alone, with no model prose around it. */
+function logCommandOnly(text) {
+  const lines = text
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+  const [first] = lines
+  if (first === undefined) return true
+  if (first === "## Current Log Directory" && lines.length <= 2) return true
+  return lines.length === 1 && /^Session logging is disabled\.?$/.test(first)
+}
+
+/**
+ * s4: a plain `/log` with a second line must travel wrapped (91fd445) and be answered as chat.
+ * The wrap is proven from the runtime's own journal entry, which holds the exact text sent, and
+ * from the accepted message count; that evidence survives a slow model answer.
+ */
+async function checkMultiLineLog(ctx, run) {
+  await check(ctx, "s4-multiline-log", async () => {
+    const sessionID = await ctx.createSession("t9-recheck2-s4")
+    run.s4 = { sessionID }
+    await ctx.setModel(sessionID)
+    await sessionTurn(ctx, sessionID, "hello")
+    const before = pluginRow(ctx, sessionID)
+    const vibeSessionID = asText(before?.vibeSessionId)
+    const at = Date.now()
+    const text = "/log\nexplain what this directory is for."
+    const sent = await sessionTurn(ctx, sessionID, text, { maxAttempts: 3, maxTurnMs: 240000 })
+    let wrapped = false
+    try {
+      wrapped = await ctx.waitFor(
+        () =>
+          journalHasText(vibeSessionID, "explain what this directory is for") && journalHasText(vibeSessionID, "/log")
+            ? true
+            : undefined,
+        { timeoutMs: 60000, intervalMs: 100, label: "the runtime journal to hold the second line" },
+      )
+    } catch {
+      wrapped = false
+    }
+    const ended = ctx.endCount(sessionID) > 0
+    const answer = lastAssistantSince(await ctx.messagesOf(sessionID), at)
+    const answerText = answer ? textOf(answer) : ""
+    const after = pluginRow(ctx, sessionID)
+    const added = before === undefined || after === undefined ? undefined : after.messages - before.messages
+    const bare = logCommandOnly(answerText)
+    Object.assign(run.s4, { before, after, added, bare, wrapped, answer: answerText, attempts: sent.attempts })
+    const evidence =
+      `posted "/log\\nexplain what this directory is for.": status ${sent.sent.status}, finish=${answer?.finish ?? "?"}, ` +
+      `attempts=${sent.attempts}, the runtime journal holds the second line=${wrapped}, messages added=${String(added)}, ` +
+      `bare command output=${bare}, turn ended=${ended}, ` +
+      `"${answerText.replace(/\n/g, " ").slice(0, 220)}"`
+    if (!wrapped) return { status: "FAIL", evidence: "the second line never reached the runtime journal" }
+    if (added === undefined || added < 1) return { status: "FAIL", evidence: `the turn added no history message, so it travelled as a command; ${evidence}` }
+    if (bare) return { status: "FAIL", evidence }
+    return { status: "PASS", evidence }
+  })
+}
+
+/** s5: a plain `/usage` typed as a follow-up travels bare and is answered by Vibe's handler. */
+async function checkPlainUsage(ctx, run) {
+  await check(ctx, "s5-plain-usage", async () => {
+    const sessionID = await ctx.createSession("t9-recheck2-s5")
+    run.s5 = { sessionID }
+    await ctx.setModel(sessionID)
+    await sessionTurn(ctx, sessionID, "hello")
+    const before = pluginRow(ctx, sessionID)
+    const at = Date.now()
+    const ends = ctx.endCount(sessionID)
+    const sent = await ctx.post(sessionID, "/usage")
+    await ctx.waitFor(() => ctx.endCount(sessionID) > ends, { timeoutMs: 240000, intervalMs: 700, label: "the plain /usage turn end" })
+    const answer = lastAssistantSince(await ctx.messagesOf(sessionID), at)
+    const text = answer ? textOf(answer) : ""
+    const after = pluginRow(ctx, sessionID)
+    const added = before === undefined || after === undefined ? undefined : after.messages - before.messages
+    const matched = EXPECTED_COMMAND_OUTPUT["vibe-usage"].test(text)
+    Object.assign(run.s5, { before, after, added, matched, text })
+    const evidence =
+      `posted "/usage": status ${sent.status}, finish=${answer?.finish ?? "?"}, messages added=${String(added)}, ` +
+      `usage line=${matched}, prose=${COMMAND_PROSE.test(text)}, "${text.replace(/\n/g, " ").slice(0, 180)}"`
+    if (added !== 0) return { status: "FAIL", evidence: `the plain command added a history message; ${evidence}` }
+    if (!matched) return { status: "FAIL", evidence }
+    return { status: "PASS", evidence }
+  })
+}
+
+/**
+ * The re-check of the two command fixes on one server lifetime: a stopped turn before a restart,
+ * a stopped and a crashed command turn before a restart, commands before a plain restart, and the
+ * two plain follow-ups that prove the prompt rendering both ways.
+ */
+async function recheck2(ctx) {
+  const run = {}
+  ctx.attach("recheck2", run)
+  await checkMultiLineLog(ctx, run)
+  await checkPlainUsage(ctx, run)
+  await checkCommandThenAbort(ctx, run)
+  await checkCommandThenCrash(ctx, run)
+  await checkAbortedCommand(ctx, run)
+  await checkCrashedCommand(ctx, run)
+  await checkCommandsThenRestart(ctx, run)
 }
