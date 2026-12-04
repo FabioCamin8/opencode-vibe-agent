@@ -36,6 +36,12 @@
 //                                      // exists, so a test owns the window before the
 //                                      // turn is running instead of racing it; an array
 //                                      // names one per prompt, `null` echoing at once
+//     "staleTurn": { "refusals": 2 },  // the turn a crash left running: after
+//                                      // `session/load` every prompt is refused with
+//                                      // "A turn is already running" (-32603) until a
+//                                      // `session/cancel`, then `refusals` more are
+//                                      // refused before one is accepted; "always" is a
+//                                      // turn that never settles
 //     "trust": "trusted",              // `_meta.workspace_trust.status` on session/new and
 //                                      // session/load (`"session"`, `"untrusted"`, …);
 //                                      // absent leaves `_meta` off entirely
@@ -359,6 +365,14 @@ interface Script {
    * that echoes at once, so a later turn can be held while the earlier ones run.
    */
   readonly echoGate?: string | ReadonlyArray<string | null>
+  /**
+   * A turn a crash left running, as the runtime still reports it after `session/load`:
+   * every prompt is refused with `A turn is already running` and `-32603`, raised before
+   * the turn starts, so a refused prompt consumes no scripted turn and journals nothing.
+   * A `session/cancel` starts the teardown, which takes `refusals` more prompts to
+   * finish (`"always"`: a turn that never settles, so every attempt is refused).
+   */
+  readonly staleTurn?: { readonly refusals: number | "always" }
   readonly usage?: Record<string, number> | null
   /** One `PromptResponse.usage` per prompt, in order; overrides `usage`. */
   readonly usages?: ReadonlyArray<Record<string, number> | null>
@@ -450,6 +464,13 @@ let cancelled = false
 let turnActive = false
 /** Whether a `session/prompt` is being served, so only its updates mark the turn active. */
 let promptServing = false
+/**
+ * The turn a crash left running, while this fixture still reports it: `left` is how many
+ * prompts a `session/cancel` still has to lose before the teardown finishes, and `armed`
+ * says whether that cancel has arrived. Vibe retires the turn asynchronously, so the
+ * prompts that arrive first are refused exactly as the runtime refuses them.
+ */
+let stale: { readonly refusals: number | "always"; left: number; armed: boolean } | undefined
 /** Sessions that wrote their own model or level, as Vibe scopes them per session. */
 const wroteModel = new Set<string>()
 const wroteThinking = new Set<string>()
@@ -993,6 +1014,15 @@ async function handle(line: string): Promise<void> {
       turnActive = false
       const sessionId = String(params.sessionId)
       log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
+      // The crash left this session's own turn active, and the load reports the session
+      // with it still running (`vibe/app_server/session.py:358`).
+      if (script.staleTurn !== undefined) {
+        stale = {
+          refusals: script.staleTurn.refusals,
+          left: script.staleTurn.refusals === "always" ? 0 : script.staleTurn.refusals,
+          armed: false,
+        }
+      }
       mcpSpawnAll(params.mcpServers)
       if (script.load?.error) {
         send({ id, error: { code: -32000, message: script.load.error } })
@@ -1077,6 +1107,19 @@ async function handle(line: string): Promise<void> {
       return
     }
     case "session/prompt": {
+      if (stale !== undefined) {
+        // `_run_turn` raises before the turn starts, so the prompt is not journalled, no
+        // scripted turn is consumed, and nothing of it can reach the history. Once the
+        // cancel has arrived, the teardown still has `left` prompts to lose.
+        log({ ev: "recv", method, sessionId: params.sessionId, prompt: params.prompt })
+        log({ ev: "stale-refused", sessionId: params.sessionId, prompt: params.prompt })
+        send({ id, error: { code: -32603, message: "A turn is already running" } })
+        if (stale.armed && stale.refusals !== "always") {
+          stale.left -= 1
+          if (stale.left <= 0) stale = undefined
+        }
+        return
+      }
       cancelled = false
       turnActive = false
       promptServing = true
@@ -1154,6 +1197,9 @@ async function handle(line: string): Promise<void> {
       return
     }
     case "session/cancel": {
+      // The cancel is what ends a stale turn; the teardown it starts is asynchronous, so
+      // the prompts that arrive before it finishes are still refused.
+      if (stale !== undefined) stale.armed = true
       // Vibe ignores a cancel while no turn is active (`vibe/acp/session.py:40-43`), so a
       // client that cancels before its prompt reached the turn loses the cancel entirely.
       if (script.deafCancel === true && !turnActive) {

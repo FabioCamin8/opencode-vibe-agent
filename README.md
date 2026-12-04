@@ -574,8 +574,9 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 - **A request of unknown outcome is never replayed.** The plugin records a request as in flight before the prompt
   leaves, then replaces that record with the delivered counts as soon as Vibe's own first notification arrives, because
   Vibe journals a prompt and echoes it before it runs anything. Only acceptance is recorded, never dispatch: a request
-  the runtime *rejects before dispatch* is taken back, so the next turn sends that message again instead of skipping it.
-  Every error a turn can raise once it is running stays uncertain and keeps the marker.
+  the runtime rejects before it starts a turn — a protocol error, or the stale-turn refusal below — is taken back, so
+  the next turn sends that message again instead of skipping it. Every error a turn can raise once it is running stays
+  uncertain and keeps the marker.
 - **Ambiguous recovery is fail-closed.** A row that still carries only the in-flight marker is reopened with
   `session/load` and settled on evidence: the replay must end with exactly the message that marker describes *and* hold
   one user message more than the marker started from, which is what tells a repeated "Continue" apart from the request
@@ -648,11 +649,14 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   are not guaranteed, and a prompt with an unknown outcome is never resubmitted.
 - **A crashed child is retired, not inherited.** If `vibe-acp` exits on its own mid-turn, the plugin terminates what is
   left in its containment — descendants included — and the turn fails; it is not retried.
-- **A session reopened on a turn Vibe still calls running is recovered, once.** A crash can leave Vibe's own turn
-  active, and `session/load` reopens the session with it still reported as running, so the next prompt is refused with
+- **A session reopened on a turn Vibe still calls running is recovered.** A crash can leave Vibe's own turn active,
+  and `session/load` reopens the session with it still reported as running, so the next prompt is refused with
   "A turn is already running" and every later one would be too. Nothing of that prompt was admitted, so the plugin
-  cancels the abandoned turn and sends the identical prompt once more. The session then continues where it was instead
-  of being wedged. A second refusal is reported to you unchanged.
+  cancels the abandoned turn and resends the identical prompt while the refusal stays that one: `session/cancel` is a
+  notification, Vibe finishes the teardown asynchronously, and a prompt that arrives before it does is refused the same
+  way. The resends wait 250 ms, 500 ms, 1 s, 2 s and then 4 s, and the wait ends as soon as the turn is fenced. The
+  session then continues where it was instead of being wedged. A refusal that survives those five resends is reported
+  to you unchanged, and its request is taken back, so the next message is not blocked by one that never ran.
 - **On Windows a model may pass Git Bash paths to file tools.** Vibe's shell there is Git Bash, and a model sometimes
   writes `/c/Users/...` into `write_file` or `edit`. Vibe resolves that outside the workspace and asks for an
   outside-directory scope, which reaches OpenCode as `external_directory` on `C:/c/Users/...`. Deny it: approving would
@@ -680,10 +684,10 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 One line is printed at every activation whatever `VIBE_AGENT_DEBUG` says: `runtime.resolved <binary> v<version>`, or
 `runtime.placeholder` with the failure. Set `VIBE_AGENT_DEBUG=1` in the OpenCode process environment to print one line
 per lifecycle event to stderr as well (`child.started`, `session.created|loaded|reused`, `config.selected`,
-`permission.answered`, `turn.fenced`, `turn.orphaned`, `session.retired`, `tools.received`, `tools.advertised`,
-`tools.skipped`, `tools.no-delegation`, `wake.enqueued`, `park.injected|resolved|refused|abandoned`, ...). The lines
-carry session ids, tool names, outcomes and reasons, never prompt, file or credential content. Start the server with
-`--print-logs` to see them.
+`permission.answered`, `turn.fenced`, `turn.orphaned`, `turn.orphan_retry`, `session.retired`, `tools.received`,
+`tools.advertised`, `tools.skipped`, `tools.no-delegation`, `wake.enqueued`,
+`park.injected|resolved|refused|abandoned`, ...). The lines carry session ids, tool names, outcomes and reasons, never
+prompt, file or credential content. Start the server with `--print-logs` to see them.
 
 ## What is written where, and rollback
 

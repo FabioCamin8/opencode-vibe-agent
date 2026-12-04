@@ -249,6 +249,103 @@ describe("delivery accounting", () => {
     expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(0)
     await h.dispose()
   })
+
+  // The shape a live re-check reproduced twice: the child is killed after Vibe journalled
+  // the prompt, `session/load` reopens the session, and Vibe still reports the crash's own
+  // turn as running. `session/cancel` is a notification, so the teardown it starts
+  // finishes a moment later — the window the resent prompt has to outlast.
+  async function afterCrash(staleTurn: { readonly refusals: number | "always" }) {
+    const storage = new MemoryStorage()
+    const h = harness(
+      { staleTurn, turns: [[{ text: "a" }, { exit: 1 }], [{ text: "b" }]] },
+      { storage },
+    )
+    const first = await h.settle({ prompt: userPrompt("one") })
+    expect(first.error).toBeDefined()
+    await waitFor(() => (h.events.some((event) => event.event === "child.exited") ? true : undefined))
+    return { h, storage }
+  }
+
+  test("a stale turn's teardown is waited out before the identical prompt is taken", async () => {
+    const { h, storage } = await afterCrash({ refusals: 2 })
+
+    const second = await h.settle({ prompt: conversation("one", "two") })
+    // The teardown finished while the resends waited, so the message was answered instead
+    // of being handed to the user as a failure.
+    expect(second.error).toBeUndefined()
+    expect(text(second.parts)).toBe("b")
+
+    // One cancel, one message. Every refused attempt was raised before Vibe started a
+    // turn, so waiting it out cannot duplicate what the user sent: the same prompt crossed
+    // the wire four times, and only once did it become a user message.
+    expect(h.entries("cancel")).toHaveLength(1)
+    expect(h.entries("stale-refused")).toHaveLength(3)
+    expect(h.prompts()).toHaveLength(5)
+    expect(new Set(h.prompts().slice(1)).size).toBe(1)
+    expect(h.prompts()[1]).toContain("two")
+    expect(h.entries("journal").filter((entry) => String(entry.text).includes("two"))).toHaveLength(1)
+
+    // Each resend is noted with its number, so the wait is visible as the bounded
+    // recovery it is rather than a second, immediate attempt.
+    const retries = h.events.filter((event) => event.event === "turn.orphan_retry")
+    expect(retries.map((event) => event.data?.attempt)).toEqual([1, 2, 3])
+    // The message Vibe took is recorded as delivered, on the count it took.
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({
+      seen: { count: 2 },
+      messages: 2,
+    })
+    await h.dispose()
+  })
+
+  test("a teardown that never finishes reports the refusal and leaves no in-flight marker", async () => {
+    const { h, storage } = await afterCrash({ refusals: "always" })
+
+    const second = await h.settle({ prompt: conversation("one", "two") })
+    // The bounded attempts ran out: the refusal Vibe gave is the user's to read.
+    expect(String(second.error)).toContain("A turn is already running")
+    expect(h.entries("cancel")).toHaveLength(1)
+    expect(h.events.filter((event) => event.event === "turn.orphan_retry")).toHaveLength(5)
+    expect(h.prompts()).toHaveLength(7)
+
+    // Nothing of the refused prompt was admitted, so its marker is taken back: the row
+    // still describes the one message Vibe holds.
+    const row = storage.values.get(STORAGE_SESSION + "session-1")
+    expect(row).toMatchObject({ seen: { count: 1 }, messages: 1 })
+    expect(row).not.toHaveProperty("inflight")
+    await h.dispose()
+
+    // A fresh host on that storage sends the next message: a marker left behind would have
+    // made it refuse against a replay that never held the refused prompt, and the message
+    // would not have crossed the wire at all.
+    const revived = harness({ turns: [[{ text: "c" }]] }, { storage })
+    const resumed = await revived.settle({ prompt: conversation("one", "two", "three") })
+    expect(text(resumed.parts)).toBe("c")
+    expect(revived.prompts().map((value) => value.includes("two"))).toEqual([true])
+    await revived.dispose()
+  })
+
+  test("a fence during the wait stops the resends", async () => {
+    const { h } = await afterCrash({ refusals: 5 })
+
+    const abort = new AbortController()
+    const second = h.settle({ prompt: conversation("one", "two"), signal: abort.signal })
+    // The recovery has sent its one cancel and is waiting out the teardown. The fourth
+    // refusal is the one before a two-second wait, so the fence lands inside a wait long
+    // enough to tell an interrupted one from a slept-through one.
+    await waitFor(() => (h.entries("stale-refused").length === 4 ? true : undefined))
+    const fencedAt = Date.now()
+    abort.abort()
+    const cancelled = await second
+
+    // The turn ends as a normal stop, and nothing is resent for a turn nobody waits for.
+    expect(cancelled.error).toBeUndefined()
+    expect(finish(cancelled.parts)?.finishReason.unified).toBe("stop")
+    expect(h.events.some((event) => event.event === "turn.fenced")).toBe(true)
+    expect(h.prompts()).toHaveLength(5)
+    // The wait ended with the fence, not when its two seconds were up.
+    expect(Date.now() - fencedAt).toBeLessThan(1_000)
+    await h.dispose()
+  })
 })
 
 describe("a command prompt", () => {

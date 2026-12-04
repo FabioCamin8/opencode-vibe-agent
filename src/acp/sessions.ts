@@ -165,6 +165,14 @@ export interface PermissionWatch {
 const CANCEL_SETTLE_MS = 5_000
 
 /**
+ * The waits before each resend of a prompt a stale turn refused (§3.1). Cancelling that
+ * turn is a notification, so its teardown answers the first resends with the same
+ * refusal; the waits outlast a teardown that only needs a moment, and the five of them
+ * are the whole budget this recovery gets: 7.75 s.
+ */
+const ORPHAN_BACKOFF_MS: readonly number[] = [250, 500, 1_000, 2_000, 4_000]
+
+/**
  * The updates Vibe emits only after it has taken a prompt (§3.1). Anything absent
  * here is bookkeeping it sends on its own schedule — `usage_update` also follows a
  * cancel, a stats flush and a session load, `available_commands_update` follows
@@ -1360,10 +1368,11 @@ export class Sessions {
       // The acknowledgement's write is joined before this turn records its own: a
       // late one must never land on top of a newer row.
       if (live.ack) await live.ack
-      // A request Vibe answered with a protocol error never ran, so its record is
-      // taken back rather than counted: the messages stay undelivered and the next
-      // attempt sends them. Anything else — an abort, a fence, a child that died —
-      // leaves the marker for `confirm` to settle against a replay.
+      // A request Vibe refused before a turn started never ran — a protocol error, or the
+      // stale-turn refusal the resends could not outlast — so its record is taken back
+      // rather than counted: the messages stay undelivered and the next attempt sends
+      // them. Anything else — an abort, a fence, a child that died — leaves the marker for
+      // `confirm` to settle against a replay.
       const unmarked =
         live.delivered && live.accepted !== true && !live.fenced.value && refusedBeforeAdmission(failure)
       if (unmarked) await this.unmark(entry)
@@ -1425,8 +1434,12 @@ export class Sessions {
    * running, and the session it is reopened in still reports that turn as active, so
    * every later prompt is refused with the same stale-turn message. Nothing of such a
    * prompt was admitted — Vibe raises before its turn starts — so cancelling the turn
-   * nobody is waiting for and sending the identical prompt once is safe, and cannot
-   * duplicate a user message. Exactly one retry: a second refusal is the user's to see.
+   * nobody is waiting for and sending the identical prompt is safe, and cannot
+   * duplicate a user message. The cancel happens once: it starts the turn's teardown,
+   * and repeating it cannot end that teardown any sooner. The resends wait it out,
+   * because `session/cancel` is asynchronous and Vibe refuses a prompt that arrives
+   * before it finishes with the very same message; a refusal that outlasts the bounded
+   * waits is the user's to read.
    */
   private async dispatch(
     client: AcpClient,
@@ -1446,7 +1459,41 @@ export class Sessions {
       // A stop that landed while the stale turn was being retired fences this turn,
       // so it is not answered with a prompt the user already asked to abandon.
       if (live.fenced.value) throw error
-      return await client.prompt(sessionId, prompt)
+      // The teardown the cancel started takes a moment, and the prompt that reaches Vibe
+      // before it ends is refused the same way, so the resend waits it out. Each attempt
+      // follows a bounded wait, and one that a fence ends is not attempted at all. Every
+      // refusal is raised before Vibe starts a turn, so no attempt can duplicate the
+      // user's message; the last one is thrown once the waits are spent.
+      let refusal: unknown = error
+      for (const [index, wait] of ORPHAN_BACKOFF_MS.entries()) {
+        await this.pause(live, wait)
+        if (live.fenced.value) throw refusal
+        this.note("turn.orphan_retry", { sessionID: entry.sessionID, attempt: index + 1 })
+        try {
+          return await client.prompt(sessionId, prompt)
+        } catch (retry) {
+          if (live.fenced.value || !turnStillRunning(retry)) throw retry
+          refusal = retry
+        }
+      }
+      throw refusal
+    }
+  }
+
+  /**
+   * Waits out one step of a stale turn's teardown, ending the moment this turn is fenced.
+   * The wait is polled in slices rather than slept whole, so a stop that lands inside it
+   * costs a slice instead of the rest of the backoff (§3.1, §3.5).
+   */
+  private async pause(live: Live, ms: number): Promise<void> {
+    const end = Date.now() + ms
+    while (!live.fenced.value) {
+      const left = end - Date.now()
+      if (left <= 0) return
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.min(25, left))
+        timer.unref?.()
+      })
     }
   }
 
@@ -2872,10 +2919,15 @@ function loadFailure(sessionId: string, error: unknown): Refused {
  */
 const PRE_ADMISSION = new Set([-32600, -32601, -32602])
 
-/** Whether Vibe refused the request before anything could run (§3.1). */
+/**
+ * Whether Vibe refused the request before anything could run (§3.1). The stale-turn
+ * refusal is pre-admission on its own evidence: the runtime raises it instead of starting
+ * a turn, which is why the recovery may resend the prompt at all, so its request is taken
+ * back exactly like the codes that never reached a handler.
+ */
 function refusedBeforeAdmission(error: unknown): boolean {
   const code = (error as { readonly code?: unknown } | undefined)?.code
-  return typeof code === "number" && PRE_ADMISSION.has(code)
+  return (typeof code === "number" && PRE_ADMISSION.has(code)) || turnStillRunning(error)
 }
 
 /**

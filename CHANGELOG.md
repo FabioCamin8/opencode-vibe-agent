@@ -65,6 +65,13 @@ All notable changes to this project are documented here. The format follows
   inbox and was promoted at the next step boundary, which with this provider is a whole Vibe turn — in the recorded
   case three messages reached Vibe only after a 26-minute turn. It is now a steer (above): 0.2.0's inbox subscription
   existed only for the bridge, so a session running with `hostTools: []` waited for its turn too.
+- A session reopened on a turn a crash left running recovers. The plugin cancelled the abandoned turn and resent the
+  prompt once, but `session/cancel` is a notification: Vibe finished tearing the turn down a moment later, so the
+  immediate resend was refused with the same "A turn is already running" and the user's message was lost. The resend
+  now waits that teardown out — 250 ms, 500 ms, 1 s, 2 s and 4 s before the five attempts it gets — and ends as soon
+  as the turn is fenced. Nothing is duplicated: every one of those refusals is raised before Vibe starts a turn. A
+  recovery that runs out of attempts reports the refusal unchanged, and its request is taken back instead of being left
+  as an in-flight marker that the next message would then be refused against.
 
 ### Known limitations
 

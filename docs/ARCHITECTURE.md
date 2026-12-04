@@ -75,11 +75,12 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   the new `seen` and `messages` as soon as Vibe's first notification that can only follow an accepted prompt arrives:
   Vibe journals the user message before it runs anything (it echoes it as a `user_message_chunk` only to its VS Code
   client), and its first update of the turn follows that journal entry, so a turn cut off
-  mid-flight leaves a row that already says what was delivered. Only acceptance is recorded, never dispatch: the one
-  error taken as "nothing ran" is a request JSON-RPC rejects before dispatch (`-32600`, `-32601`, `-32602`), whose
-  marker is removed so those messages are sent again. Every other outcome leaves the marker, because the outcome is
-  unknown: an abort, a fence, a runtime that died, and any code Vibe can raise *inside* a turn — rate limit,
-  configuration, conversation limit, context too long, refusal, compaction failure (`vibe/acp/exceptions.py:1-30`).
+  mid-flight leaves a row that already says what was delivered. Only acceptance is recorded, never dispatch: an error
+  Vibe raises before a turn starts is the evidence "nothing ran" — a request JSON-RPC rejects before dispatch
+  (`-32600`, `-32601`, `-32602`), and the stale-turn refusal below — so its marker is removed and those messages are
+  sent again. Every other outcome leaves the marker, because the outcome is unknown: an abort, a fence, a runtime that
+  died, and any code Vibe can raise *inside* a turn — rate limit, configuration, conversation limit, context too long,
+  refusal, compaction failure (`vibe/acp/exceptions.py:1-30`).
   A row that still carries `inflight` is never resumed on trust. The saved session is reopened with `session/load` and
   the marker is settled against that replay, which proves delivery only when the replay ends with exactly the payload
   the marker describes **and** holds one user message more than the marker started from — the count is what tells a
@@ -95,6 +96,14 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   The turn is refused before anything is sent when the marker itself cannot be written.
 - Prompts for one session are serialised. Different sessions share the Vibe home through Vibe's per-session leases;
   two sessions in the same checkout are the user's responsibility (use worktrees).
+- A session reopened on a turn Vibe still calls running is recovered. A child killed mid-turn leaves that turn active,
+  and `session/load` reopens the session with it still reported as running, so every prompt is refused with
+  "A turn is already running". Nothing of such a prompt was admitted: the runtime raises before the turn starts. The
+  plugin cancels the abandoned turn — `session/cancel` is a notification, so exactly once — and resends the identical
+  prompt while the refusal stays that one, because the teardown that cancel started finishes asynchronously and a
+  prompt arriving before it does is refused the same way. The resends follow waits of 250 ms, 500 ms, 1 s, 2 s and 4 s,
+  and a wait ends as soon as the turn is fenced: a turn nobody is waiting for is not resent. A refusal that outlasts
+  them is reported unchanged, and its request's marker is removed, because that refusal is the proof no turn ran.
 
 ### 3.2 Turns
 - While idle, the plugin applies `model`, then `thinking`, then `mode` with `set_config_option` and checks the returned
