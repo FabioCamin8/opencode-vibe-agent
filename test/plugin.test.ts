@@ -9,7 +9,7 @@
 import { describe, expect, test } from "bun:test"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { Model } from "@opencode/plugin/effect"
-import { Effect } from "effect"
+import { Effect, Fiber } from "effect"
 import {
   AGENT_HEADER,
   DEFAULT_APPROVAL_MODE,
@@ -17,22 +17,30 @@ import {
   PROVIDER_ID,
   ROUTE_HEADER,
   SESSION_HEADER,
+  VIBE_COMMANDS,
   VIBE_NOT_INSTALLED,
   VIBE_OUTDATED,
+  commandText,
 } from "../src/config.ts"
 import {
   discoveryFailureLine,
   modelInfo,
   modelRequest,
   placeholders,
+  registerCommands,
   sessionDirectory,
   vetRetry,
+  warmAfterRefresh,
   wireBridge,
+  type CommandDomain,
+  type CommandEntry,
+  type CommandSubmission,
+  type CommandSubmitter,
   type ModelRequestEvent,
 } from "../src/plugin.ts"
 import { VibeLanguageModel, providerOptions } from "../src/model/language-model.ts"
 import { register } from "../src/runtime/router.ts"
-import { parts, text, userPrompt, harness, type Harness } from "./lib/harness.ts"
+import { parts, text, userPrompt, harness, waitFor, type Harness } from "./lib/harness.ts"
 
 function event(overrides: Partial<ModelRequestEvent> = {}): ModelRequestEvent {
   return {
@@ -367,6 +375,96 @@ describe("a failed discovery reports itself", () => {
 
   test("a value that is not an error is still reported", () => {
     expect(discoveryFailureLine("the child refused", false)).toContain("the child refused")
+  })
+})
+
+describe("the spare waits for the refresh", () => {
+  test("a refresh that finished warms one child", async () => {
+    let warmed = 0
+    await Effect.runPromise(warmAfterRefresh(Effect.void, () => (warmed += 1)))
+    expect(warmed).toBe(1)
+  })
+
+  test("a refresh cut short by teardown warms nothing", async () => {
+    // The scope closes in reverse order, so the fork's interrupt runs while the discovery
+    // child is still being torn down. A finalizer would spawn a spare at that moment, beside
+    // the very child it must not overlap.
+    let started = 0
+    let warmed = 0
+    const refresh = Effect.sync(() => (started += 1)).pipe(Effect.andThen(Effect.never))
+    const fiber = Effect.runFork(warmAfterRefresh(refresh, () => (warmed += 1)))
+    // The interruption lands inside the refresh, not before it began.
+    await waitFor(() => (started > 0 ? true : undefined))
+    await Effect.runPromise(Fiber.interrupt(fiber))
+    expect(warmed).toBe(0)
+  })
+})
+
+/** A command domain that records the definitions the plugin adds, the way OpenCode's editor takes them. */
+function recordingCommands(): { readonly domain: CommandDomain; readonly added: CommandEntry[] } {
+  const added: CommandEntry[] = []
+  return {
+    added,
+    domain: {
+      transform: (callback) =>
+        Effect.sync(() => {
+          callback({ add: (entry) => added.push(entry) })
+          return { dispose: Effect.void }
+        }),
+    },
+  }
+}
+
+/** A session prompt that records what a command submitted. */
+function recordingPrompt(): { readonly submitter: CommandSubmitter; readonly submitted: CommandSubmission[] } {
+  const submitted: CommandSubmission[] = []
+  return {
+    submitted,
+    submitter: {
+      prompt: (input) =>
+        Effect.sync(() => {
+          submitted.push(input)
+        }),
+    },
+  }
+}
+
+describe("the Vibe commands", () => {
+  test.each([
+    ["compact", "", "/compact"],
+    ["compact", "  keep the API notes ", "/compact keep the API notes"],
+    ["help", "   ", "/help"],
+    ["log", "\t", "/log"],
+    ["mcp", "login flow", "/mcp login flow"],
+  ])("commandText(%p, %p) is %p", (name, args, text) => {
+    expect(commandText(name, args)).toBe(text)
+  })
+
+  test("the four commands OpenCode lacks, in Vibe's own order", () => {
+    expect(VIBE_COMMANDS.map((command) => command.name)).toEqual(["usage", "mcp", "reload", "log"])
+    // A description is what the command picker shows, so none may be blank.
+    expect(VIBE_COMMANDS.every((command) => command.description.length > 0)).toBe(true)
+  })
+
+  test("registerCommands adds one entry per command, as the picker lists them", async () => {
+    const { domain, added } = recordingCommands()
+    await Effect.runPromise(Effect.scoped(registerCommands(domain, { prompt: () => Effect.void })))
+    expect(added.map((entry) => entry.name)).toEqual(VIBE_COMMANDS.map((command) => `vibe-${command.name}`))
+    expect(added.map((entry) => entry.description)).toEqual(VIBE_COMMANDS.map((command) => command.description))
+  })
+
+  test("a command submits `/<name> <args>` into the invoking session, with the delivery unchanged", async () => {
+    // The user's own steer or queue choice is what reaches Vibe: a steered command cancels
+    // the running turn, a queued one waits its turn.
+    const { domain, added } = recordingCommands()
+    const { submitter, submitted } = recordingPrompt()
+    await Effect.runPromise(Effect.scoped(registerCommands(domain, submitter)))
+    const mcp = added.find((entry) => entry.name === "vibe-mcp")
+    if (mcp === undefined) throw new Error("vibe-mcp was not registered")
+    await Effect.runPromise(
+      mcp.execute({ sessionID: "session-1", prompt: { text: "  login flow " }, delivery: "steer" }),
+    )
+    expect(submitted).toEqual([{ sessionID: "session-1", text: "/mcp login flow", delivery: "steer" }])
   })
 })
 

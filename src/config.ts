@@ -92,6 +92,35 @@ export function parseMode(value: unknown): ApprovalMode {
   return APPROVAL_MODES.find((mode) => mode === value) ?? DEFAULT_APPROVAL_MODE
 }
 
+/**
+ * The Vibe commands OpenCode lacks, registered as OpenCode commands named
+ * `vibe-<name>` (`.upstream/mistral-vibe/vibe/acp/commands/registry.py:52-115`). The
+ * rest are left out on purpose: `/compact` already compacts a session on this provider
+ * and a second compact command confuses people, `/help` mostly lists Vibe's terminal
+ * shortcuts, which do not apply here, and `/retry` would make OpenCode record a second
+ * answer. The prefix keeps these apart from OpenCode's commands, which take the plain
+ * names. The descriptions are Vibe's, shortened to the one line a command picker shows.
+ */
+export const VIBE_COMMANDS: ReadonlyArray<{ name: string; description: string }> = [
+  { name: "usage", description: "Show Vibe plan usage and when it resets" },
+  { name: "mcp", description: "Show MCP OAuth status, log in to a server, or log one out" },
+  { name: "reload", description: "Reload Vibe's configuration, agent instructions and skills from disk" },
+  { name: "log", description: "Show the path to the current session's log directory" },
+]
+
+/**
+ * What a registered command submits: `/<name>`, then the arguments typed after it when
+ * there are any. Vibe reads a command out of a prompt only when the prompt opens with
+ * `/name`, arguments following
+ * (`.upstream/mistral-vibe/vibe/acp/commands/controller.py:123-126`), and this text is
+ * what a lone command's prompt is: `followUp` sends it unwrapped, so the prompt opens
+ * with it (`prompt.ts`).
+ */
+export function commandText(name: string, args: string): string {
+  const trimmed = args.trim()
+  return trimmed.length === 0 ? `/${name}` : `/${name} ${trimmed}`
+}
+
 /** Storage keys. `PluginHost.storage` namespaces them per plugin. */
 export const STORAGE_CATALOG = "models"
 /** `opencodeSessionId → { vibeSessionId, seen }` (ARCHITECTURE §3.1). */
@@ -202,6 +231,21 @@ export function decideHostTools(value: unknown): HostToolsDecision {
   }
   return { mode: "allow", tools }
 }
+
+/**
+ * What a `prestart` value may be (ARCHITECTURE §3.1): absent, which means on, or a boolean,
+ * which means itself. A type guard rather than a parser, so the value keeps its type where it
+ * is read and the call site decides what a wrong one costs.
+ */
+export function isPrestart(value: unknown): value is boolean | undefined {
+  return value === undefined || value === true || value === false
+}
+
+/**
+ * The one sentence a `prestart` value that is neither costs at activation. It lives here, so
+ * the guard and the refusal a user reads cannot drift apart.
+ */
+export const PRESTART_REFUSAL = "vibe-agent: the `prestart` plugin option must be true or false"
 
 /**
  * The name of the private stdio MCP server that exposes the allowlisted host

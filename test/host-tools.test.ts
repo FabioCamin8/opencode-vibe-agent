@@ -739,6 +739,109 @@ describe("a parked bridged call", () => {
     await h.dispose()
   })
 
+  test("a steer while a bridged call is parked does not cancel", async () => {
+    // The continuation delivers a steer the same request also carries (§4.6), so the
+    // parked turn must be left to answer it: cancelling here would drop the result.
+    const { h, turn1, toolCallId } = await parkedTurn()
+    h.sessions.inboxEvent("session.inbox.enqueued", {
+      sessionID: "session-1",
+      inboxID: "in_park",
+      item: { type: "user", delivery: "steer", payload: {} },
+    })
+    expect(h.entries("cancel")).toHaveLength(0)
+    expect(h.events.some((entry) => entry.event === "turn.steered")).toBe(false)
+    const turn2 = await h.settle({
+      prompt: continuation("delegate this", toolCallId, { type: "text", value: "child ses_9 is working" }),
+    })
+    await turn1.done
+    expect(text(turn2.parts)).toContain("delegated")
+    expect(h.entries("cancel")).toHaveLength(0)
+    await h.dispose()
+  })
+
+  test("a call that passed its ask is refused once a steer has closed the turn", async () => {
+    // The steer lands between the admitted ask and the `tools/call` that would park it, so
+    // the turn is already closing when the call arrives: injecting it would end a stream
+    // the host is abandoning (§3.5, §4.6).
+    const h = harness(
+      {
+        // A hung cancel is what keeps the fake's step list running past its own
+        // cancelled check, so the call can arrive after the steer.
+        onCancel: "hang",
+        turns: [
+          [
+            { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
+            { permission: { id: "c1" } },
+            { gate: "park" },
+            { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
+            { text: "a tail behind the steer" },
+          ],
+        ],
+      },
+      { hostTools: ["subagent"], cancelSettleMs: 100 },
+    )
+    await h.ready()
+    const turn = h.driveLive({ prompt: userPrompt("delegate this") })
+    await waitFor(() => h.entries("permission-answer")[0])
+    h.sessions.inboxEvent("session.inbox.enqueued", {
+      sessionID: "session-1",
+      inboxID: "in_before_park",
+      item: { type: "user", delivery: "steer", payload: {} },
+    })
+    expect(h.events.some((entry) => entry.event === "turn.steered")).toBe(true)
+    // Released only after the turn started closing, so the ordering is the test's.
+    h.open("park")
+    // Whichever way the plugin decided, it decided once the call arrived.
+    await waitFor(() =>
+      h.events.some((entry) => entry.event === "park.refused" || entry.event === "park.injected") ? true : undefined,
+    )
+    expect(h.events.some((entry) => entry.event === "park.refused")).toBe(true)
+    expect(hostCallCount(turn)).toBe(0)
+    await h.dispose()
+    await turn.done
+  })
+
+  test("the tool-calls finish carries the usage so far, and the continuation only the remainder", async () => {
+    // One model call before the park and one after it. The stream that ends at the park
+    // reports what the turn has already used, and the continuation reports its own
+    // growth, so the turn is counted once (ARCHITECTURE §3.6, §4.6).
+    const h = harness(
+      {
+        usages: [{ inputTokens: 3_000, outputTokens: 80 }],
+        turns: [
+          [
+            { usage: { promptTokens: 1_000, completionTokens: 50, used: 1_050 } },
+            { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
+            { permission: { id: "c1" } },
+            { mcpCall: { tool: "subagent", input: SUBAGENT_INPUT } },
+            { usage: { promptTokens: 3_000, completionTokens: 80, used: 2_030 } },
+            { text: "delegated" },
+          ],
+        ],
+      },
+      { hostTools: ["subagent"] },
+    )
+    await h.ready()
+    const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
+    const toolCallId = await parked(turn1)
+    const turn2 = await h.settle({
+      prompt: continuation("delegate this", toolCallId, {
+        type: "text",
+        value: "child ses_123 is working in the background",
+      }),
+    })
+    await turn1.done
+    const ended = finish(turn1.parts)!
+    expect(ended.finishReason.unified).toBe("tool-calls")
+    // What the turn had already used when its stream ended at the park.
+    expect(ended.usage.inputTokens.total).toBe(1_000)
+    expect(ended.usage.outputTokens.total).toBe(50)
+    // The continuation reports only what Vibe did after the park returned.
+    expect(finish(turn2.parts)!.usage.inputTokens.total).toBe(2_000)
+    expect(finish(turn2.parts)!.usage.outputTokens.total).toBe(30)
+    await h.dispose()
+  })
+
   test("a tool that is not `subagent` parks, injects and resolves through the same path", async () => {
     const h = harness(
       {
@@ -1490,13 +1593,13 @@ describe("the wake ledger", () => {
   test("the pending set is fed by inbox events and drained by delivery", async () => {
     const h = harness({ turns: [[{ text: "woken" }]] }, { hostTools: ["subagent"] })
     await h.ready()
-    h.sessions.inboxEnqueued({
+    h.sessions.inboxEvent("session.inbox.enqueued", {
       sessionID: "session-1",
       inboxID: "msg_in",
       item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
     })
     // Not a subagent synthetic: never enters the pending set.
-    h.sessions.inboxEnqueued({
+    h.sessions.inboxEvent("session.inbox.enqueued", {
       sessionID: "session-1",
       inboxID: "msg_other",
       item: { type: "synthetic", payload: { metadata: { source: "shell" } } },
@@ -1517,7 +1620,7 @@ describe("the wake ledger", () => {
     // A first turn, so a session row exists at all.
     await h.drive({ prompt: userPrompt("hello") })
     // The child's result lands between two requests, which is the case a reload loses.
-    h.sessions.inboxEnqueued({
+    h.sessions.inboxEvent("session.inbox.enqueued", {
       sessionID: "session-1",
       inboxID: "msg_after",
       item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
@@ -1554,7 +1657,7 @@ describe("the wake ledger", () => {
   test("a delivered id leaves the pending set on acceptance, and stays out of it afterwards", async () => {
     const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { hostTools: [] })
     await h.ready()
-    h.sessions.inboxEnqueued({
+    h.sessions.inboxEvent("session.inbox.enqueued", {
       sessionID: "session-1",
       inboxID: "msg_one",
       item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
@@ -1598,7 +1701,7 @@ describe("the wake ledger", () => {
     await h.ready()
     await h.drive({ prompt: userPrompt(wakeBlock("dup")), wakes: ["msg_dup"] })
     // The same notification id arrives again after it was delivered.
-    h.sessions.inboxEnqueued({
+    h.sessions.inboxEvent("session.inbox.enqueued", {
       sessionID: "session-1",
       inboxID: "msg_dup",
       item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },

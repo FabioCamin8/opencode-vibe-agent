@@ -4,6 +4,110 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] — 2026-12-04
+
+### Added
+
+- Steering. A message OpenCode delivers while a Vibe turn runs — `delivery: "steer"`, which is what it gives a message
+  typed mid-turn — cancels that turn with `session/cancel` and is sent as the next prompt to the same `vibe-acp` child
+  and the same Vibe session, so neither the process nor the conversation is lost. A steer that arrives before Vibe has
+  taken the turn is recorded and cancels on the turn's first update: the installed runtime ignores a cancel that
+  reaches it while no turn is active, and the turn closed anyway, leaving it running something this side had stopped
+  listening to. An approval ask still open when the turn is steered is answered `cancelled`, which withdraws the
+  question from OpenCode's UI. A steer promoted from `queue` to `steer` cancels as well, whatever the item is, because
+  `session.inbox.delivery.changed` carries no item type. The turn ends as a normal stop and keeps what it streamed; a
+  tool call it was running is settled as an error and its side effects stay. A steer that arrives while a bridged
+  host-tool call is parked does not cancel the turn: that call's continuation delivers the message, as in 0.2.0.
+- Vibe's plan in OpenCode's todo panel. Vibe sends its todo list as a `plan` update, which this adapter dropped, and the
+  panel reads a provider-executed `todowrite` and nothing else. Each plan now arrives as that call, settled as it is
+  published so the panel moves during the turn, carrying `content` and `status` only and ids that stay unique within
+  one plugin instance. A closing turn publishes no plan, and an empty plan clears the panel.
+- Vibe's retry notices. `_session/retrying` arrives as a text part in the turn it belongs to, so a model call Vibe is
+  retrying shows the reason where the wait is spent. The notice changes nothing else: the turn, its usage and its
+  lineage are untouched. One that names another session, or arrives with no turn live, prints nothing.
+- Vibe's commands as `/vibe-usage`, `/vibe-mcp`, `/vibe-reload` and `/vibe-log`, because OpenCode's own commands take
+  the plain names. Each submits `/<name>` and the arguments typed after it into the current Vibe session, on the
+  message's own delivery setting, so a command queues or steers like any other message. The text goes out unwrapped
+  when it is the whole prompt, which is the shape Vibe reads a command out of, and the four names are the only ones
+  given that shape. `/compact`, `/help` and `/retry` are left out: `/compact` already compacts a session here, `/help`
+  mostly lists Vibe's terminal shortcuts, and `/retry` would make OpenCode record a second answer.
+- A pre-started `vibe-acp`. The `prestart` option, on by default, starts one spare child for the directory this
+  OpenCode instance opened and completes its handshake at activation, so the first session in that directory adopts it
+  instead of paying for a Python boot, and the next spare starts behind the adoption. Everything about a spare is soft
+  except containment: one warmed for another directory is never adopted, one that exits is dropped, one still
+  initializing is awaited rather than duplicated, one whose handshake fails is retired, and one that cannot be
+  contained is killed at spawn. The cost is one idle `vibe-acp` per OpenCode location for as long as the plugin runs,
+  even when no message uses Vibe.
+
+### Changed
+
+- A model's reasoning levels are read from Vibe's own catalogue — `_meta.thinking_levels` on the `model` option's
+  values — instead of switching the runtime to each model and reading its `thinking` selector back, which took 2–4 s
+  per model on a first start. The switch survives as the fallback for a runtime that names no level for a model, an
+  empty list answers without a switch, and a malformed level costs its own model's levels rather than the whole
+  catalogue.
+- Finish reasons are mapped in one place: `end_turn`, `cancelled`, `refusal` and `max_turn_requests` are `stop`,
+  `max_tokens` is `length`, and any other `stopReason` is `other`. 0.2.0 mapped `end_turn` and `max_tokens` only, so a
+  cancelled turn, a refusal and a turn cut off at its request cap reached OpenCode as a provider failure.
+
+### Fixed
+
+- Context occupancy and token usage reach OpenCode on every turn, including the first turn after `session/load` and
+  the continuation of a parked host-tool call. `PromptResponse.usage` is that prompt's delta, because Vibe subtracts
+  the turn's `at_start` before answering, while the `usage_update` counters are cumulative for the session; 0.2.0 read
+  the delta as a snapshot, so every turn after a session's first reported unknown input and OpenCode's context meter
+  showed 0. A turn now takes its numbers from the snapshots it saw: the final call's prompt from the two snapshots
+  that bracket it, and only when Vibe's own `used` confirms the bracket is one call. A turn that reported no snapshot
+  falls back to the reply's own output, and nothing else is guessed. A snapshot Vibe sends after its reply moves the
+  next turn's baseline, and a turn that parks a bridged call reports what it has used and advances the baseline there,
+  so the continuation reports the remainder instead of the whole turn.
+- A message typed while a turn runs no longer waits for that turn to end before Vibe sees it. It sat in OpenCode's
+  inbox and was promoted at the next step boundary, which with this provider is a whole Vibe turn — in the recorded
+  case three messages reached Vibe only after a 26-minute turn. It is now a steer (above): 0.2.0's inbox subscription
+  existed only for the bridge, so a session running with `hostTools: []` waited for its turn too.
+- A session reopened on a turn a crash left running recovers. The plugin cancelled the abandoned turn and resent the
+  prompt once, but `session/cancel` is a notification: Vibe finished tearing the turn down a moment later, so the
+  immediate resend was refused with the same "A turn is already running" and the user's message was lost. The resend
+  now waits that teardown out — 250 ms, 500 ms, 1 s, 2 s and 4 s before the five attempts it gets — and ends as soon
+  as the turn is fenced. Nothing is duplicated: every one of those refusals is raised before Vibe starts a turn. While
+  the resends wait, the abandoned turn's own updates arrive as this session's and are ignored: they are not shown,
+  not counted, and not taken as the prompt being taken. A recovery that runs out of attempts reports the refusal
+  unchanged, and its request is taken back with everything that teardown made it appear to deliver — the delivered
+  counts and the notification ids it carried — instead of being left as an in-flight marker that the next message
+  would then be refused against, or as a message recorded as sent that never was.
+
+### Known limitations
+
+- A `vibe-*` command is executed only as a follow-up message that is nothing but the command. Vibe runs a command when
+  the prompt opens with it, so a command sent as a session's first message — whose prompt carries the plugin's system
+  seed — or delivered together with another message keeps the wrapper and is answered as chat, and so does a command
+  with further lines of text below it. A command's prompt carries no attachment either: `[attachment: …]` is not an
+  argument, and a file or an image sent with one is not passed on.
+- Steering cancels the turn it interrupts. A native Vibe tool running at that moment is interrupted and its side
+  effects stay, the answer being written is not continued, and the message starts a new turn in the same session.
+  OpenCode's default delivery for a message typed mid-turn is `steer`; `queue` waits for the turn to end.
+- A refusal and a `max_turn_requests` stop end as a normal stop, with the text Vibe had streamed and no statement of
+  why the turn ended.
+- Context occupancy stays unknown for a turn Vibe sends no `usage_update.used` for: the final call's prompt cannot
+  then be told apart from the session's cumulative counters, and the turn reports no prompt rather than an invented
+  one.
+- The spare costs one idle `vibe-acp` per OpenCode location for as long as the plugin runs, and a session in another
+  directory — a worktree session usually is — gets no head start.
+- `/compact`, `/help` and `/retry` are not registered as `vibe-*` commands, so they are not reachable as Vibe's own:
+  `/compact` runs OpenCode's compaction and needs a non-Vibe `agents.compaction.model`.
+
+### Deferred
+
+- True in-turn injection: a steer cancels the turn it interrupts because ACP v1 has no method for adding a message to
+  a running Vibe turn. It needs an upstream `vibe-acp` method.
+- `subagent_wait`: waiting on a child inside one tool call, bounded by the tool's own semantics rather than a plugin
+  deadline.
+- Per-session tool toggles: Vibe has no ACP switch for a tool and does not handle
+  `notifications/tools/list_changed`, so the advertised tool list is fixed per Vibe session.
+- An "OpenCode-native mode" that turns Vibe's own built-in tools off, so only the host's tools are reachable.
+- Generic tool calls that legitimately run longer than Vibe's fixed 60 s MCP cap.
+- The startup toast, in the TUI and the GUI.
+
 ## [0.2.0] — 2026-12-02
 
 ### Added
@@ -100,9 +204,6 @@ All notable changes to this project are documented here. The format follows
 
 ### Deferred to 0.3.0
 
-- Catalogue-based reasoning levels: reading each model's levels from Vibe's model catalogue instead of switching Vibe
-  to that model, which is what makes a first start with an empty cache take tens of seconds.
-- A Vibe process started in advance, so a new session's or a subagent child's first message does not wait for one.
 - The steer change: a message typed while a bridged call runs is delivered, but not folded into the running turn.
 - `subagent_wait`: waiting on a child inside one tool call, bounded by the tool's own semantics rather than a plugin
   deadline.
@@ -178,6 +279,7 @@ First public release.
 - The provider serves primary requests only, and OpenCode's provider interface carries one `tokens` object, so
   accumulated input cannot be reported beside context occupancy.
 
+[0.3.0]: https://github.com/PVLPM/opencode-vibe-agent/releases/tag/v0.3.0
 [0.2.0]: https://github.com/PVLPM/opencode-vibe-agent/releases/tag/v0.2.0
 [0.1.1]: https://github.com/PVLPM/opencode-vibe-agent/releases/tag/v0.1.1
 [0.1.0]: https://github.com/PVLPM/opencode-vibe-agent/releases/tag/v0.1.0

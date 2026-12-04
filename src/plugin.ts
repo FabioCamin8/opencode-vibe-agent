@@ -18,9 +18,10 @@
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { Model, Plugin, Provider } from "@opencode/plugin/effect"
-import { Effect, Stream } from "effect"
+import { Effect, Stream, type Scope } from "effect"
 import {
   AGENT_HEADER,
+  commandText,
   DEFAULT_APPROVAL_MODE,
   decideHostTools,
   KIND_HEADER,
@@ -31,9 +32,12 @@ import {
   PROVIDER_PACKAGE,
   ROUTE_HEADER,
   STORAGE_CATALOG,
+  VIBE_COMMANDS,
   VIBE_NOT_INSTALLED,
   VIBE_OUTDATED,
   WAKE_CHANNEL,
+  PRESTART_REFUSAL,
+  isPrestart,
   type HostToolsDecision,
 } from "./config.ts"
 import {
@@ -97,6 +101,11 @@ export default Plugin.define({
       const binary = resolved.runtime?.binary
       const args = argsOption(options.args)
       const env = process.env
+      // The spare is on unless the option says otherwise; a value that is neither absent
+      // nor a boolean fails activation here, before any child is started on its strength.
+      const raw = options.prestart
+      if (!isPrestart(raw)) throw new Error(PRESTART_REFUSAL)
+      const prestart = raw ?? true
 
       // The host's storage domain is Effect-based; the session registry is plain
       // promises, so this is the one adapter between them.
@@ -224,6 +233,14 @@ export default Plugin.define({
         })
       })
 
+      // Vibe's commands, listed as `/vibe-<name>` beside OpenCode's own (README).
+      yield* registerCommands(ctx.command, {
+        // SAFETY: the command submits the session id it was invoked with, unchanged; the
+        // host brands that id itself, and nothing here invents one.
+        prompt: (input) =>
+          ctx.session.prompt(input as unknown as Parameters<typeof ctx.session.prompt>[0]).pipe(Effect.asVoid),
+      })
+
       yield* ctx.aisdk.hook(
         "sdk",
         (event) => {
@@ -294,38 +311,53 @@ export default Plugin.define({
               Effect.catchCause(() => Effect.void),
             ),
         )
+      }
 
-        // The wake channel (§3.9): a subagent background notification is enqueued
-        // on the bus before the request that carries it is built, and the ids
-        // cannot travel in the prompt itself — core strips them — so the
-        // `context` hook intersects the pending set with the request's message
-        // ids and publishes them as a provider option the model reads back in
-        // `doStream`. With the bridge off neither hook nor subscription exists.
-        yield* ctx.session.hook(
-          "context",
-          (event) =>
-            Effect.sync(() => {
-              const ids = sessions.wakeIdsFor(
-                event.sessionID,
-                event.messages.map((message) => message.id),
-              )
-              if (ids.length > 0) event.options[WAKE_CHANNEL] = { notifications: ids }
-            }),
-          { providerID: PROVIDER_ID },
-        )
-        yield* Effect.forkScoped(
-          ctx.event
-            .subscribe({ types: ["session.inbox.enqueued"] })
-            .pipe(
-              Stream.runForEach((event) =>
-                Effect.promise(async () => {
-                  const data = (event as { data?: unknown }).data
-                  if (data !== undefined) sessions.inboxEnqueued(data)
-                }),
-              ),
-              Effect.catchCause(() => Effect.void),
+      // The `context` hook is not the bridge's: the request's message ids are what keep
+      // a steer from cancelling the turn its own message starts, because the host
+      // publishes an inbox event for every prompt and the inbox id is the message id
+      // (§3.5). The wake publication inside it stays the bridge's (§3.9): a subagent
+      // background notification is enqueued on the bus before the request that carries
+      // it is built, and the ids cannot travel in the prompt itself — core strips them —
+      // so the intersection of the pending set with those ids is published as a provider
+      // option the model reads back in `doStream`. With the bridge off nothing is
+      // tracked and no option is written.
+      yield* ctx.session.hook(
+        "context",
+        (event) =>
+          Effect.sync(() => {
+            const ids = event.messages.map((message) => message.id)
+            sessions.requestIds(
+              event.sessionID,
+              ids.filter((id): id is string => id !== undefined),
+            )
+            if (!hostBridge) return
+            const wakes = sessions.wakeIdsFor(event.sessionID, ids)
+            if (wakes.length > 0) event.options[WAKE_CHANNEL] = { notifications: wakes }
+          }),
+        { providerID: PROVIDER_ID },
+      )
+      // Both inbox events decide something for a running turn: an enqueue is a steer or a
+      // wake, and a delivery change can promote a queued message into a steer (§3.5).
+      yield* Effect.forkScoped(
+        ctx.event
+          .subscribe({ types: ["session.inbox.enqueued", "session.inbox.delivery.changed"] })
+          .pipe(
+            Stream.runForEach((event) =>
+              Effect.promise(async () => {
+                const data = (event as { data?: unknown }).data
+                if (data !== undefined) sessions.inboxEvent(event.type, data)
+              }),
             ),
-        )
+            Effect.catchCause(() => Effect.void),
+          ),
+      )
+
+      // The pre-started spare (§3.1): one idle child warmed for this location's directory,
+      // so a session's first turn is not the one that pays the runtime's boot. A session in
+      // another directory, as a worktree session is, simply spawns its own.
+      const warm = () => {
+        if (prestart) sessions.warm(ctx.location.directory)
       }
 
       // A refresh that starts after teardown must not spawn a child, so the
@@ -363,8 +395,14 @@ export default Plugin.define({
         )
         yield* ctx.provider.reload()
       }).pipe(Effect.catchCause(() => Effect.void))
-      // Only a missing or stale cache is refreshed; a fresh one is served as is.
-      if (!cached || Date.now() - cached.fetched > CATALOG_TTL_MS) yield* Effect.forkScoped(refresh)
+      // Only a missing or stale cache is refreshed; a fresh one is served as is. The spare
+      // starts after that fiber finishes rather than beside it: discovery boots a runtime of
+      // its own, and two Python cold starts at once only make each other slower (§3.1).
+      if (!cached || Date.now() - cached.fetched > CATALOG_TTL_MS) {
+        yield* Effect.forkScoped(warmAfterRefresh(refresh, warm))
+      } else {
+        warm()
+      }
 
     }).pipe(Effect.orDie),
 })
@@ -382,6 +420,18 @@ export function discoveryFailureLine(error: unknown, stopped: boolean): string |
   const reason = error instanceof Error ? error.message : String(error)
   const cause = (error as { cause?: { message?: string } }).cause?.message
   return `[vibe-agent] discovery.failed ${sanitize(cause ? `${reason} <- ${cause}` : reason)}`
+}
+
+/**
+ * Warms the spare once the refresh has finished, and only then (ARCHITECTURE §3.1).
+ *
+ * It is `andThen`, not a finalizer on the refresh: a scope's finalizers run in reverse
+ * order, so the fork's interrupt arrives at teardown while the discovery child is still
+ * being waited on. A finalizer would start a spare at that moment — beside the process it
+ * exists not to compete with, and at shutdown, where nothing would adopt it.
+ */
+export function warmAfterRefresh(refresh: Effect.Effect<void>, warm: () => void): Effect.Effect<void> {
+  return refresh.pipe(Effect.andThen(Effect.sync(warm)))
 }
 
 /**
@@ -406,6 +456,89 @@ export function vetRetry(): (event: { decision: { retry: boolean; delay?: number
     Effect.sync(() => {
       event.decision = { retry: false }
     })
+}
+
+/** What the host hands a command when it runs: the arguments typed after it, and how to deliver it. */
+export interface CommandInvocation {
+  readonly sessionID: string
+  readonly prompt: { readonly text: string }
+  readonly delivery: unknown
+}
+
+/** One command as the host's editor takes it: the name it is listed under, its line, and what it does. */
+export interface CommandEntry {
+  readonly name: string
+  readonly description?: string
+  readonly execute: (input: CommandInvocation) => Effect.Effect<void, unknown>
+}
+
+/** What the editor offered to the callback holds; only `add` is called. */
+export interface CommandDraft {
+  add(entry: CommandEntry): void
+}
+
+/** A registration the plugin never disposes separately: the host's own reload drops it. */
+export interface CommandRegistration {
+  readonly dispose: Effect.Effect<void>
+}
+
+/**
+ * The part of the host's command domain this plugin depends on. Structural on purpose,
+ * the way `SkillDomain` is: the host's editor carries methods this plugin never calls.
+ */
+export interface CommandDomain {
+  readonly transform: (callback: (draft: CommandDraft) => void) => Effect.Effect<CommandRegistration, never, Scope.Scope>
+}
+
+/** What a command submits with: the session it ran in, the command text, and the caller's delivery. */
+export interface CommandSubmission {
+  readonly sessionID: string
+  readonly text: string
+  readonly delivery: unknown
+}
+
+/** The session prompt a command submits through. */
+export interface CommandSubmitter {
+  prompt(input: CommandSubmission): Effect.Effect<unknown, unknown>
+}
+
+/**
+ * Vibe's own slash commands, as the commands OpenCode lists (README "Vibe commands"):
+ * each is registered as `vibe-<name>` and submits `/<name> <args>` into the session it
+ * ran in. The delivery is the one OpenCode chose, unchanged: a steered command cancels
+ * the running turn and a queued one waits, because that is the user's own choice.
+ *
+ * Vibe runs a command only when the prompt starts with `/name`
+ * (`.upstream/mistral-vibe/vibe/acp/commands/controller.py:123-126`), so `followUp` sends a
+ * lone command as the bare command line instead of the `<user>` block every other message
+ * renders to. Two cases still do not arrive as commands: a command as a session's first
+ * message, whose prompt carries the system seed in front of it, and one delivered together
+ * with another message, which is wrapped again with it. Both are answered as chat.
+ */
+export function registerCommands(
+  domain: CommandDomain,
+  session: CommandSubmitter,
+): Effect.Effect<void, never, Scope.Scope> {
+  return domain
+    .transform((draft) => {
+      for (const command of VIBE_COMMANDS) {
+        draft.add({
+          name: `vibe-${command.name}`,
+          description: command.description,
+          execute: (input) =>
+            session
+              .prompt({
+                // The typed text becomes the command; whatever else the invocation carries stays.
+                ...input.prompt,
+                sessionID: input.sessionID,
+                text: commandText(command.name, input.prompt.text),
+                delivery: input.delivery,
+              })
+              .pipe(Effect.asVoid),
+        })
+      }
+    })
+    .pipe(Effect.asVoid)
 }
 
 /** The fields of the public `model.request` hook this plugin reads. */
