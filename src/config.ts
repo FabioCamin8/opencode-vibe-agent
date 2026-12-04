@@ -112,7 +112,9 @@ export const VIBE_COMMANDS: ReadonlyArray<{ name: string; description: string }>
  * What a registered command submits: `/<name>`, then the arguments typed after it when
  * there are any. Vibe reads a command out of a prompt only when the prompt opens with
  * `/name`, arguments following
- * (`.upstream/mistral-vibe/vibe/acp/commands/controller.py:123-126`).
+ * (`.upstream/mistral-vibe/vibe/acp/commands/controller.py:123-126`), and this text is
+ * what a lone command's prompt is: `followUp` sends it unwrapped, so the prompt opens
+ * with it (`prompt.ts`).
  */
 export function commandText(name: string, args: string): string {
   const trimmed = args.trim()

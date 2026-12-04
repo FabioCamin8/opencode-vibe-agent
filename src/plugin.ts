@@ -508,10 +508,12 @@ export interface CommandSubmitter {
  * ran in. The delivery is the one OpenCode chose, unchanged: a steered command cancels
  * the running turn and a queued one waits, because that is the user's own choice.
  *
- * Vibe receives the text as an ordinary prompt and runs it as a command only when the
- * whole prompt starts with `/name`
- * (`.upstream/mistral-vibe/vibe/acp/commands/controller.py:123-126`), so a command sent
- * as a session's first message — the one carrying the system seed — is plain text.
+ * Vibe runs a command only when the prompt starts with `/name`
+ * (`.upstream/mistral-vibe/vibe/acp/commands/controller.py:123-126`), so `followUp` sends a
+ * lone command as the bare command line instead of the `<user>` block every other message
+ * renders to. Two cases still do not arrive as commands: a command as a session's first
+ * message, whose prompt carries the system seed in front of it, and one delivered together
+ * with another message, which is wrapped again with it. Both are answered as chat.
  */
 export function registerCommands(
   domain: CommandDomain,

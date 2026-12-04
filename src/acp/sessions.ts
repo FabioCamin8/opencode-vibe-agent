@@ -58,6 +58,7 @@ import {
   NOTICE,
   ACP_IMAGE_TYPES,
   canonicalBase64,
+  commandPrompt,
   content,
   decodedBytes,
   followUp,
@@ -1254,16 +1255,23 @@ export class Sessions {
       // What is still undelivered is derived here, not in `turn`: `confirm` can move
       // the delivered count after that plan was made.
       const delivered = entry.seen?.count ?? 0
-      const text = plan.seedSession ? plan.seed() : followUp(plan.all.slice(delivered))
+      const undelivered = plan.all.slice(delivered)
+      const text = plan.seedSession ? plan.seed() : followUp(undelivered)
       // The images of exactly the messages this prompt delivers, and only when the
       // runtime advertised that it takes them (ARCHITECTURE §3.2). It is the same
       // slice as the text above: a new session carries the images of the messages that
       // seeded it, a later turn carries only its own, and a lineage restart starts from
       // a cleared count, so its seed carries the images still visible in the history
       // it re-sends — never one the host has already dropped from that history.
-      const images = !client.capabilities.image
-        ? []
-        : plan.images.slice(delivered).flat().slice(0, MAX_IMAGES_PER_PROMPT)
+      //
+      // A command prompt carries none: the text is the bare command line, so the label
+      // that stood for the attachment is gone with the wrapper, and a command handler
+      // reads no attachments. A seed keeps them — its text is never a command prompt.
+      const command = plan.seedSession ? undefined : commandPrompt(undelivered)
+      const images =
+        !client.capabilities.image || command !== undefined
+          ? []
+          : plan.images.slice(delivered).flat().slice(0, MAX_IMAGES_PER_PROMPT)
       if (text.length === 0) {
         throw new Refused(
           "vibe-agent: this request adds no user message to the conversation, so nothing was sent to Vibe. If the " +

@@ -15,6 +15,7 @@
 
 import { createHash } from "node:crypto"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
+import { VIBE_COMMANDS } from "../config.ts"
 import { stripLoadedInstructions, type InstructionSources } from "./instructions.ts"
 
 const SYSTEM_OPEN = "<opencode-system>"
@@ -221,9 +222,47 @@ export function transcript(
   return { seed: [TRANSCRIPT_OPEN, ...blocks, TRANSCRIPT_CLOSE].join("\n"), users, userImages, keys }
 }
 
-/** A later turn: every newly admitted user input, in order, as one text block. */
+/**
+ * The names Vibe runs a prompt's opening command for, lowercased the way it lowercases
+ * them (`.upstream/mistral-vibe/vibe/acp/commands/controller.py:127`). Only the four this
+ * plugin registers are here: `/compact` must stay text, because OpenCode runs its own.
+ */
+const COMMAND_NAMES: ReadonlySet<string> = new Set(VIBE_COMMANDS.map((command) => command.name.toLowerCase()))
+
+/** One line holding `/<name>`, then whatever arguments follow it. */
+const COMMAND_LINE = /^\/(\S+)(?:\s[\s\S]*)?$/
+
+/**
+ * The command line a lone user block opens with, when Vibe will run it (ARCHITECTURE §3.2).
+ *
+ * Vibe executes a command only when the prompt opens with one: it strips the text, takes
+ * the first whitespace-separated token, requires the `/` and looks the name up
+ * (`.upstream/mistral-vibe/vibe/acp/commands/controller.py:123-135`). A rendered `<user>`
+ * block never passes that test, so the one prompt shape that is a command travels as the
+ * bare command line instead.
+ *
+ * Everything else that block rendered to goes with its wrapper. An `[attachment: …]` label
+ * is not an argument any command handler reads, and a second line is neither: a command
+ * that took them would be answered with the render rather than the command. Two or more
+ * messages delivered together stay wrapped, because that prompt opens with the first of
+ * them and no single line is the whole prompt.
+ */
+export function commandPrompt(users: ReadonlyArray<string>): string | undefined {
+  if (users.length !== 1) return undefined
+  // A rendered block is `<user>`, the message's own first line, then the rest of it.
+  const line = users[0]?.split("\n")[1]?.trim()
+  if (line === undefined) return undefined
+  const name = COMMAND_LINE.exec(line)?.[1]?.toLowerCase()
+  return name !== undefined && COMMAND_NAMES.has(name) ? line : undefined
+}
+
+/**
+ * A later turn: every newly admitted user input, in order, as one text block — except a
+ * lone one that is one of Vibe's commands, which is the command line alone, because that
+ * is the only shape Vibe reads as one (`commandPrompt`).
+ */
 export function followUp(users: ReadonlyArray<string>): string {
-  return users.join("\n")
+  return commandPrompt(users) ?? users.join("\n")
 }
 
 /**

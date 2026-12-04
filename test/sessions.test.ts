@@ -251,6 +251,32 @@ describe("delivery accounting", () => {
   })
 })
 
+describe("a command prompt", () => {
+  // Vibe runs a command only when the prompt opens with it, so what crosses the wire for
+  // `/usage` is the command alone — not the `<user>` block every other message renders to.
+  test("a command sent after the first turn reaches Vibe unwrapped", async () => {
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] })
+    await driveTurn(h.sessions, { prompt: userPrompt("hello") })
+    await driveTurn(h.sessions, { prompt: conversation("hello", "/usage") })
+
+    expect(h.prompts()).toHaveLength(2)
+    expect(h.prompts()[1]).toBe("/usage")
+    await h.dispose()
+  })
+
+  test("a command as a session's first message stays inside the seed it opens", async () => {
+    // The first prompt carries the system seed in front of the user's text, so it cannot
+    // open with a command. README "Vibe commands" says so; this is what keeps that true.
+    const h = harness({ turns: [[{ text: "a" }]] })
+    await driveTurn(h.sessions, { prompt: userPrompt("/usage") })
+
+    expect(h.prompts().length).toBeGreaterThan(0)
+    expect(h.prompts()[0]).toContain("<user>\n/usage\n</user>")
+    expect(h.prompts()[0]?.startsWith("<opencode-transcript>\n")).toBe(true)
+    await h.dispose()
+  })
+})
+
 /**
  * One turn whose system message is OpenCode's render of the session directory's own
  * `AGENTS.md`, and the text Vibe actually received. The file is written before the turn,
@@ -2377,6 +2403,19 @@ describe("attached images", () => {
     // The replayed heart of this file's contract: only the newly admitted message.
     expect(sent(h, 1).map((block) => block.type)).toEqual(["text"])
     expect(String(sent(h, 1)[0]!.text)).toContain("second")
+    await h.dispose()
+  })
+
+  test("an image attached to a command prompt is not sent with it", async () => {
+    // The command travels as its own line, so the label that introduced the image went
+    // with the rest of the block, and Vibe's command handler reads the text alone.
+    const h = harness({ imageCapability: true, turns: [[{ text: "a" }], [{ text: "b" }]] })
+    await h.settle({ prompt: userPrompt("hello") })
+    await h.settle({ prompt: [...conversation("hello"), ...withImage("/mcp status")] })
+
+    const blocks = sent(h, 1)
+    expect(blocks.map((block) => block.type)).toEqual(["text"])
+    expect(blocks[0]?.text).toBe("/mcp status")
     await h.dispose()
   })
 

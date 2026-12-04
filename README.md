@@ -450,9 +450,12 @@ The list is offered for every model in the location; with a non-Vibe model selec
 unchanged. Whether a command steers or queues is OpenCode's own delivery setting for the message: a steered command
 cancels the running turn, a queued one waits its turn.
 
-Vibe runs a command only when the prompt opens with it. A session's first message carries the plugin's system seed in
-front of your text, so a command sent as a session's first message reaches Vibe as plain text — send anything else
-first, then the command.
+Vibe runs a command only when the prompt opens with it, so a command sent on its own after the first message reaches
+Vibe as `/name` and its arguments, without the wrapper every other message is rendered into. That prompt carries
+nothing else: Vibe's commands take no attachments, so a file or an image sent with one is not passed on. A session's
+first message carries the plugin's system seed in front of it, so a command sent there reaches Vibe as plain text —
+send anything else first, then the command. A command delivered together with another message keeps that message's
+wrapper and is answered as chat.
 
 ## Parallel agents
 

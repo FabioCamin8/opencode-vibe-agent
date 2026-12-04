@@ -139,7 +139,17 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   as it does for a runtime without image support. Images travel with exactly the messages
   the prompt delivers, because the slice is the one `followUp` uses: a follow-up carries only its own, and a lineage
   restart starts from a cleared count, so its seed carries the images still visible in the history it re-sends — never
-  one the host has already dropped from that history.
+  one the host has already dropped from that history. A command prompt carries none (below).
+- A lone user message that is one of Vibe's commands is sent as the command line alone. Vibe runs a command only when
+  the prompt opens with one: it strips the text, takes the first whitespace-separated token, requires the `/` and
+  resolves the name against its own registry, lowercasing it first (vibe/acp/commands/controller.py:123-135). A rendered
+  `<user>` block never passes that test, so `followUp` unwraps it when the block's first content line is `/name` or
+  `/name <args>` and the name is one of the four the plugin registers. What the block rendered besides that line — an
+  `[attachment: <media type>]` label, a second line — goes with the wrapper: no command handler reads it, and a label
+  read as an argument is wrong rather than merely redundant. Nothing derived from the render moves, because the lineage
+  key stays the wrapped block and the in-flight replay check recomputes the same `followUp`. Two messages delivered
+  together stay wrapped, since that prompt opens with the first of them, and so does a session's first prompt, which
+  carries the system seed in front of the user's text: Vibe answers both as chat.
 
 ### 3.3 Utility requests
 OpenCode `title`, `compaction` and `generate` requests are not served by Vibe. The `model.request` hook marks
