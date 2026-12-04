@@ -61,6 +61,8 @@ export default async function (ctx) {
   if (ctx.phase === "smoke") return smoke(ctx)
   if (ctx.phase === "probe") return probe(ctx)
   if (ctx.phase === "main") return main(ctx)
+  if (ctx.phase === "main2") return main2(ctx)
+  if (ctx.phase === "lineage") return lineage(ctx)
   if (ctx.phase === "bridge-off") return bridgeOff(ctx)
   throw new Error(`unknown phase ${ctx.phase}`)
 }
@@ -90,12 +92,12 @@ async function firstTurn(ctx, sessionID, text) {
     async () => {
       if (ctx.endCount(sessionID) > endBefore) return true
       const messages = await ctx.messagesOf(sessionID)
-      const noRoute = messages.some(isNoRoute)
+      const failed = messages.some((message) => message?.type === "idle" && message?.error !== undefined)
       const answered = messages.some(isAssistant)
-      if (!reposted && noRoute && !answered) {
+      if (!reposted && failed && !answered) {
         reposted = true
         const again = await ctx.post(sessionID, text)
-        ctx.whisper(`no route on the first post; re-posted once (${again.status})`)
+        ctx.whisper(`the first post failed before the catalogue (${messages.find((message) => message?.type === "idle" && message?.error)?.error?.type ?? "error"}); re-posted once (${again.status})`)
       }
       return false
     },
@@ -269,6 +271,253 @@ async function probe(ctx) {
   ctx.record("probe", "PASS", `mode=${JSON.stringify(modeNote)}; posted ${posted.status}; pending=${JSON.stringify(pendingSeen)}; reply=${replyStatus}; ended=${ended}`)
 }
 
+// ---------------------------------------------------------------------------------- main2
+
+/**
+ * The second lifetime: the checks the first run could not settle, on fresh sessions.
+ * Each command is sent alone to an idle session with `queue`, so a still-open turn can
+ * never steal its answer, and each permission check asks for `sleep`, the command Vibe
+ * actually gates (an `echo` is not gated).
+ */
+async function main2(ctx) {
+  const run = {}
+  ctx.attach("main2", run)
+  const s1 = await ctx.createSession("t9-commands")
+  await ctx.setModel(s1)
+  await firstTurn(ctx, s1, "Reply with exactly READY-1 and nothing else.")
+
+  // c: each Vibe command must answer with Vibe's own command text.
+  await check(ctx, "c-commands", async () => {
+    const expected = {
+      "vibe-usage": (text) => /Vibe plan:|No Vibe plan usage|Sign in to Mistral|billed per use/i.test(text),
+      "vibe-mcp": (text) => /MCP auth status|\/mcp status|No MCP servers configured/i.test(text),
+      "vibe-reload": (text) => /Configuration reloaded|Failed to reload config/i.test(text),
+      "vibe-log": (text) => /Current Log Directory|Session logging is disabled/i.test(text),
+    }
+    const results = {}
+    for (const [name, args] of [["vibe-usage", ""], ["vibe-mcp", "status"], ["vibe-reload", ""], ["vibe-log", ""]]) {
+      const at = Date.now()
+      const before = ctx.endCount(s1)
+      const sent = await ctx.command(s1, name, args, { delivery: "queue" })
+      let ended = true
+      try {
+        await ctx.waitFor(() => ctx.endCount(s1) > before, { timeoutMs: 180000, intervalMs: 700, label: `${name} turn end` })
+      } catch {
+        ended = false
+      }
+      const messages = await ctx.messagesOf(s1)
+      const answer = assistants(sorted(messages)).filter((message) => (message.time?.created ?? 0) >= at).slice(-1)[0]
+      const text = answer ? textOf(answer) : ""
+      results[name] = { status: sent.status, ended, text: text.slice(0, 500), expected: expected[name](text) }
+    }
+    const evidence = Object.entries(results)
+      .map(([name, value]) => `${name}: status ${value.status}, ended ${value.ended}, command text ${value.expected ? "yes" : "no"}, "${value.text.replace(/\n/g, " ").slice(0, 120)}"`)
+      .join(" | ")
+    run.c = results
+    const missed = Object.entries(results).filter(([, value]) => !value.expected).map(([name]) => name)
+    if (missed.length > 0) return { status: "FAIL", evidence: `${missed.join(", ")} did not answer with Vibe's command text: ${evidence}` }
+    return { status: "PASS", evidence }
+  })
+
+  // k: the same command with a file attachment still submits. A fresh session is warmed
+  // first, so the command is never the session's seed.
+  const s4 = await ctx.createSession("t9-attachment")
+  await ctx.setModel(s4)
+  await turn(ctx, s4, "Reply with exactly READY-K and nothing else.")
+  await check(ctx, "k-command-attachment", async () => {
+    const file = `${String(ctx.work).replaceAll("\\", "/")}/notes/architecture.md`
+    const at = Date.now()
+    const before = ctx.endCount(s4)
+    const sent = await ctx.command(s4, "vibe-mcp", "status", {
+      delivery: "queue",
+      files: [{ uri: `file:///${file}`, name: "architecture.md" }],
+    })
+    let ended = true
+    try {
+      await ctx.waitFor(() => ctx.endCount(s4) > before, { timeoutMs: 180000, intervalMs: 700, label: "the attachment turn end" })
+    } catch {
+      ended = false
+    }
+    const messages = await ctx.messagesOf(s4)
+    const answer = assistants(sorted(messages)).filter((message) => (message.time?.created ?? 0) >= at).slice(-1)[0]
+    const text = answer ? textOf(answer) : ""
+    const commandTextAnswer = /MCP auth status|No MCP servers configured/i.test(text)
+    const evidence = `POST command with a file attachment: status ${sent.status}, ended ${ended}, command text ${commandTextAnswer}, answer "${text.replace(/\n/g, " ").slice(0, 200)}"`
+    run.k = { status: sent.status, ended, commandTextAnswer, text }
+    if (sent.status >= 400 || !ended) return { status: "FAIL", evidence }
+    if (!commandTextAnswer) return { status: "FAIL", evidence: `the attachment was accepted but the command did not execute: ${evidence}` }
+    return { status: "PASS", evidence }
+  })
+
+  // d: Vibe's own plan reaches OpenCode's todo panel as a settled todowrite part.
+  const s2 = await ctx.createSession("t9-tools")
+  await ctx.setModel(s2)
+  await check(ctx, "d-todo", async () => {
+    const { value: done } = await withAsks(ctx, s2, "once", () =>
+      turn(
+        ctx,
+        s2,
+        "Use your own todo tool (not mcp_opencode_host.todowrite) to create a plan with exactly three items: alpha pending, beta pending, gamma pending. Then reply PLAN-DONE.",
+      ),
+    )
+    const parts = ctx.dbParts(s2)
+    const planParts = parts.filter((part) => String(part.id).startsWith("vibe-plan-"))
+    const todos = planParts.map((part) => part.data?.state?.input?.todos ?? part.data?.input?.todos).filter(Array.isArray)
+    const evidence =
+      `plan parts=${planParts.length} (${planParts.map((part) => part.id).join(",")}); ` +
+      `todos=${JSON.stringify(todos[0] ?? null)}; PLAN-DONE answered=${assistants(done.messages).some((message) => textOf(message).includes("PLAN-DONE"))}`
+    run.d = { planParts: planParts.map((part) => ({ id: part.id, todos: part.data?.state?.input?.todos ?? part.data?.input?.todos })) }
+    if (planParts.length === 0) return { status: "FAIL", evidence: `no todowrite plan part was stored; ${evidence}` }
+    if (todos.length === 0) return { status: "FAIL", evidence: `the plan part carries no todos; ${evidence}` }
+    return { status: "PASS", evidence }
+  })
+
+  // m: a plan written before a steer is shown once and not duplicated by the next turn.
+  await check(ctx, "m-plan-steer", async () => {
+    const planIdsBefore = ctx.dbParts(s2).filter((part) => String(part.id).startsWith("vibe-plan-")).map((part) => part.id)
+    let steeredBefore
+    let planIdsNow
+    await withAsks(ctx, s2, "once", async () => {
+      await ctx.post(s2, "Use your own todo tool (not mcp_opencode_host.todowrite) to replace the plan with exactly two items: alpha pending, beta pending. Then use your shell tool to run exactly: sleep 40.")
+      await ctx.waitFor(
+        () => ctx.dbParts(s2).filter((part) => String(part.id).startsWith("vibe-plan-")).length > planIdsBefore.length,
+        { timeoutMs: 120000, intervalMs: 700, label: "a new plan part before the steer" },
+      )
+      await waitForShellRunning(ctx, s2, 120000)
+      planIdsNow = ctx.dbParts(s2).filter((part) => String(part.id).startsWith("vibe-plan-")).map((part) => part.id)
+      steeredBefore = notesMatching(ctx.notes(), "turn.steered").length
+      const endsBefore = ctx.endCount(s2)
+      await ctx.post(s2, "Cancel and reply with exactly STEER-M-OK and nothing else.", { delivery: "steer" })
+      await ctx.waitFor(() => ctx.endCount(s2) >= endsBefore + 2, { timeoutMs: 180000, intervalMs: 500, label: "the plan steer" })
+    })
+    await turn(ctx, s2, "Reply with exactly M-NEXT-OK and nothing else.")
+    const planAfter = ctx.dbParts(s2).filter((part) => String(part.id).startsWith("vibe-plan-")).map((part) => part.id)
+    const steered = notesMatching(ctx.notes(), "turn.steered").slice(steeredBefore)
+    const duplicated = planAfter.length - new Set(planAfter).size
+    const evidence =
+      `turn.steered=${steered.length}; plan parts before the steer=${planIdsNow?.length ?? 0} (${(planIdsNow ?? []).join(",")}); ` +
+      `after the next turn=${planAfter.length} (${planAfter.join(",")}); duplicated ids=${duplicated}`
+    run.m = { steered: steered.length, before: planIdsNow ?? [], after: planAfter, duplicated }
+    if (steered.length === 0) return { status: "FAIL", evidence }
+    if ((planIdsNow ?? []).length <= planIdsBefore.length) return { status: "FAIL", evidence: `Vibe wrote no plan before the steer; ${evidence}` }
+    if (planAfter.length !== planIdsNow.length) return { status: "FAIL", evidence: `the plan was re-emitted on the next turn; ${evidence}` }
+    if (duplicated > 0) return { status: "FAIL", evidence }
+    return { status: "PASS", evidence }
+  })
+
+  // h: a steer while an approval dialog is open.
+  const s3 = await ctx.createSession("t9-permission")
+  await ctx.setModel(s3)
+  await check(ctx, "h-steer-permission", async () => {
+    const posted = await ctx.post(s3, "Use your shell tool to run exactly this command: sleep 45. When it finishes, reply H-DONE.")
+    if (posted.status >= 400) throw new Error(`prompt refused: ${posted.status}`)
+    const pending = await pendingUntil(ctx, s3, 120000)
+    const endsBefore = ctx.endCount(s3)
+    const steeredBefore = notesMatching(ctx.notes(), "turn.steered").length
+    const steer = await ctx.post(s3, "Reply with exactly H-STEER-OK and nothing else.", { delivery: "steer" })
+    await ctx.waitFor(() => ctx.endCount(s3) >= endsBefore + 2, { timeoutMs: 180000, intervalMs: 500, label: "the permission turn and its follow-up" })
+    await noPending(ctx, s3, 60000)
+    const messages = await ctx.messagesOf(s3)
+    const steered = notesMatching(ctx.notes(), "turn.steered").slice(steeredBefore)
+    const answered = assistants(messages).some((message) => textOf(message).includes("H-STEER-OK"))
+    const shellParts = assistants(messages).flatMap((message) => toolsOf(message)).filter((part) => String(part.name ?? "").includes("shell"))
+    const completedSleeps = shellParts.filter((part) => part.state?.status === "completed").length
+    const evidence =
+      `pending ask ${pending.map((request) => `${request.action}:${JSON.stringify(request.resources)}`).join(",")} ` +
+      `while steering; turn.steered=${steered.length}; pending after=${(await ctx.pendingPermissions(s3)).length}; ` +
+      `completed shell parts=${completedSleeps}; follow-up answered=${answered}; steer status ${steer.status}`
+    run.h = { pending: pending.map((r) => ({ action: r.action, resources: r.resources })), steered: steered.length, completedSleeps, answered }
+    if (pending.length === 0) return { status: "FAIL", evidence: "no approval dialog was published" }
+    if (steered.length === 0) return { status: "FAIL", evidence }
+    if (completedSleeps > 0) return { status: "FAIL", evidence: "a shell tool completed after the steer" }
+    if (!answered) return { status: "FAIL", evidence }
+    return { status: "PASS", evidence }
+  })
+
+  // r3: rejecting the ask refuses the tool.
+  await check(ctx, "r3-reject", async () => {
+    const endsBefore = ctx.endCount(s3)
+    const posted = await ctx.post(s3, "Use your shell tool to run exactly this command: sleep 30. When it finishes, reply R3-DONE.")
+    if (posted.status >= 400) throw new Error(`prompt refused: ${posted.status}`)
+    const pending = await pendingUntil(ctx, s3, 120000)
+    const answeredBefore = notesMatching(ctx.notes(), "permission.answered").length
+    const reply = await ctx.replyPermission(s3, pending[0].id, "reject", "the live run refuses this tool")
+    await ctx.waitFor(() => ctx.endCount(s3) > endsBefore, { timeoutMs: 180000, intervalMs: 500, label: "the rejected turn" })
+    const messages = await ctx.messagesOf(s3)
+    const answered = notesMatching(ctx.notes(), "permission.answered").slice(answeredBefore)
+    const shellParts = assistants(messages).flatMap((message) => toolsOf(message)).filter((part) => String(part.name ?? "").includes("shell"))
+    const completed = shellParts.filter((part) => part.state?.status === "completed").length
+    const evidence =
+      `ask ${pending[0].action}:${JSON.stringify(pending[0].resources)}; reply status ${reply.status}; ` +
+      `permission.answered=${JSON.stringify(answered.map((entry) => entry.note))}; completed shell parts=${completed}`
+    run.r3 = { ask: pending[0], reply: reply.status, answered: answered.map((entry) => entry.note), completed }
+    if (answered.length === 0) return { status: "FAIL", evidence }
+    if (!/rejected|denied/.test(answered[0].note)) return { status: "FAIL", evidence }
+    if (completed > 0) return { status: "FAIL", evidence: "the rejected tool ran" }
+    return { status: "PASS", evidence }
+  })
+
+  // r5: an earlier message being reverted restarts the Vibe session with the notice.
+  await check(ctx, "r5-lineage", async () => {
+    const messages = await ctx.messagesOf(s4)
+    const users = sorted(messages).filter((message) => message.type === "user")
+    const target = users[0]
+    const staged = await ctx.api("POST", `/session/${s4}/revert/stage`, { messageID: target.id, files: false })
+    const before = ctx.noteIndex()
+    const result = await turn(ctx, s4, "Reply with exactly LINEAGE-OK and nothing else.", { timeoutMs: 300000 })
+    const notesAfter = ctx.notes().slice(before)
+    const restarted = notesAfter.filter((entry) => entry.note.startsWith("session.restarted") && entry.note.includes(s4))
+    const seeded = notesAfter.filter((entry) => entry.note.startsWith("session.created") || entry.note.startsWith("session.loaded"))
+    const notice = assistants(result.messages).some((message) => textOf(message).includes("<opencode-notice>") && textOf(message).includes("The Vibe session was restarted"))
+    const answered = assistants(result.messages).some((message) => textOf(message).includes("LINEAGE-OK"))
+    const evidence =
+      `reverted ${target.id} (stage status ${staged.status}); session.restarted=${JSON.stringify(restarted.map((entry) => entry.note))}; ` +
+      `session.created/loaded=${JSON.stringify(seeded.map((entry) => entry.note))}; notice visible=${notice}; answered=${answered}`
+    run.r5 = { target: target.id, stageStatus: staged.status, restarted: restarted.map((entry) => entry.note), seeded: seeded.map((entry) => entry.note), notice, answered }
+    if (restarted.length === 0) return { status: "FAIL", evidence }
+    if (!/reason":"lineage"/.test(restarted[0].note)) return { status: "FAIL", evidence }
+    if (!notice) return { status: "FAIL", evidence: "the restart notice did not appear" }
+    if (!answered) return { status: "FAIL", evidence }
+    return { status: "PASS", evidence }
+  })
+}
+
+// ---------------------------------------------------------------------------------- lineage
+
+/** r5 on a small, idle session: revert an earlier message, the next turn seeds a new session. */
+async function lineage(ctx) {
+  const run = {}
+  ctx.attach("lineage", run)
+  const s = await ctx.createSession("t9-lineage")
+  await ctx.setModel(s)
+  await firstTurn(ctx, s, "Reply with exactly READY-1 and nothing else.")
+  await turn(ctx, s, "Reply with exactly READY-2 and nothing else.")
+  await check(ctx, "r5-lineage", async () => {
+    const messages = await ctx.messagesOf(s)
+    const users = sorted(messages).filter((message) => message.type === "user")
+    const target = users[0]
+    const staged = await ctx.api("POST", `/session/${s}/revert/stage`, { messageID: target.id, files: false })
+    const before = ctx.noteIndex()
+    const result = await turn(ctx, s, "Reply with exactly LINEAGE-OK and nothing else.", { timeoutMs: 300000 })
+    const notesAfter = ctx.notes().slice(before)
+    const restarted = notesAfter.filter((entry) => entry.note.startsWith("session.restarted") && entry.note.includes(s))
+    const created = notesAfter.filter((entry) => entry.note.startsWith("session.created") && entry.note.includes(s))
+    const notice = assistants(result.messages).some(
+      (message) => textOf(message).includes("<opencode-notice>") && textOf(message).includes("The Vibe session was restarted"),
+    )
+    const answered = assistants(result.messages).some((message) => textOf(message).includes("LINEAGE-OK"))
+    const evidence =
+      `reverted ${target.id} (stage status ${staged.status}); session.restarted=${JSON.stringify(restarted.map((entry) => entry.note))}; ` +
+      `session.created=${JSON.stringify(created.map((entry) => entry.note))}; notice visible=${notice}; answered=${answered}`
+    run.r5 = { target: target.id, stageStatus: staged.status, restarted: restarted.map((entry) => entry.note), created: created.map((entry) => entry.note), notice, answered }
+    if (restarted.length === 0) return { status: "FAIL", evidence }
+    if (!/reason":"lineage"/.test(restarted[0].note)) return { status: "FAIL", evidence }
+    if (!notice) return { status: "FAIL", evidence: "the restart notice did not appear" }
+    if (!answered) return { status: "FAIL", evidence }
+    return { status: "PASS", evidence }
+  })
+}
+
 // ---------------------------------------------------------------------------------- smoke
 
 async function smoke(ctx) {
@@ -306,6 +555,7 @@ async function main(ctx) {
   // ---- S1: the primary session ------------------------------------------------------------
   const s1 = await ctx.createSession("t9-primary")
   run.primary = s1
+  await ctx.setModel(s1)
   ctx.whisper(`primary session ${s1}`)
 
   const notesAtActivation = ctx.noteIndex()
@@ -649,16 +899,14 @@ async function main(ctx) {
         "Use your own todo tool (not mcp_opencode_host.todowrite) to create a plan with exactly three items: alpha pending, beta pending, gamma pending. Then reply PLAN-DONE.",
       ),
     )
-    const parts = ctx.dbParts(s2).filter((part) => part.data?.name === "todowrite" || part.type === "todowrite" || JSON.stringify(part.data).includes('"todos"'))
-    const planParts = parts.filter((part) => JSON.stringify(part.data).includes("vibe-plan") || String(part.data?.id ?? "").includes("vibe-plan") || JSON.stringify(part.data).includes("todo"))
-    const withTodos = parts.filter((part) => JSON.stringify(part.data).includes('"todos"'))
+    const parts = ctx.dbParts(s2).filter((part) => String(part.id).startsWith("vibe-plan-"))
+    const withTodos = parts.filter((part) => Array.isArray(part.data?.state?.input?.todos ?? part.data?.input?.todos))
     const evidence =
-      `todowrite-shaped parts=${parts.length}; with a todos array=${withTodos.length}; ids=${withTodos.map((part) => part.data?.id ?? part.id).join(",")}; ` +
-      `first=${JSON.stringify(withTodos[0]?.data).slice(0, 300)}; PLAN-DONE answered=${assistants(done.messages).some((message) => textOf(message).includes("PLAN-DONE"))}`
-    run.d = { parts: withTodos.map((part) => part.data), planParts: planParts.length }
+      `plan parts=${parts.length}; with a todos array=${withTodos.length}; ids=${parts.map((part) => part.id).join(",")}; ` +
+      `first=${JSON.stringify(parts[0]?.data?.state?.input?.todos ?? parts[0]?.data?.input?.todos ?? null).slice(0, 300)}; ` +
+      `PLAN-DONE answered=${assistants(done.messages).some((message) => textOf(message).includes("PLAN-DONE"))}`
+    run.d = { parts: parts.map((part) => ({ id: part.id, todos: part.data?.state?.input?.todos ?? part.data?.input?.todos })) }
     if (withTodos.length === 0) return { status: "FAIL", evidence }
-    const todos = withTodos[0]?.data?.input?.todos ?? withTodos[0]?.data?.state?.input?.todos
-    if (!Array.isArray(todos) || todos.length === 0) return { status: "FAIL", evidence: `no todos array in the part; ${evidence}` }
     return { status: "PASS", evidence }
   })
 
@@ -670,11 +918,11 @@ async function main(ctx) {
     await withAsks(ctx, s2, "once", async () => {
       await ctx.post(s2, "Use your own todo tool (not mcp_opencode_host.todowrite) to replace the plan with exactly two items: alpha pending, beta pending. Then use your shell tool to run exactly: sleep 40.")
       await ctx.waitFor(
-        () => ctx.dbParts(s2).some((part) => JSON.stringify(part.data).includes("vibe-plan")),
+        () => ctx.dbParts(s2).some((part) => String(part.id).startsWith("vibe-plan-")),
         { timeoutMs: 90000, intervalMs: 700, label: "a plan update before the steer" },
       )
       await waitForShellRunning(ctx, s2)
-      planPartsNow = ctx.dbParts(s2).filter((part) => JSON.stringify(part.data).includes("vibe-plan"))
+      planPartsNow = ctx.dbParts(s2).filter((part) => String(part.id).startsWith("vibe-plan-"))
       steeredBefore = notesMatching(ctx.notes(), "turn.steered").length
       const endsBefore = ctx.endCount(s2)
       await ctx.post(s2, "Cancel and reply with exactly STEER-M-OK and nothing else.", { delivery: "steer" })
@@ -780,10 +1028,10 @@ async function main(ctx) {
     const staged = await ctx.api("POST", `/session/${s1}/revert/stage`, { messageID: target.id, files: false })
     const before = ctx.noteIndex()
     const result = await turn(ctx, s1, "Reply with exactly LINEAGE-OK and nothing else.", { timeoutMs: 300000 })
-    const notesAfter = ctx.notes().slice(before).map((entry) => entry.note)
-    const restarted = notesAfter.filter((note) => note.startsWith("session.restarted") && note.includes(s1))
-    const seeded = notesAfter.filter((note) => note.startsWith("session.created") || note.startsWith("session.loaded"))
-    const notice = assistants(result.messages).some((message) => textOf(message).includes("<opencode-notice>The Vibe session was restarted"))
+    const notesAfter = ctx.notes().slice(before)
+    const restarted = notesAfter.filter((entry) => entry.note.startsWith("session.restarted") && entry.note.includes(s1))
+    const seeded = notesAfter.filter((entry) => entry.note.startsWith("session.created") || entry.note.startsWith("session.loaded"))
+    const notice = assistants(result.messages).some((message) => textOf(message).includes("<opencode-notice>") && textOf(message).includes("The Vibe session was restarted"))
     const answered = assistants(result.messages).some((message) => textOf(message).includes("LINEAGE-OK"))
     const evidence =
       `reverted ${target.id} (stage status ${staged.status}); session.restarted=${JSON.stringify(restarted.map((entry) => entry.note))}; ` +

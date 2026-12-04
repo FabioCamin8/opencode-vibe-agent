@@ -646,14 +646,14 @@ async function main() {
   }
   const dbParts = (sessionID) => {
     try {
-      return db("select id, type, data from session_part where session_id = ?", [sessionID]).map((row) => {
+      return db("select message_id, call_id, type, data from session_part where session_id = ?", [sessionID]).map((row) => {
         let data
         try {
           data = JSON.parse(row.data)
         } catch {
           data = row.data
         }
-        return { id: row.id, type: row.type, data }
+        return { id: row.call_id ?? `${row.message_id}:${row.type}`, messageID: row.message_id, type: row.type, data }
       })
     } catch {
       return []
