@@ -312,16 +312,19 @@ describe("A10 steering", () => {
 
   /**
    * One turn running, the inbox events applied while it is live, then the gate released.
-   * When the plugin decided to steer, the cancel is awaited before the release, so the
-   * fake answers `cancelled` instead of running to its end.
+   * A case that expects the plugin to steer waits for the cancel before the release, so
+   * the fake answers `cancelled` instead of running to its end. The expectation is a
+   * parameter rather than a reading of the notes: a steer can arrive before Vibe's first
+   * update, and then the plugin sends the cancel only once that update lands.
    */
   async function drivenBy(
     offer: (h: Harness) => void,
     options: HarnessOptions = {},
+    cancels = 1,
   ): Promise<{ h: Harness; result: Settled }> {
     const { h, turn } = await runningTurn(options)
     offer(h)
-    if (steered(h) > 0) await waitFor(() => h.entries("cancel")[0])
+    if (cancels > 0) await waitFor(() => h.entries("cancel")[0])
     h.open("turn-may-end")
     return { h, result: await turn }
   }
@@ -343,7 +346,11 @@ describe("A10 steering", () => {
   })
 
   test.each(ITEMS)("an enqueued item carrying %s does not cancel", async (_name, item) => {
-    const { h, result } = await drivenBy((h) => h.sessions.inboxEvent("session.inbox.enqueued", enqueued("in_2", item)))
+    const { h, result } = await drivenBy(
+      (h) => h.sessions.inboxEvent("session.inbox.enqueued", enqueued("in_2", item)),
+      {},
+      0,
+    )
     expect(steered(h)).toBe(0)
     // The turn ends as its own script ended, never as a cancellation.
     expect(finish(result.parts)?.finishReason).toEqual({ unified: "stop", raw: "end_turn" })
@@ -360,8 +367,10 @@ describe("A10 steering", () => {
   })
 
   test.each(CHANGES)("a delivery changed to %s cancels %i turn(s)", async (delivery, cancels) => {
-    const { h, result } = await drivenBy((h) =>
-      h.sessions.inboxEvent("session.inbox.delivery.changed", { sessionID: "session-1", inboxID: "in_4", delivery }),
+    const { h, result } = await drivenBy(
+      (h) => h.sessions.inboxEvent("session.inbox.delivery.changed", { sessionID: "session-1", inboxID: "in_4", delivery }),
+      {},
+      cancels,
     )
     expect(steered(h)).toBe(cancels)
     expect(finish(result.parts)?.finishReason.raw).toBe(cancels > 0 ? "cancelled" : "end_turn")
