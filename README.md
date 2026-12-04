@@ -126,9 +126,13 @@ wait tool, but finish its remaining steps and end the turn. The same steer says 
 `provider/model` or `provider/model#variant`, written exactly as the user gave it and called at once, or left out so the
 child runs on the agent's own model; `agent` takes a subagent, because a primary agent fails. Only the refusal
 `Model "<provider>/<id>" is not available.` earns a lookup, and it runs `tools.opencode.models` inside `execute`, since
-OpenCode publishes `models` as a CodeMode tool that no request carries by name. A session's first prompt opens its
-`<opencode-system>` block with one sentence saying so: the tools and skills OpenCode names there load through these
-`mcp_opencode_host` tools, and the bundled skill is named when this activation registered it.
+OpenCode publishes `models` as a CodeMode tool that no request carries by name. Every session's first prompt opens
+its `<opencode-system>` block with a short note on where the model runs: Mistral Vibe inside OpenCode, where the user
+reads the replies and answers the approval asks, and where titles, compaction and slash commands are OpenCode's.
+Vibe's terminal shortcuts do not apply, and its four commands reach it only as the user's `/vibe-*` commands. With the
+bridge on, the note adds that the tools and skills that block names are OpenCode's, reached through these
+`mcp_opencode_host` tools; that a bridged tool's description says when to prefer it to Vibe's own and what the call
+takes, so it is read before the first call; and the bundled skill is named when this activation registered it.
 A request that passes no `subagent` leaves the session with no delegation tool at all, which is said once as
 `tools.no-delegation`. A policy `ask` is not a usable way to approve a bridged tool: the ask is raised while the host
 executes a call the plugin already parked, so it lands on a step whose stream has ended, and the parked MCP call has

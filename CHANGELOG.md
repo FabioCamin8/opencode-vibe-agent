@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Every Vibe session's first prompt now says where the model runs. The seed's `<opencode-system>` block opens with a
+  short note naming Mistral Vibe inside OpenCode: the user reads the replies and answers the approval asks there,
+  titles, compaction and slash commands are OpenCode's, and Vibe's commands reach it only as the user's `/vibe-*`
+  commands. The note used to arrive only with the host-tool bridge, so a session with `hostTools: []` was told nothing
+  at all, and a live one answered "/usage isn't a command this session supports". It stays a paragraph of the plugin's
+  own inside that block, never a user block, so the lineage keys are unchanged and an empty system message still seeds
+  it. With the bridge on it keeps the tool and skill guidance, which now points at the advertised tool descriptions and
+  names the bundled skill only when this activation registered it. Cost: under a hundred words once per Vibe session,
+  against the system prompt the seed already carries.
+
 ### Fixed
 
 - A steer whose message you cancel no longer cancels the turn it was recorded for. The plugin listened to
