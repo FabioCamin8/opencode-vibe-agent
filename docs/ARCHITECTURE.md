@@ -216,7 +216,8 @@ the model reads the text render alone.
   first `session/update` of the turn, which a turn the runtime has not started never sends. Vibe echoes the prompt only
   to its own VS Code client (`vibe/acp/agent.py:965,1000`), so for this plugin that update is the model's first output.
   A turn recovering from a stale-turn refusal has no update of its own to point at: the session's updates belong to the
-  turn being torn down until a resend is issued, so one of those is never what fires the cancel (§3.1).
+  turn being torn down, so they are dropped between resends and do not fire the cancel there; one that lands while a resend
+  is in flight is read as that resend's evidence (§3.1).
 - `session.deleted`, dispose and child crash terminate the job; kill-on-close covers a plugin crash. No Vibe process the
   plugin did not start is ever signalled.
 

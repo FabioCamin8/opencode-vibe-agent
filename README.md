@@ -655,7 +655,8 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   cancels the abandoned turn and resends the identical prompt while the refusal stays that one: `session/cancel` is a
   notification, Vibe finishes the teardown asynchronously, and a prompt that arrives before it does is refused the same
   way. The abandoned turn keeps reporting while it is torn down, and those updates arrive as this session's own, so
-  until a resend is taken they are ignored rather than shown, counted or read as the prompt being taken. The resends
+  between resends they are ignored rather than shown, counted or read as the prompt being taken; one that lands while a
+  resend is in flight can still count, and is taken back if every resend is then refused. The resends
   wait 250 ms, 500 ms, 1 s, 2 s and then 4 s, and the wait ends as soon as the turn is fenced. The session then
   continues where it was instead of being wedged. A refusal that survives those five resends is reported to you
   unchanged, and its request is taken back: nothing of it stays recorded as delivered, so that message goes out with
