@@ -11,6 +11,9 @@
 //   recheck2   the 354d5af/91fd445 re-check: a command before a stopped turn, a stopped and a
 //              crashed command turn, commands before a restart, a multi-line /log and a plain
 //              /usage
+//   recheck3   the b245ca0 re-check: a crash after a command with a third message on the same
+//              session, the same crash without the command, and a follow-up + mid-turn steer
+//              smoke
 //
 // Every verdict is recorded through ctx.record and the raw evidence is left in the run
 // directory; nothing here asserts a pass it did not observe. A failed check is recorded and
@@ -77,6 +80,7 @@ export default async function (ctx) {
   if (ctx.phase === "recheck") return recheck(ctx)
   if (ctx.phase === "recheck-p") return recheckP(ctx)
   if (ctx.phase === "recheck2") return recheck2(ctx)
+  if (ctx.phase === "recheck3") return recheck3(ctx)
   throw new Error(`unknown phase ${ctx.phase}`)
 }
 
@@ -1970,4 +1974,241 @@ async function recheck2(ctx) {
   await checkMultiLineLog(ctx, run)
   await checkPlainUsage(ctx, run)
   await checkCrashedCommand(ctx, run)
+}
+
+// ------------------------------------------------------------------------------- recheck3
+
+/** The notes the stale-turn recovery emits, with their timestamps, for the report. */
+function orphanNotes(ctx, since) {
+  return ctx
+    .notesSince(since)
+    .filter((entry) => entry.note.startsWith("turn.orphaned") || entry.note.startsWith("turn.orphan_retry"))
+    .map((entry) => ({ at: entry.at, note: entry.note }))
+}
+
+/** A turn that answered may still be settling; the next post must not race its teardown. */
+async function settled(ctx, sessionID, before, label) {
+  try {
+    await ctx.waitFor(() => ctx.endCount(sessionID) > before, { timeoutMs: 120000, intervalMs: 500, label })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Refusals that reached the transcript: the plugin-level ones and the runtime's stale turn. */
+function transcriptRefusals(messages) {
+  const errors = sessionErrors(messages)
+  return {
+    refusals: errors.filter((error) => REFUSAL.test(error)),
+    stale: errors.filter((error) => /a turn is already running/i.test(error)),
+  }
+}
+
+/**
+ * s1b: a command, then a long ordinary turn killed once the runtime journalled its prompt.
+ * The restarted session must recover the abandoned turn (cancel + backoff resend), answer
+ * the message that used to be lost, leave no in-flight marker behind, and accept the next
+ * message on the same session — the consequence the previous re-check could not observe.
+ */
+async function checkCrashThenThird(ctx, run) {
+  await check(ctx, "s1b-command-crash-third", async () => {
+    const sessionID = await ctx.createSession("t9-recheck3-s1b")
+    run.s1b = { sessionID }
+    await ctx.setModel(sessionID)
+    await sessionTurn(ctx, sessionID, "hello")
+    const afterHello = pluginRow(ctx, sessionID)
+    const usage = await commandThenRow(ctx, sessionID, "vibe-usage")
+    const commandAddedMessages =
+      afterHello === undefined || usage.row === undefined ? undefined : usage.row.messages - afterHello.messages
+
+    const long = "Use your shell tool to run exactly this command: sleep 40. When it finishes, reply S1B-LONG."
+    let posted
+    let crashed
+    await withAsks(ctx, sessionID, "once", async () => {
+      posted = await ctx.post(sessionID, long)
+      if (posted.status >= 400) throw new Error(`prompt refused: ${posted.status} ${JSON.stringify(posted.json).slice(0, 300)}`)
+      crashed = await crashWithMarker(ctx, sessionID, "S1B-LONG")
+    })
+    Object.assign(run.s1b, { afterHello, usage, commandAddedMessages, posted, crashed })
+
+    const notesBefore = ctx.noteIndex()
+    const okEnds = ctx.endCount(sessionID)
+    let resumed
+    await withAsks(ctx, sessionID, "once", async () => {
+      resumed = await sessionTurn(ctx, sessionID, "reply S1B-OK", { needle: "S1B-OK" })
+      await settled(ctx, sessionID, okEnds, "the recovered S1B-OK turn to end")
+    })
+    const state = afterRestart(ctx, resumed.messages, "S1B-OK", notesBefore)
+    const orphans = orphanNotes(ctx, notesBefore)
+    const rowAfterOk = pluginRow(ctx, sessionID)
+
+    const thirdNotes = ctx.noteIndex()
+    const thirdEnds = ctx.endCount(sessionID)
+    let third
+    await withAsks(ctx, sessionID, "once", async () => {
+      third = await sessionTurn(ctx, sessionID, "reply S1B-THIRD and nothing else", { needle: "S1B-THIRD" })
+      await settled(ctx, sessionID, thirdEnds, "the S1B-THIRD turn to end")
+    })
+    const all = await ctx.messagesOf(sessionID)
+    const thirdState = afterRestart(ctx, third.messages, "S1B-THIRD", thirdNotes)
+    const finalRow = pluginRow(ctx, sessionID)
+    const transcript = transcriptRefusals(all)
+    const orphaned = orphans.filter((entry) => entry.note.startsWith("turn.orphaned")).length
+    const retries = orphans.filter((entry) => entry.note.startsWith("turn.orphan_retry")).length
+    Object.assign(run.s1b, { resumed, state, orphans, rowAfterOk, third, thirdState, finalRow })
+
+    const evidence =
+      `crash journalled=${crashed.journalled}, marker before restart=` +
+      `${crashed.row?.inflight === undefined ? "none" : JSON.stringify(crashed.row.inflight)}; ` +
+      `session.loaded=${state.loaded}, session.restarted=${state.restarted}, restart notice=${state.notice}; ` +
+      `S1B-OK answered=${state.answered}; turn.orphaned=${orphaned}, turn.orphan_retry=${retries}; ` +
+      `row after the turn inflight=${rowAfterOk?.inflight === undefined ? "none" : JSON.stringify(rowAfterOk.inflight)}; ` +
+      `S1B-THIRD answered=${thirdState.answered}; final row inflight=` +
+      `${finalRow?.inflight === undefined ? "none" : JSON.stringify(finalRow.inflight)}; ` +
+      `plugin refusals=${transcript.refusals.length}, stale-turn errors=${transcript.stale.length}; ` +
+      `command messages added=${String(commandAddedMessages)}`
+    if (crashed.row?.inflight === undefined) {
+      return { status: "NOT-RUN", evidence: `the crash landed after the turn was confirmed, so the recovery was not exercised; ${evidence}` }
+    }
+    if (transcript.refusals.length > 0 || transcript.stale.length > 0) {
+      return { status: "FAIL", evidence: `${transcript.refusals.concat(transcript.stale).join(" ; ")}; ${evidence}` }
+    }
+    if (!state.loaded) return { status: "FAIL", evidence: `the restarted generation did not session/load the Vibe session; ${evidence}` }
+    if (!state.answered) return { status: "FAIL", evidence: `S1B-OK was not answered; ${evidence}` }
+    if (orphaned === 0) return { status: "FAIL", evidence: `no turn.orphaned note; ${evidence}` }
+    if (rowAfterOk?.inflight !== undefined) return { status: "FAIL", evidence: `the recovered turn left an in-flight marker; ${evidence}` }
+    if (!thirdState.answered) return { status: "FAIL", evidence: `the third message was not answered; ${evidence}` }
+    return { status: "PASS", evidence }
+  })
+}
+
+/**
+ * s1c: the same crash as s1b with no command turn before it. The recovery cannot depend on
+ * a command having written or not written a marker, and the third message proves the same
+ * clean row on a session whose history is one ordinary message and the crashed one.
+ */
+async function checkCrashThenThirdNoCommand(ctx, run) {
+  await check(ctx, "s1c-crash-third", async () => {
+    const sessionID = await ctx.createSession("t9-recheck3-s1c")
+    run.s1c = { sessionID }
+    await ctx.setModel(sessionID)
+    await sessionTurn(ctx, sessionID, "hello")
+
+    const long = "Use your shell tool to run exactly this command: sleep 40. When it finishes, reply S1C-LONG."
+    let posted
+    let crashed
+    await withAsks(ctx, sessionID, "once", async () => {
+      posted = await ctx.post(sessionID, long)
+      if (posted.status >= 400) throw new Error(`prompt refused: ${posted.status} ${JSON.stringify(posted.json).slice(0, 300)}`)
+      crashed = await crashWithMarker(ctx, sessionID, "S1C-LONG")
+    })
+    Object.assign(run.s1c, { posted, crashed })
+
+    const notesBefore = ctx.noteIndex()
+    const okEnds = ctx.endCount(sessionID)
+    let resumed
+    await withAsks(ctx, sessionID, "once", async () => {
+      resumed = await sessionTurn(ctx, sessionID, "reply S1C-OK", { needle: "S1C-OK" })
+      await settled(ctx, sessionID, okEnds, "the recovered S1C-OK turn to end")
+    })
+    const state = afterRestart(ctx, resumed.messages, "S1C-OK", notesBefore)
+    const orphans = orphanNotes(ctx, notesBefore)
+    const rowAfterOk = pluginRow(ctx, sessionID)
+
+    const thirdNotes = ctx.noteIndex()
+    const thirdEnds = ctx.endCount(sessionID)
+    let third
+    await withAsks(ctx, sessionID, "once", async () => {
+      third = await sessionTurn(ctx, sessionID, "reply S1C-THIRD and nothing else", { needle: "S1C-THIRD" })
+      await settled(ctx, sessionID, thirdEnds, "the S1C-THIRD turn to end")
+    })
+    const all = await ctx.messagesOf(sessionID)
+    const thirdState = afterRestart(ctx, third.messages, "S1C-THIRD", thirdNotes)
+    const finalRow = pluginRow(ctx, sessionID)
+    const transcript = transcriptRefusals(all)
+    const orphaned = orphans.filter((entry) => entry.note.startsWith("turn.orphaned")).length
+    const retries = orphans.filter((entry) => entry.note.startsWith("turn.orphan_retry")).length
+    Object.assign(run.s1c, { resumed, state, orphans, rowAfterOk, third, thirdState, finalRow })
+
+    const evidence =
+      `crash journalled=${crashed.journalled}, marker before restart=` +
+      `${crashed.row?.inflight === undefined ? "none" : JSON.stringify(crashed.row.inflight)}; ` +
+      `session.loaded=${state.loaded}, session.restarted=${state.restarted}, restart notice=${state.notice}; ` +
+      `S1C-OK answered=${state.answered}; turn.orphaned=${orphaned}, turn.orphan_retry=${retries}; ` +
+      `row after the turn inflight=${rowAfterOk?.inflight === undefined ? "none" : JSON.stringify(rowAfterOk.inflight)}; ` +
+      `S1C-THIRD answered=${thirdState.answered}; final row inflight=` +
+      `${finalRow?.inflight === undefined ? "none" : JSON.stringify(finalRow.inflight)}; ` +
+      `plugin refusals=${transcript.refusals.length}, stale-turn errors=${transcript.stale.length}`
+    if (crashed.row?.inflight === undefined) {
+      return { status: "NOT-RUN", evidence: `the crash landed after the turn was confirmed, so the recovery was not exercised; ${evidence}` }
+    }
+    if (transcript.refusals.length > 0 || transcript.stale.length > 0) {
+      return { status: "FAIL", evidence: `${transcript.refusals.concat(transcript.stale).join(" ; ")}; ${evidence}` }
+    }
+    if (!state.loaded) return { status: "FAIL", evidence: `the restarted generation did not session/load the Vibe session; ${evidence}` }
+    if (!state.answered) return { status: "FAIL", evidence: `S1C-OK was not answered; ${evidence}` }
+    if (orphaned === 0) return { status: "FAIL", evidence: `no turn.orphaned note; ${evidence}` }
+    if (rowAfterOk?.inflight !== undefined) return { status: "FAIL", evidence: `the recovered turn left an in-flight marker; ${evidence}` }
+    if (!thirdState.answered) return { status: "FAIL", evidence: `the third message was not answered; ${evidence}` }
+    return { status: "PASS", evidence }
+  })
+}
+
+/**
+ * smoke: on one fresh session, a settled ordinary follow-up and a mid-turn steer. It runs
+ * after the two crash recoveries on the same server lifetime, so it also says the recovery
+ * left nothing behind that changes how the next turns behave.
+ */
+async function checkSmokeFollowupAndSteer(ctx, run) {
+  await check(ctx, "smoke-followup-steer", async () => {
+    const sessionID = await ctx.createSession("t9-recheck3-smoke")
+    run.smoke = { sessionID }
+    await ctx.setModel(sessionID)
+    await sessionTurn(ctx, sessionID, "hello")
+
+    const followEnds = ctx.endCount(sessionID)
+    const follow = await sessionTurn(ctx, sessionID, "reply SMOKE-FOLLOW-OK and nothing else", { needle: "SMOKE-FOLLOW-OK" })
+    await settled(ctx, sessionID, followEnds, "the follow-up turn to end")
+
+    const posted = await ctx.post(sessionID, "Use your shell tool to run exactly this command: sleep 45. When it finishes, reply SMOKE-DONE.")
+    if (posted.status >= 400) throw new Error(`prompt refused: ${posted.status} ${JSON.stringify(posted.json).slice(0, 300)}`)
+    const pending = await pendingUntil(ctx, sessionID, 120000)
+    const endsBefore = ctx.endCount(sessionID)
+    const steeredBefore = notesMatching(ctx.notes(), "turn.steered").length
+    const steer = await ctx.post(sessionID, "Cancel and reply with exactly SMOKE-STEER-OK and nothing else.", { delivery: "steer" })
+    await ctx.waitFor(() => ctx.endCount(sessionID) >= endsBefore + 2, { timeoutMs: 180000, intervalMs: 500, label: "the smoke turn and its steer" })
+    await noPending(ctx, sessionID, 60000)
+    const messages = await ctx.messagesOf(sessionID)
+    const steered = notesMatching(ctx.notes(), "turn.steered").slice(steeredBefore)
+    const followAnswered = assistants(follow.messages).some((message) => textOf(message).includes("SMOKE-FOLLOW-OK"))
+    const steerAnswered = assistants(messages).some((message) => textOf(message).includes("SMOKE-STEER-OK"))
+    const shellParts = assistants(messages).flatMap((message) => toolsOf(message)).filter((part) => isShellPart(part))
+    const completedSleeps = shellParts.filter((part) => part.state?.status === "completed").length
+    Object.assign(run.smoke, { pending, steer, steered: steered.length, followAnswered, steerAnswered, completedSleeps })
+    const evidence =
+      `follow-up answered=${followAnswered}; pending ask ` +
+      `${pending.map((request) => `${request.action}:${JSON.stringify(request.resources)}`).join(",")} while steering; ` +
+      `turn.steered=${steered.length}; steer status ${steer.status}; steer answered=${steerAnswered}; ` +
+      `completed shell parts after the steer=${completedSleeps}; pending after=${(await ctx.pendingPermissions(sessionID)).length}`
+    if (!followAnswered) return { status: "FAIL", evidence }
+    if (pending.length === 0) return { status: "FAIL", evidence: "no approval dialog was published before the steer" }
+    if (steered.length === 0) return { status: "FAIL", evidence }
+    if (!steerAnswered) return { status: "FAIL", evidence }
+    if (completedSleeps > 0) return { status: "FAIL", evidence: "a shell tool completed after the steer" }
+    return { status: "PASS", evidence }
+  })
+}
+
+/**
+ * The b245ca0 re-check, on one server lifetime: the crash recovery the fix changes, with a
+ * third message to observe the marker's consequence, the same recovery without a command,
+ * and a fresh-session smoke of the two ordinary follow-up shapes.
+ */
+async function recheck3(ctx) {
+  const run = {}
+  ctx.attach("recheck3", run)
+  await checkCrashThenThird(ctx, run)
+  await checkCrashThenThirdNoCommand(ctx, run)
+  await checkSmokeFollowupAndSteer(ctx, run)
 }
