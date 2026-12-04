@@ -320,10 +320,11 @@ interface Entry {
    */
   stale?: string
   /**
-   * How many user messages this Vibe session has accepted (§3.1). One prompt carries
-   * one text block, so an accepted prompt adds exactly one — seed or follow-up — and a
-   * full replay shows exactly that many. It is what tells two identical messages apart,
-   * and it is `undefined` for a row written before the count was kept.
+   * How many user messages this Vibe session has accepted (§3.1): one per accepted
+   * prompt — seed or follow-up — except a command prompt, which the runtime answers from
+   * its own handler and journals no user message for (`start`). A full replay shows
+   * exactly that many. It is what tells two identical messages apart, and it is
+   * `undefined` for a row written before the count was kept.
    */
   messages?: number
   /**
