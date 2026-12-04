@@ -101,9 +101,16 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   "A turn is already running". Nothing of such a prompt was admitted: the runtime raises before the turn starts. The
   plugin cancels the abandoned turn — `session/cancel` is a notification, so exactly once — and resends the identical
   prompt while the refusal stays that one, because the teardown that cancel started finishes asynchronously and a
-  prompt arriving before it does is refused the same way. The resends follow waits of 250 ms, 500 ms, 1 s, 2 s and 4 s,
-  and a wait ends as soon as the turn is fenced: a turn nobody is waiting for is not resent. A refusal that outlasts
-  them is reported unchanged, and its request's marker is removed, because that refusal is the proof no turn ran.
+  prompt arriving before it does is refused the same way. That teardown keeps reporting the abandoned turn as this
+  session's own updates — its chunks, its tool calls, its plan and its counters (`vibe/acp/agent.py:857-861,898-901`) —
+  and an ACP update carries no turn id, so from the first refusal until a resend is issued each update about the turn
+  is dropped instead of read: it is not acceptance, it fires no recorded steer, it moves no counters and it enters no
+  stream. An update about the session — a pushed selector, a title — is still read, because it belongs to no turn.
+  The dropping ends where a resend begins, because an attempt Vibe admits streams its own updates before it answers;
+  the resends follow waits of 250 ms, 500 ms, 1 s, 2 s and 4 s, and a wait ends as soon as the turn is fenced: a turn
+  nobody is waiting for is not resent. A refusal that outlasts them is reported unchanged and its request is taken back
+  in full — the marker removed, the delivered counts and the notification ids put back to what they were before it —
+  because that refusal is the proof no turn ran, whatever the abandoned turn's teardown made the row look like.
 
 ### 3.2 Turns
 - While idle, the plugin applies `model`, then `thinking`, then `mode` with `set_config_option` and checks the returned
@@ -208,6 +215,8 @@ the model reads the text render alone.
   end it. The turn records that steer instead and sends the cancel on Vibe's first evidence that it is running it: the
   first `session/update` of the turn, which a turn the runtime has not started never sends. Vibe echoes the prompt only
   to its own VS Code client (`vibe/acp/agent.py:965,1000`), so for this plugin that update is the model's first output.
+  A turn recovering from a stale-turn refusal has no update of its own to point at: the session's updates belong to the
+  turn being torn down until a resend is issued, so one of those is never what fires the cancel (§3.1).
 - `session.deleted`, dispose and child crash terminate the job; kill-on-close covers a plugin crash. No Vibe process the
   plugin did not start is ever signalled.
 

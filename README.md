@@ -654,9 +654,12 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   "A turn is already running" and every later one would be too. Nothing of that prompt was admitted, so the plugin
   cancels the abandoned turn and resends the identical prompt while the refusal stays that one: `session/cancel` is a
   notification, Vibe finishes the teardown asynchronously, and a prompt that arrives before it does is refused the same
-  way. The resends wait 250 ms, 500 ms, 1 s, 2 s and then 4 s, and the wait ends as soon as the turn is fenced. The
-  session then continues where it was instead of being wedged. A refusal that survives those five resends is reported
-  to you unchanged, and its request is taken back, so the next message is not blocked by one that never ran.
+  way. The abandoned turn keeps reporting while it is torn down, and those updates arrive as this session's own, so
+  until a resend is taken they are ignored rather than shown, counted or read as the prompt being taken. The resends
+  wait 250 ms, 500 ms, 1 s, 2 s and then 4 s, and the wait ends as soon as the turn is fenced. The session then
+  continues where it was instead of being wedged. A refusal that survives those five resends is reported to you
+  unchanged, and its request is taken back: nothing of it stays recorded as delivered, so that message goes out with
+  your next one instead of being skipped.
 - **On Windows a model may pass Git Bash paths to file tools.** Vibe's shell there is Git Bash, and a model sometimes
   writes `/c/Users/...` into `write_file` or `edit`. Vibe resolves that outside the workspace and asks for an
   outside-directory scope, which reaches OpenCode as `external_directory` on `C:/c/Users/...`. Deny it: approving would
@@ -684,7 +687,8 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 One line is printed at every activation whatever `VIBE_AGENT_DEBUG` says: `runtime.resolved <binary> v<version>`, or
 `runtime.placeholder` with the failure. Set `VIBE_AGENT_DEBUG=1` in the OpenCode process environment to print one line
 per lifecycle event to stderr as well (`child.started`, `session.created|loaded|reused`, `config.selected`,
-`permission.answered`, `turn.fenced`, `turn.orphaned`, `turn.orphan_retry`, `session.retired`, `tools.received`,
+`permission.answered`, `turn.fenced`, `turn.orphaned`, `turn.orphan_retry`, `turn.orphan_update`, `session.retired`,
+`tools.received`,
 `tools.advertised`, `tools.skipped`, `tools.no-delegation`, `wake.enqueued`,
 `park.injected|resolved|refused|abandoned`, ...). The lines carry session ids, tool names, outcomes and reasons, never
 prompt, file or credential content. Start the server with `--print-logs` to see them.

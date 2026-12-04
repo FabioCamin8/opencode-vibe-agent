@@ -69,9 +69,12 @@ All notable changes to this project are documented here. The format follows
   prompt once, but `session/cancel` is a notification: Vibe finished tearing the turn down a moment later, so the
   immediate resend was refused with the same "A turn is already running" and the user's message was lost. The resend
   now waits that teardown out — 250 ms, 500 ms, 1 s, 2 s and 4 s before the five attempts it gets — and ends as soon
-  as the turn is fenced. Nothing is duplicated: every one of those refusals is raised before Vibe starts a turn. A
-  recovery that runs out of attempts reports the refusal unchanged, and its request is taken back instead of being left
-  as an in-flight marker that the next message would then be refused against.
+  as the turn is fenced. Nothing is duplicated: every one of those refusals is raised before Vibe starts a turn. While
+  the resends wait, the abandoned turn's own updates arrive as this session's and are ignored: they are not shown,
+  not counted, and not taken as the prompt being taken. A recovery that runs out of attempts reports the refusal
+  unchanged, and its request is taken back with everything that teardown made it appear to deliver — the delivered
+  counts and the notification ids it carried — instead of being left as an in-flight marker that the next message
+  would then be refused against, or as a message recorded as sent that never was.
 
 ### Known limitations
 
