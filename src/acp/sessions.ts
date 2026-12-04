@@ -22,6 +22,7 @@ import {
   STORAGE_SESSION,
   TOOL_STEERS,
   UTILITY_SETTING,
+  VIBE_IDENTITY,
   bridgeNote,
   parseMode,
   type ApprovalMode,
@@ -733,12 +734,12 @@ export class Sessions {
   }
 
   /**
-   * What a new session's system block opens with: the bridge note, or nothing while the
-   * bridge is off — with no bridge there is nothing to reach, and a sentence naming tools
-   * the session does not have is worse than none (§4.6).
+   * What a new session's system block opens with: the identity paragraph every seed
+   * carries, then the bridge note while the bridge is on (§4.6). With no bridge there is
+   * nothing to reach, so naming those tools would name tools the session does not have.
    */
-  private seedNote(): string | undefined {
-    return this.bridge === undefined ? undefined : bridgeNote(this.skill)
+  private seedNote(): string {
+    return this.bridge === undefined ? VIBE_IDENTITY : `${VIBE_IDENTITY}\n${bridgeNote(this.skill)}`
   }
 
   /**
