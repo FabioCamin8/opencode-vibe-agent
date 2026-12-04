@@ -376,47 +376,66 @@ function seed(system: string): string {
   ].join("\n")
 }
 
-describe("the seed's bridge note", () => {
-  test("with the bridge on, the block opens with one sentence naming the tool and the skill", async () => {
-    // Live: the first view of the skill was this block's `<available_skills>`, nothing said
-    // the ids there load through the bridge, so the parent decided the skill did not exist
-    // and never called `mcp_opencode_host.skill`. The note lives in the block because that
-    // is what the model reads first (§4.6).
-    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
+/**
+ * The note every seed's `<opencode-system>` block opens with, as the model reads it: where
+ * it runs, then how to reach OpenCode's tools while the bridge is on (§4.6). Written out
+ * here because the text is the contract: it is the only place the model is told OpenCode
+ * hosts it.
+ */
+const IDENTITY =
+  "You are Mistral Vibe, running inside OpenCode: the user reads your replies and answers your approval requests " +
+  "there, not in Vibe's terminal. OpenCode handles session titles, compaction and its own slash commands; Vibe's " +
+  "terminal shortcuts do not apply, and Vibe's commands are the user's `/vibe-*` commands."
+const BRIDGE_TOOLS =
+  "This block's tools and skills are OpenCode's: reach them through your mcp_opencode_host tools, and read a bridged " +
+  "tool's description before its first call."
+const BRIDGE_SKILL =
+  "Load a listed skill with mcp_opencode_host.skill; read vibe-agent-host-tools before delegating, asking, or " +
+  "tracking todos."
+
+/** One seed case: what it is, the host tools it passes, the skill it registered, its note. */
+type SeedCase = [string, readonly string[] | undefined, string | undefined, string]
+
+const SEED_CASES: SeedCase[] = [
+  ["the bridge on, with the skill registered", [], "vibe-agent-host-tools", `${IDENTITY}\n${BRIDGE_TOOLS} ${BRIDGE_SKILL}`],
+  // A host whose skill domain has no `transform` still bridges the tools, so the note
+  // stays; naming a skill that would not load is the one thing it must not do.
+  ["the bridge on, with no skill registered", [], undefined, `${IDENTITY}\n${BRIDGE_TOOLS}`],
+  ["no bridge", undefined, undefined, IDENTITY],
+]
+
+/** The same split for a seed whose OpenCode system message is empty. */
+const EMPTY_SYSTEM_CASES: Array<[string, readonly string[] | undefined, string]> = [
+  ["the bridge on", [], `${IDENTITY}\n${BRIDGE_TOOLS} ${BRIDGE_SKILL}`],
+  ["no bridge", undefined, IDENTITY],
+]
+
+describe("the seed's host note", () => {
+  // Live: the first view of the skill was this block's `<available_skills>`, nothing said
+  // the ids there load through the bridge, so the parent decided the skill did not exist
+  // and never called `mcp_opencode_host.skill`. The note lives in the block because that
+  // is what the model reads first (§4.6). Live too, a session that never said OpenCode was
+  // the host answered "/usage isn't a command this session supports", so the identity
+  // paragraph is there with or without a bridge.
+  test.each(SEED_CASES)("%s: the block opens with the note its plan carries", async (_what, hostTools, skill, note) => {
+    const h = harness({ turns: [[{ text: "a" }]] }, hostTools === undefined ? {} : { hostTools })
+    await h.ready()
+    if (skill !== undefined) h.sessions.skillRegistered(skill)
+    await h.drive({ prompt: systemPrompt(SYSTEM, "hello") })
+    expect(h.prompts()).toEqual([seed(`${note}\n${SYSTEM}`)])
+    await h.dispose()
+  })
+
+  test.each(EMPTY_SYSTEM_CASES)("%s: an empty OpenCode system message still seeds the note", async (_what, hostTools, note) => {
+    // OpenCode forwards an empty system message as one, and 0.1.1 rendered its block with
+    // an empty body. The note is the plugin's own paragraph, so the body is never empty
+    // now — and a seed whose block says nothing would be the one that says where it runs
+    // least.
+    const h = harness({ turns: [[{ text: "a" }]] }, hostTools === undefined ? {} : { hostTools })
     await h.ready()
     h.sessions.skillRegistered("vibe-agent-host-tools")
-    await h.drive({ prompt: systemPrompt(SYSTEM, "hello") })
-    expect(h.prompts()).toEqual([
-      seed(
-        "Tools and skills named in this block are OpenCode's. Call them through your mcp_opencode_host tools: load " +
-          "a skill listed here with mcp_opencode_host.skill, and read the vibe-agent-host-tools skill first when " +
-          "you need to delegate, ask the user, or track todos.\n" +
-          SYSTEM,
-      ),
-    ])
-    await h.dispose()
-  })
-
-  test("the skill is named only when it registered, and the sentence ends cleanly without it", async () => {
-    // A host whose skill domain has no `transform` still bridges the tools, so the note
-    // stays; naming a skill that would not load is the one thing it must not do.
-    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
-    await h.ready()
-    await h.drive({ prompt: systemPrompt(SYSTEM, "hello") })
-    expect(h.prompts()).toEqual([
-      seed(
-        "Tools and skills named in this block are OpenCode's. Call them through your mcp_opencode_host tools: load " +
-          "a skill listed here with mcp_opencode_host.skill.\n" +
-          SYSTEM,
-      ),
-    ])
-    await h.dispose()
-  })
-
-  test("with the bridge off the block is exactly what it was before the note existed", async () => {
-    const h = harness({ turns: [[{ text: "a" }]] })
-    await h.drive({ prompt: systemPrompt(SYSTEM, "hello") })
-    expect(h.prompts()).toEqual([seed(SYSTEM)])
+    await h.drive({ prompt: systemPrompt("", "hello") })
+    expect(h.prompts()).toEqual([seed(note)])
     await h.dispose()
   })
 
@@ -1610,6 +1629,39 @@ describe("the wake ledger", () => {
     expect(h.sessions.wakeIdsFor("session-1", ["msg_in"])).toEqual([])
     const row = h.storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[] }
     expect(row.wakes).toEqual(["msg_in"])
+    await h.dispose()
+  })
+
+  test("a cancelled notification id leaves the pending set and never the row's committed ones", async () => {
+    const storage = new MemoryStorage()
+    const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] }, { hostTools: [], storage })
+    await h.ready()
+    const enqueued = (inboxID: string) => ({
+      sessionID: "session-1",
+      inboxID,
+      item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
+    })
+    h.sessions.inboxEvent("session.inbox.enqueued", enqueued("msg_pending"))
+    h.sessions.inboxEvent("session.inbox.enqueued", enqueued("msg_delivered"))
+    expect(h.sessions.wakeIdsFor("session-1", ["msg_pending", "msg_delivered"])).toEqual([
+      "msg_pending",
+      "msg_delivered",
+    ])
+    // One request carries the second id, so the row commits it.
+    await h.drive({ prompt: userPrompt(wakeBlock("delivered")), wakes: ["msg_delivered"] })
+    // The host cancels both messages. The one no request carried must not be published:
+    // its result was withdrawn, and the `context` hook reads the pending set alone.
+    h.sessions.inboxEvent("session.inbox.cancelled", { sessionID: "session-1", inboxID: "msg_pending" })
+    h.sessions.inboxEvent("session.inbox.cancelled", { sessionID: "session-1", inboxID: "msg_delivered" })
+    expect(h.sessions.wakeIdsFor("session-1", ["msg_pending", "msg_delivered"])).toEqual([])
+    // The committed id is the row's, not the pending set's, so the cancellation cannot
+    // take it back: the row the next turn writes still lists it, and the withdrawn id is
+    // in no row at all.
+    await h.drive({ prompt: conversation(wakeBlock("delivered"), "next") })
+    // SAFETY: the row is this plugin's own session record, written by the turn above.
+    const row = storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[]; pending?: string[] }
+    expect(row.wakes).toEqual(["msg_delivered"])
+    expect(row.pending ?? []).toEqual([])
     await h.dispose()
   })
 

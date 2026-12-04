@@ -123,7 +123,8 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   and falls back to `thinking` when the snapshot carries no such option: Vibe keeps the historical id today, so the
   lookup is by category rather than by name. Vibe persists model and thinking as the user's defaults (documented, §6).
 - The first prompt of a Vibe session carries the OpenCode system/role instructions for the task, followed by the user
-  input. Later prompts carry every user input admitted since the last delivered one, in order (normally one message).
+  input, in a system block that opens with the plugin's own note (§4.6). Later prompts carry every user input admitted
+  since the last delivered one, in order (normally one message).
   Vibe keeps the history, so the provider-side prefix cache is reused. The forwarded instructions omit the
   `Instructions from: <path>` blocks for the two `AGENTS.md` files Vibe loads itself — the session directory's own, and
   `VIBE_HOME`'s — because OpenCode renders each instruction file into that prompt and Vibe reads the same files itself.
@@ -217,7 +218,12 @@ the model reads the text render alone.
   to its own VS Code client (`vibe/acp/agent.py:965,1000`), so for this plugin that update is the model's first output.
   A turn recovering from a stale-turn refusal has no update of its own to point at: the session's updates belong to the
   turn being torn down, so they are dropped between resends and do not fire the cancel there; one that lands while a resend
-  is in flight is read as that resend's evidence (§3.1).
+  is in flight is read as that resend's evidence (§3.1). A recorded steer is not a promise that its message arrives: the
+  user can cancel a message still in the inbox, and the host publishes `session.inbox.cancelled` for it. The plugin then
+  forgets that id — noted as `turn.steer_withdrawn` — and a turn whose recorded steers have all been forgotten fires
+  nothing, because cancelling for a message nobody will send would end the turn with nothing to replace it. A turn that
+  recorded several steers still fires while one of them is outstanding, and a steer whose cancel already went out is not
+  taken back: that turn is closing on it, and the host sends the message next.
 - `session.deleted`, dispose and child crash terminate the job; kill-on-close covers a plugin crash. No Vibe process the
   plugin did not start is ever signalled.
 
@@ -310,8 +316,9 @@ Committed ids are persisted in the session row (and inside the in-flight marker,
 them); a request carrying an already-committed id is refused rather than replayed, and delivery is idempotent across
 reloads. Nothing is deduplicated by content. The pending set travels in the session row beside the committed ids —
 every row writer stores it — so a notification enqueued between two requests survives a reload and is delivered
-afterwards; it leaves the set only where an accepted prompt commits it (`commitWakes`) or where a proven §3.1 recovery
-does (`confirm`), never at admission, because an id deleted before Vibe accepted the prompt could never be delivered
+afterwards; it leaves the set only where an accepted prompt commits it (`commitWakes`), where a proven §3.1 recovery
+does (`confirm`), or where the host cancels that message (`session.inbox.cancelled`, so a withdrawn background result is
+never published), never at admission, because an id deleted before Vibe accepted the prompt could never be delivered
 again. A row written by an older plugin has no such field and is read as an empty set, so an upgrade neither invents a
 wake nor drops a committed one. The restore is not immediate, and cannot be: the row is read in `restore()`, which only
 `turn()` calls, while the `context` hook that publishes the ids runs before the request reaches `turn()`. A restored id
@@ -397,10 +404,21 @@ the user names is passed as written and called at once, with `tools.opencode.mod
 that refusal earns. That last route is the only way in: OpenCode publishes `models` as a CodeMode tool (`options: {
 namespace: "opencode", codemode: true }`, `tool/plugin/opencode.ts:234-238`), so it never travels as a tool of its own,
 and a guessed id earns the host's own `Model "<provider>/<id>" is not available.` (`tool/plugin/subagent.ts:88`).
-A session's first prompt opens its `<opencode-system>` block with one sentence saying that the tools and skills OpenCode
-names there load through these `mcp_opencode_host` tools, and naming the bundled skill when this activation registered
-it: the block is where the model first reads a skill id, so a note that arrives only in a tool description arrives
-after the model has already decided the skill does not exist.
+Every session's first prompt opens its `<opencode-system>` block with the plugin's own note, bridge on or off, and the
+note opens with where the model runs: Mistral Vibe inside OpenCode, where the user reads the replies and answers the
+approval asks, and where titles, compaction and slash commands are OpenCode's. Vibe's terminal shortcuts do not apply
+and its four commands reach it only as the user's `/vibe-<name>` commands (`VIBE_COMMANDS`), so the note never tells
+the model to run one. Live, a session that had never been told answered "/usage isn't a command this session
+supports". The note is the plugin's paragraph ahead of whatever OpenCode forwarded, never a user block, so the lineage
+keys are the same with or without it and a later turn is not re-seeded; a system message that was empty, or that
+stripped to nothing because Vibe already holds every file it named, still renders its block with the note as the body,
+where 0.1.1 rendered the empty one with an empty body. It costs under a hundred words once per Vibe session, about
+half that with no bridge, against the system prompt the seed already carries.
+With the bridge on, the note then says that the tools and skills the block names are OpenCode's, reached through these
+`mcp_opencode_host` tools, and names the bundled skill when this activation registered it: the block is where the
+model first reads a skill id, so a note that arrives only in a tool description arrives after the model has already
+decided the skill does not exist. The detail stays in the advertised descriptions, which for a steered tool say when
+to prefer it to Vibe's own and what its call takes, so a new steer does not edit the note.
 
 With the bridge on, each session's `session/new`/`session/load` declares one private stdio MCP server
 (`opencode-host`): a small bridge script spawned *by Vibe* that parks each call over a per-generation pipe to the

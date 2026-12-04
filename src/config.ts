@@ -255,22 +255,42 @@ export const PRESTART_REFUSAL = "vibe-agent: the `prestart` plugin option must b
 export const BRIDGE_SERVER = "opencode-host"
 
 /**
- * The sentence a new Vibe session's `<opencode-system>` block opens with, while the bridge
- * is on (ARCHITECTURE §4.6): the one place the model reads an id it has not been given as a
- * tool. Live, a parent found `vibe-agent-host-tools` in that block's `<available_skills>`,
- * decided its own list did not carry it, never called the bridged `skill` tool, and then
- * went looking for a `models` tool — because nothing said the ids there load here. The
- * skill is named only when it registered: a pointer to a skill that would not load is
- * worse than none.
+ * Where the model is told it runs (ARCHITECTURE §4.6): the paragraph every seed's
+ * `<opencode-system>` block opens with, bridge on or off. Live, a session that had never
+ * been told OpenCode was its host answered "/usage isn't a command this session supports",
+ * so the two facts every session needs are where the user is — replies and approval asks
+ * are read and answered in OpenCode's interface, not in a terminal — and what belongs to
+ * the host: titles, compaction and its own slash commands. Vibe's four commands reach it
+ * only as the user's `/vibe-<name>` commands (`VIBE_COMMANDS`), which is why nothing here
+ * tells the model it can run one.
+ */
+export const VIBE_IDENTITY =
+  "You are Mistral Vibe, running inside OpenCode: the user reads your replies and answers your approval requests " +
+  "there, not in Vibe's terminal. OpenCode handles session titles, compaction and its own slash commands; Vibe's " +
+  "terminal shortcuts do not apply, and Vibe's commands are the user's `/vibe-*` commands."
+
+/**
+ * What a seed adds after the identity paragraph while the bridge is on (ARCHITECTURE §4.6):
+ * the one place the model reads an id it has not been given as a tool. Live, a parent found
+ * `vibe-agent-host-tools` in that block's `<available_skills>`, decided its own list did not
+ * carry it, never called the bridged `skill` tool, and then went looking for a `models` tool
+ * — because nothing said the ids there load here. The skill is named only when it
+ * registered: a pointer to a skill that would not load is worse than none.
+ *
+ * The bridge's own descriptions are the other half: a bridged tool carries a steer
+ * (`TOOL_STEERS`) saying when it beats Vibe's own tool and what its call takes, so the note
+ * points at that instead of repeating it.
  *
  * The prefix is derived from the server name, so a renamed bridge cannot leave the note
  * naming tools that do not exist.
  */
 export function bridgeNote(skill?: string): string {
   const prefix = `mcp_${BRIDGE_SERVER.replaceAll(/[^A-Za-z0-9_]/g, "_")}`
-  const head = `Tools and skills named in this block are OpenCode's. Call them through your ${prefix} tools: load a skill listed here with ${prefix}.skill`
-  if (skill === undefined) return `${head}.`
-  return `${head}, and read the ${skill} skill first when you need to delegate, ask the user, or track todos.`
+  const head =
+    `This block's tools and skills are OpenCode's: reach them through your ${prefix} tools, and read a bridged ` +
+    "tool's description before its first call."
+  if (skill === undefined) return head
+  return `${head} Load a listed skill with ${prefix}.skill; read ${skill} before delegating, asking, or tracking todos.`
 }
 
 /**
@@ -280,6 +300,19 @@ export function bridgeNote(skill?: string): string {
  * back as `providerOptions["vibe-agent"][WAKE_CHANNEL]`.
  */
 export const WAKE_CHANNEL = "wakes"
+
+/**
+ * The host's inbox events this plugin listens to (ARCHITECTURE §3.5, §3.9). An enqueue
+ * carries the item, so it is where a `steer` delivery and a synthetic subagent
+ * notification arrive; a delivery change promotes a queued message into a steer; and a
+ * cancellation is the only word that a message a turn recorded, or a notification id no
+ * request carried yet, was taken back.
+ */
+export const INBOX_EVENTS = [
+  "session.inbox.enqueued",
+  "session.inbox.delivery.changed",
+  "session.inbox.cancelled",
+] as const
 
 /**
  * The two placeholder models a resolution failure registers (D8, ARCHITECTURE §3.1).

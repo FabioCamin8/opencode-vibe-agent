@@ -42,7 +42,7 @@ opencode plugin add opencode-vibe-agent
 ```
 
 The command installs the package from npm and adds it to your global OpenCode configuration. To pin a release, name it:
-`opencode plugin add opencode-vibe-agent@0.3.0`.
+`opencode plugin add opencode-vibe-agent@0.3.1`.
 
 To edit the configuration by hand instead, add the package to OpenCode's plugin list. Put it in
 `~/.config/opencode/opencode.json` for every project, or in `opencode.json` at the root of one project:
@@ -68,7 +68,7 @@ To stay on one release, pin the version in the specifier — OpenCode installs e
 
 ```json
 {
-  "plugins": ["opencode-vibe-agent@0.3.0"]
+  "plugins": ["opencode-vibe-agent@0.3.1"]
 }
 ```
 
@@ -126,9 +126,13 @@ wait tool, but finish its remaining steps and end the turn. The same steer says 
 `provider/model` or `provider/model#variant`, written exactly as the user gave it and called at once, or left out so the
 child runs on the agent's own model; `agent` takes a subagent, because a primary agent fails. Only the refusal
 `Model "<provider>/<id>" is not available.` earns a lookup, and it runs `tools.opencode.models` inside `execute`, since
-OpenCode publishes `models` as a CodeMode tool that no request carries by name. A session's first prompt opens its
-`<opencode-system>` block with one sentence saying so: the tools and skills OpenCode names there load through these
-`mcp_opencode_host` tools, and the bundled skill is named when this activation registered it.
+OpenCode publishes `models` as a CodeMode tool that no request carries by name. Every session's first prompt opens
+its `<opencode-system>` block with a short note on where the model runs: Mistral Vibe inside OpenCode, where the user
+reads the replies and answers the approval asks, and where titles, compaction and slash commands are OpenCode's.
+Vibe's terminal shortcuts do not apply, and its four commands reach it only as the user's `/vibe-*` commands. With the
+bridge on, the note adds that the tools and skills that block names are OpenCode's, reached through these
+`mcp_opencode_host` tools; that a bridged tool's description is read before its first call, since a tool Vibe also has
+natively says there when to prefer it; and the bundled skill is named when this activation registered it.
 A request that passes no `subagent` leaves the session with no delegation tool at all, which is said once as
 `tools.no-delegation`. A policy `ask` is not a usable way to approve a bridged tool: the ask is raised while the host
 executes a call the plugin already parked, so it lands on a step whose stream has ended, and the parked MCP call has
@@ -567,6 +571,10 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   turn alone; a delivery change that promotes anything to `steer` cancels it, because that event carries no item type
   and a compaction or a background result promoted that way steers like a typed message. A steer typed while a bridged
   host-tool call runs is delivered by the continuation that carries the tool result, so that call is not cancelled.
+  Cancelling a steered message before it reached Vibe cancels nothing: the recorded steer goes with it. After it reached
+  Vibe the cancel is already sent, and taking the message back does not bring the interrupted turn — or the answer it
+  was writing — back. `delivery: "queue"` is the choice for a message you may withdraw, because it leaves the running
+  turn alone until that turn ends.
 - **Interrupted turns end safely; they are not resumed automatically.** A turn cut off by a reload, a crash or a cancel
   ends without continuing the answer it was writing, and nothing is replayed on your behalf. Send another message and
   the conversation continues on the same Vibe session — the delivery accounting below is what decides whether that
@@ -596,11 +604,11 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   longer disappears when the plugin reloads: its id is stored in the session row beside the committed ones. The reload's
   first request is sent without it, because the row is read while that request is being built and the wake ids are
   published before then, so the notification is delivered with the second request. An id leaves the pending set only
-  where an accepted prompt commits it.
+  where an accepted prompt commits it, or where you cancel that message.
 
 ## Known limitations and planned work
 
-### Known limitations in 0.3.0
+### Known limitations in 0.3.1
 
 - **The first start with an empty cache runs one discovery pass before Vibe's models appear.** Each model's reasoning
   levels come from its own catalogue entry, so discovery does not switch Vibe to every model; a runtime that names no
@@ -619,7 +627,8 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 - **Steering cancels the running turn.** A native Vibe tool running at that moment is interrupted and its side effects
   stay, the answer being written is not continued, and the message starts a new turn in the same session. OpenCode's
   default delivery for a message typed mid-turn is `steer`; a message set to `queue` waits for the turn
-  ([Sessions, reloads and recovery](#sessions-reloads-and-recovery)).
+  ([Sessions, reloads and recovery](#sessions-reloads-and-recovery)). A steered message you withdraw before it is sent
+  cancels nothing, and one that already reached Vibe cannot be taken back: the interrupted turn is not resumed.
 - **A delegated `subagent` child runs in the background.** Its later result reaches the session as a wake, delivered
   after Vibe ends its current turn.
 - **Host MCP tools are capped at 60 s.** Vibe caps every tool call provided by an ACP *client* at 60 s, and this

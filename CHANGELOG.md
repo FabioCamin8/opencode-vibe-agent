@@ -4,6 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] — 2026-12-04
+
+### Changed
+
+- Every Vibe session's first prompt now says where the model runs. The seed's `<opencode-system>` block opens with a
+  short note naming Mistral Vibe inside OpenCode: the user reads the replies and answers the approval asks there,
+  titles, compaction and slash commands are OpenCode's, and Vibe's commands reach it only as the user's `/vibe-*`
+  commands. The note used to arrive only with the host-tool bridge, so a session with `hostTools: []` was told nothing
+  at all, and a live one answered "/usage isn't a command this session supports". It stays a paragraph of the plugin's
+  own inside that block, never a user block, so the lineage keys are unchanged and an empty system message still seeds
+  it. With the bridge on it keeps the tool and skill guidance, which now points at the advertised tool descriptions and
+  names the bundled skill only when this activation registered it. Cost: under a hundred words once per Vibe session,
+  against the system prompt the seed already carries.
+
+### Fixed
+
+- A steer whose message you cancel no longer cancels the turn it was recorded for. The plugin listened to
+  `session.inbox.enqueued` and `session.inbox.delivery.changed` only, so a steer recorded before Vibe had started the
+  turn still fired its `session/cancel` after the message was withdrawn, and the turn ended with nothing to replace it.
+  `session.inbox.cancelled` is now listened to as well: the id leaves the recorded steer, and a turn with none left
+  fires nothing and runs to its own end (the withdrawal is noted as `turn.steer_withdrawn` under `VIBE_AGENT_DEBUG`).
+  A cancelled background notification also leaves the pending wake set, so the `context` hook never publishes an id whose
+  result you withdrew; the ids a request already delivered stay committed in the session row. Cancelling a message after
+  it reached Vibe is still not a way back: that turn is already cancelled, and `delivery: "queue"` is the choice for a
+  message you may withdraw.
+
 ## [0.3.0] — 2026-12-04
 
 ### Added
@@ -279,6 +305,7 @@ First public release.
 - The provider serves primary requests only, and OpenCode's provider interface carries one `tokens` object, so
   accumulated input cannot be reported beside context occupancy.
 
+[0.3.1]: https://github.com/PVLPM/opencode-vibe-agent/releases/tag/v0.3.1
 [0.3.0]: https://github.com/PVLPM/opencode-vibe-agent/releases/tag/v0.3.0
 [0.2.0]: https://github.com/PVLPM/opencode-vibe-agent/releases/tag/v0.2.0
 [0.1.1]: https://github.com/PVLPM/opencode-vibe-agent/releases/tag/v0.1.1

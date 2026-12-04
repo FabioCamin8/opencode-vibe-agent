@@ -181,11 +181,11 @@ function keyOf(text: string, images: ReadonlyArray<ImageBlock>): string {
  * Renders the whole visible prompt. Roles become tags even for a single message,
  * so the shape of a one-message request is the shape of every later turn.
  *
- * `note` is the plugin's own sentence, opened in the system block ahead of whatever
- * OpenCode forwarded (`bridgeNote`). It is not an instruction file, so it survives the
- * strip: a system message that carried nothing but files Vibe already has still tells
- * the model how to reach OpenCode's tools. It never reaches a user block, so the
- * lineage keys are the same with or without it.
+ * `note` is the plugin's own paragraph, opened in the system block ahead of whatever
+ * OpenCode forwarded (`VIBE_IDENTITY`, then `bridgeNote` while the bridge is on). It is
+ * not an instruction file, so it survives the strip: a system message that carried
+ * nothing but files Vibe already has, or nothing at all, still says where the model runs.
+ * It never reaches a user block, so the lineage keys are the same with or without it.
  */
 export function transcript(
   prompt: LanguageModelV3Prompt,

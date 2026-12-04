@@ -237,6 +237,12 @@ describe("instruction de-duplication", () => {
     expect(rendered.seed).not.toContain("<opencode-system>")
     expect(rendered.seed).not.toContain("PROJECT RULES")
     expect(rendered.users).toHaveLength(1)
+    // The note is the plugin's own paragraph, not the file's: with one the block stays,
+    // holding the note alone, which is the difference between a seed that says where the
+    // model runs and one that says nothing (§4.6).
+    const noted = transcript(prompt, SOURCES, "NOTE")
+    expect(noted.seed).toContain("<opencode-system>\nNOTE\n</opencode-system>")
+    expect(noted.seed).not.toContain("PROJECT RULES")
   })
 
   test("a system message that was empty to begin with is forwarded, as 0.1.1 rendered it", () => {

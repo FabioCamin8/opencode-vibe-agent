@@ -77,3 +77,49 @@ describe("a follow-up that is not a command Vibe runs", () => {
     expect(followUp(delivered(users(...texts)))).toBe(wrapped)
   })
 })
+
+describe("the note a seed opens with", () => {
+  // The note is the plugin's own words, not something the user typed: it opens the system
+  // block and never a user block, so what the lineage check hashes — the rendered user
+  // messages — is byte for byte the same with and without it (§3.4, §4.6). The text itself
+  // is asserted where a seed is sent, against the exact prompt the fake receives.
+  const NOTE = "You are a model inside a host."
+
+  const prompt: LanguageModelV3Prompt = [
+    { role: "system", content: "You are OpenCode." },
+    { role: "user", content: [{ type: "text", text: "hello" }] },
+    { role: "user", content: [{ type: "text", text: "again" }] },
+  ]
+
+  test.each([
+    ["a note", NOTE],
+    ["a note of several lines", "ONE LINE\nANOTHER LINE"],
+  ])("%s leaves the lineage keys and user blocks untouched", (_what, note) => {
+    const bare = transcript(prompt)
+    const noted = transcript(prompt, undefined, note)
+    expect(noted.keys).toEqual(bare.keys)
+    expect(noted.users).toEqual(bare.users)
+    expect(noted.userImages).toEqual(bare.userImages)
+    // It is inside the system block, ahead of what OpenCode forwarded.
+    expect(noted.seed.startsWith(`<opencode-transcript>\n<opencode-system>\n${note}\nYou are OpenCode.\n`)).toBe(true)
+  })
+
+  test("an empty system message still gets a block, and the note is all it holds", () => {
+    // 0.1.1 rendered that block with an empty body and this keeps its shape: the tags, and
+    // now the note where the body was. Dropping the block would drop the only words that
+    // say where the model runs.
+    const rendered = transcript(
+      [
+        { role: "system", content: "" },
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+      ],
+      undefined,
+      NOTE,
+    )
+    expect(rendered.seed).toBe(
+      ["<opencode-transcript>", "<opencode-system>", NOTE, "</opencode-system>", "<user>", "hello", "</user>", "</opencode-transcript>"].join(
+        "\n",
+      ),
+    )
+  })
+})
