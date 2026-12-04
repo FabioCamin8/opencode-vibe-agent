@@ -275,6 +275,64 @@ describe("a command prompt", () => {
     expect(h.prompts()[0]?.startsWith("<opencode-transcript>\n")).toBe(true)
     await h.dispose()
   })
+
+  test("a command turn adds no message to the session's history", async () => {
+    // Vibe answers a command from its own handler: the reply arrives, and the user message
+    // it was sent never becomes a journal entry, so the history grows by nothing. What the
+    // count records has to be that history, because it is what a later marker is proven
+    // against — a turn the host never saw accepted, which is the state the abort below
+    // leaves. Without it the request after that turn is refused for good.
+    const storage = new MemoryStorage()
+    const h = harness(
+      {
+        // One scripted turn per prompt that reaches the model; a command takes none.
+        turns: [[{ text: "a" }], [{ text: "working" }, { afterMs: 60_000 }], [{ text: "b" }]],
+        // Only the third prompt holds its echo, so the test owns the window in which the
+        // runtime has journalled the message and nothing has confirmed it.
+        echoGate: [null, null, "abort-now"],
+        onCancel: "hang",
+      },
+      { cancelSettleMs: 100, storage },
+    )
+    await driveTurn(h.sessions, { prompt: userPrompt("hello") })
+    await driveTurn(h.sessions, { prompt: conversation("hello", "/usage") })
+
+    expect(h.entries("command")).toHaveLength(1)
+    // The history holds the first message alone, and the row counts that history.
+    expect(h.entries("journal")).toHaveLength(1)
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toEqual({
+      vibeSessionId: FIRST,
+      seen: { count: 2, hash: expect.any(String) },
+      messages: 1,
+    })
+
+    const abort = new AbortController()
+    const third = settleTurn(h.sessions, {
+      prompt: conversation("hello", "/usage", "a long task"),
+      signal: abort.signal,
+    })
+    await waitFor(() => (h.entries("turn-pending").length > 0 ? true : undefined))
+    abort.abort()
+    await third
+    // The cancelled prompt never settles, so its child is retired and the marker it leaves
+    // is settled against the replay of the next child — exactly a restarted host's reading.
+    expect(h.entries("journal")).toHaveLength(2)
+
+    const fourth = await driveTurn(h.sessions, { prompt: conversation("hello", "/usage", "a long task", "next") })
+    expect(text(fourth)).toBe("b")
+    expect(h.prompts()).toHaveLength(4)
+    expect(h.prompts()[3]).toContain("next")
+    expect(h.prompts()[3]).not.toContain("a long task")
+    // The count after the recovery and this turn is the history the fake replays: the
+    // seed, the message the aborted turn was sent, and this one. The command is not in it.
+    expect(h.entries("journal")).toHaveLength(3)
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toEqual({
+      vibeSessionId: FIRST,
+      seen: { count: 4, hash: expect.any(String) },
+      messages: 3,
+    })
+    await h.dispose()
+  })
 })
 
 /**
@@ -2141,6 +2199,38 @@ describe("reconciling a stranded marker", () => {
       vibeSessionId: FIRST,
       seen: { count: 3, hash: expect.any(String) },
       messages: 3,
+    })
+    await h.dispose()
+  })
+
+  test("a command marker is proven by the count alone, because it added no message", async () => {
+    // The row an aborted command turn leaves: the runtime answered nothing, and the user
+    // message it was sent is not in the history — the replay holds the message before it
+    // and nothing else, and the count the marker started from already says so.
+    const storage = new MemoryStorage()
+    const users = conversation("one", "/usage")
+    storage.values.set(STORAGE_SESSION + "session-1", {
+      vibeSessionId: FIRST,
+      seen: seenOf(users, 1),
+      messages: 1,
+      inflight: { ...seenOf(users, 2), messages: 1 },
+    })
+    const h = harness(
+      { load: { replay: [{ accept: transcript(conversation("one")).seed }] }, turns: [[{ text: "went on" }]] },
+      { storage },
+    )
+
+    const next = await h.settle({ prompt: conversation("one", "/usage", "go on") })
+    expect(next.error).toBeUndefined()
+    expect(h.prompts()).toHaveLength(1)
+    expect(h.prompts()[0]).toContain("go on")
+    // The recovered command added nothing, so this turn's own message is what moves the
+    // count, and the crashed message is never sent again.
+    expect(h.prompts()[0]).not.toContain("/usage")
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toEqual({
+      vibeSessionId: FIRST,
+      seen: { count: 3, hash: expect.any(String) },
+      messages: 2,
     })
     await h.dispose()
   })

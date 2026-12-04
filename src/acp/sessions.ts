@@ -1089,17 +1089,24 @@ export class Sessions {
     const seeded = users[inflight.count - 1]
     // A row with a delivered count was a follow-up: its payload is the messages the
     // marker added. A row without one describes a seed, whose text is the transcript.
-    const expected = prior === undefined ? seeded : followUp(users.slice(prior.count, inflight.count))
+    const payload = prior === undefined ? undefined : users.slice(prior.count, inflight.count)
+    const expected = payload === undefined ? seeded : followUp(payload)
+    // What that payload added to the history, recomputed from the same prompt: a command
+    // turn adds nothing (`start`, `commandPrompt`), every other one adds exactly one user
+    // message.
+    const command = payload === undefined ? undefined : commandPrompt(payload)
+    const adds = command === undefined ? 1 : 0
     // The text alone cannot tell a repeat apart: "Continue" sent twice renders the
     // same, so a replay ending with the *earlier* occurrence would look like proof.
-    // One accepted prompt adds exactly one user message, so the replay has to show
-    // one more than the marker started from as well.
+    // So the replay has to show what the payload added as well — and for a command, that
+    // is nothing: no history entry exists to end it, only the count it started from.
     const proven =
-      last !== undefined &&
-      expected !== undefined &&
       unverified.messages !== undefined &&
-      (entry.replayed?.length ?? 0) === unverified.messages + 1 &&
-      (prior === undefined ? seedEndsWith(last, expected) : last === expected)
+      (entry.replayed?.length ?? 0) === unverified.messages + adds &&
+      (command !== undefined ||
+        (last !== undefined &&
+          expected !== undefined &&
+          (prior === undefined ? seedEndsWith(last, expected) : last === expected)))
     if (!proven) {
       throw new Refused(
         "vibe-agent: the saved Vibe session was reopened, but its replay does not contain the message the " +
@@ -1116,7 +1123,7 @@ export class Sessions {
       entry.wakes = unverified.wakes
       for (const id of unverified.wakes) this.pendingWakes.get(entry.sessionID)?.delete(id)
     }
-    const stored = await this.persist(entry, inflight, unverified.messages + 1)
+    const stored = await this.persist(entry, inflight, unverified.messages + adds)
     if (stored !== undefined) {
       // The recovery could not be recorded, so this session is still unproven: the turn
       // must not run on it, and this process keeps reading it as unsettled instead of
@@ -1285,7 +1292,13 @@ export class Sessions {
       // replay this guards against.
       const delivering = seenOf(plan.keys)
       live.seen = delivering
-      live.messages = entry.messages === undefined ? undefined : entry.messages + 1
+      // A command prompt adds no user message to Vibe's history: the runtime answers it from
+      // its own handler, and only a prompt that became a journal entry is what a
+      // `session/load` replay carries. The count is what `confirm` proves a stranded marker
+      // against, so it stays where the history is — `seen` still advances, because the
+      // message was delivered.
+      const adds = command === undefined ? 1 : 0
+      live.messages = entry.messages === undefined ? undefined : entry.messages + adds
       // The in-flight marker exactly as `mark` writes it into the row, so the in-memory
       // reading and the durable one agree. `pending` is not part of it: that set lives in
       // `pendingWakes`, and `mark` writes the row's copy from there.
