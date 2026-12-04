@@ -567,6 +567,10 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   turn alone; a delivery change that promotes anything to `steer` cancels it, because that event carries no item type
   and a compaction or a background result promoted that way steers like a typed message. A steer typed while a bridged
   host-tool call runs is delivered by the continuation that carries the tool result, so that call is not cancelled.
+  Cancelling a steered message before it reached Vibe cancels nothing: the recorded steer goes with it. After it reached
+  Vibe the cancel is already sent, and taking the message back does not bring the interrupted turn — or the answer it
+  was writing — back. `delivery: "queue"` is the choice for a message you may withdraw, because it leaves the running
+  turn alone until that turn ends.
 - **Interrupted turns end safely; they are not resumed automatically.** A turn cut off by a reload, a crash or a cancel
   ends without continuing the answer it was writing, and nothing is replayed on your behalf. Send another message and
   the conversation continues on the same Vibe session — the delivery accounting below is what decides whether that
@@ -596,7 +600,7 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   longer disappears when the plugin reloads: its id is stored in the session row beside the committed ones. The reload's
   first request is sent without it, because the row is read while that request is being built and the wake ids are
   published before then, so the notification is delivered with the second request. An id leaves the pending set only
-  where an accepted prompt commits it.
+  where an accepted prompt commits it, or where you cancel that message.
 
 ## Known limitations and planned work
 
@@ -619,7 +623,8 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 - **Steering cancels the running turn.** A native Vibe tool running at that moment is interrupted and its side effects
   stay, the answer being written is not continued, and the message starts a new turn in the same session. OpenCode's
   default delivery for a message typed mid-turn is `steer`; a message set to `queue` waits for the turn
-  ([Sessions, reloads and recovery](#sessions-reloads-and-recovery)).
+  ([Sessions, reloads and recovery](#sessions-reloads-and-recovery)). A steered message you withdraw before it is sent
+  cancels nothing, and one that already reached Vibe cannot be taken back: the interrupted turn is not resumed.
 - **A delegated `subagent` child runs in the background.** Its later result reaches the session as a wake, delivered
   after Vibe ends its current turn.
 - **Host MCP tools are capped at 60 s.** Vibe caps every tool call provided by an ACP *client* at 60 s, and this

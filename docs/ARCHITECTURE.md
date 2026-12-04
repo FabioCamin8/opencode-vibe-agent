@@ -217,7 +217,12 @@ the model reads the text render alone.
   to its own VS Code client (`vibe/acp/agent.py:965,1000`), so for this plugin that update is the model's first output.
   A turn recovering from a stale-turn refusal has no update of its own to point at: the session's updates belong to the
   turn being torn down, so they are dropped between resends and do not fire the cancel there; one that lands while a resend
-  is in flight is read as that resend's evidence (§3.1).
+  is in flight is read as that resend's evidence (§3.1). A recorded steer is not a promise that its message arrives: the
+  user can cancel a message still in the inbox, and the host publishes `session.inbox.cancelled` for it. The plugin then
+  forgets that id — noted as `turn.steer_withdrawn` — and a turn whose recorded steers have all been forgotten fires
+  nothing, because cancelling for a message nobody will send would end the turn with nothing to replace it. A turn that
+  recorded several steers still fires while one of them is outstanding, and a steer whose cancel already went out is not
+  taken back: that turn is closing on it, and the host sends the message next.
 - `session.deleted`, dispose and child crash terminate the job; kill-on-close covers a plugin crash. No Vibe process the
   plugin did not start is ever signalled.
 
@@ -310,8 +315,9 @@ Committed ids are persisted in the session row (and inside the in-flight marker,
 them); a request carrying an already-committed id is refused rather than replayed, and delivery is idempotent across
 reloads. Nothing is deduplicated by content. The pending set travels in the session row beside the committed ids —
 every row writer stores it — so a notification enqueued between two requests survives a reload and is delivered
-afterwards; it leaves the set only where an accepted prompt commits it (`commitWakes`) or where a proven §3.1 recovery
-does (`confirm`), never at admission, because an id deleted before Vibe accepted the prompt could never be delivered
+afterwards; it leaves the set only where an accepted prompt commits it (`commitWakes`), where a proven §3.1 recovery
+does (`confirm`), or where the host cancels that message (`session.inbox.cancelled`, so a withdrawn background result is
+never published), never at admission, because an id deleted before Vibe accepted the prompt could never be delivered
 again. A row written by an older plugin has no such field and is read as an empty set, so an upgrade neither invents a
 wake nor drops a committed one. The restore is not immediate, and cannot be: the row is read in `restore()`, which only
 `turn()` calls, while the `context` hook that publishes the ids runs before the request reaches `turn()`. A restored id

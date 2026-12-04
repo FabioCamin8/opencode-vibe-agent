@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A steer whose message you cancel no longer cancels the turn it was recorded for. The plugin listened to
+  `session.inbox.enqueued` and `session.inbox.delivery.changed` only, so a steer recorded before Vibe had started the
+  turn still fired its `session/cancel` after the message was withdrawn, and the turn ended with nothing to replace it.
+  `session.inbox.cancelled` is now listened to as well: the id leaves the recorded steer, and a turn with none left
+  fires nothing and runs to its own end (the withdrawal is noted as `turn.steer_withdrawn` under `VIBE_AGENT_DEBUG`).
+  A cancelled background notification also leaves the pending wake set, so the `context` hook never publishes an id whose
+  result you withdrew; the ids a request already delivered stay committed in the session row. Cancelling a message after
+  it reached Vibe is still not a way back: that turn is already cancelled, and `delivery: "queue"` is the choice for a
+  message you may withdraw.
+
 ## [0.3.0] — 2026-12-04
 
 ### Added
