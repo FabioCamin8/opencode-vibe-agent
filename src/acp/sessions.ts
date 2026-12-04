@@ -189,6 +189,14 @@ const ACCEPTANCE = new Set([
 ])
 
 /**
+ * The updates that describe a turn rather than the session (§3.1): what a prompt accepted
+ * makes Vibe stream, and the counters it reports for it. `session/update` also carries
+ * session-level bookkeeping — a pushed selector, a title, the command list — which belongs
+ * to no turn and is read even while one is being recovered from.
+ */
+const TURN_UPDATES = new Set([...ACCEPTANCE, "usage_update"])
+
+/**
  * What storage keeps for one OpenCode session (§3.1): the Vibe session id and
  * `seen` — the number of user messages already delivered and the hash of exactly
  * those. No user text is stored.
@@ -254,6 +262,19 @@ interface Live {
   messages?: number
   /** The marker this turn wrote, kept so an unsettled turn blocks the next one here too. */
   marker?: { readonly inflight: Seen & { readonly wakes?: readonly string[] }; readonly prior?: Seen; readonly messages?: number }
+  /**
+   * Where the entry stood before this turn's prompt left: the counts and the notification
+   * ids the row had already committed. A request Vibe never admitted is put back here,
+   * because the abandoned turn's teardown can otherwise leave the entry counting a message
+   * that was never sent (§3.1).
+   */
+  prior?: { readonly seen?: Seen; readonly messages?: number; readonly wakes?: readonly string[] }
+  /**
+   * Set while this turn waits out a refusal a stale turn has to finish paying for. That
+   * turn's own teardown arrives as this session's updates, so until an attempt is admitted
+   * none of them is evidence for this turn (§3.1).
+   */
+  recovering?: boolean
   /** Set by the first notification after the prompt: Vibe took the request. */
   acknowledged?: boolean
   /** The durable write that acknowledgement issued, joined before the turn records. */
@@ -1180,6 +1201,31 @@ export class Sessions {
   }
 
   /**
+   * Puts the entry back where this turn's prompt found it (§3.1). A request Vibe never
+   * admitted delivered nothing, so nothing of it may stay: the counts it advanced, and the
+   * notification ids an acknowledgement it provoked committed. Without this the row would
+   * claim a message the user never got, and — worse than a wrong count — the next turn
+   * would treat that message as sent and never send it.
+   *
+   * The row itself is put back by `unmark`, which writes the entry this restores.
+   */
+  private rewind(entry: Entry, live: Live): void {
+    const prior = live.prior
+    if (prior === undefined) return
+    entry.seen = prior.seen
+    entry.messages = prior.messages
+    if (live.wakes === undefined || live.wakes.length === 0) return
+    // An id this request carried that the row had already committed stays committed; one it
+    // did not goes back to the pending set the `context` hook publishes from, because the
+    // delivery it was recorded for never happened (§3.9).
+    const known = new Set(prior.wakes ?? [])
+    const pending = this.pendingWakes.get(entry.sessionID) ?? new Set<string>()
+    for (const id of live.wakes) if (!known.has(id)) pending.add(id)
+    if (pending.size > 0) this.pendingWakes.set(entry.sessionID, pending)
+    entry.wakes = prior.wakes === undefined ? undefined : [...prior.wakes]
+  }
+
+  /**
    * Takes back a marker written for a prompt that was never sent (§3.1). The row
    * goes back to the delivered count it had, or is removed when there was none. A
    * clear that fails is left alone: the marker then keeps the session refused,
@@ -1320,6 +1366,10 @@ export class Sessions {
         ...(entry.seen === undefined ? {} : { prior: entry.seen }),
         ...(entry.messages === undefined ? {} : { messages: entry.messages }),
       }
+      // Where the entry stands before this prompt. `marker` above is the row's shape and
+      // only this one carries the ids the row had already committed, which a request Vibe
+      // never admitted has to give back (§3.1).
+      live.prior = { seen: entry.seen, messages: entry.messages, wakes: entry.wakes }
       await this.mark(entry, delivering, live.wakes)
       try {
         // The mark is the last wait before the prompt, and a cancel can land inside
@@ -1373,9 +1423,19 @@ export class Sessions {
       // rather than counted: the messages stay undelivered and the next attempt sends
       // them. Anything else — an abort, a fence, a child that died — leaves the marker for
       // `confirm` to settle against a replay.
-      const unmarked =
-        live.delivered && live.accepted !== true && !live.fenced.value && refusedBeforeAdmission(failure)
-      if (unmarked) await this.unmark(entry)
+      //
+      // That stale-turn refusal is taken back on its own evidence, whatever this turn looks
+      // like by then: it is raised before Vibe starts a turn, so the abandoned turn's
+      // teardown may have set `accepted` and written a row that claims the message, and
+      // neither is true. The entry goes back to where the prompt found it and the row with
+      // it, so nothing is recorded as delivered that the next turn would then skip (§3.1).
+      const spent = live.delivered && turnStillRunning(failure)
+      if (spent) {
+        this.rewind(entry, live)
+        await this.unmark(entry)
+      } else if (live.delivered && live.accepted !== true && !live.fenced.value && refusedBeforeAdmission(failure)) {
+        await this.unmark(entry)
+      }
       // Anything else that was dispatched without being accepted keeps its marker, and
       // this process has to read it exactly as a restarted one would: `confirm` settles
       // it against a replay before another turn may run.
@@ -1383,10 +1443,11 @@ export class Sessions {
         entry.unverified = live.marker
       }
       // An accepted prompt delivered the notification ids it carried: they are
-      // committed to the in-memory ledger and persisted with the turn's row.
-      if (live.accepted === true) this.commitWakes(entry, live)
-      const stored =
-        live.accepted === true ? await this.persist(entry, seenOf(plan.keys), live.messages) : undefined
+      // committed to the in-memory ledger and persisted with the turn's row. A request
+      // taken back above accepted nothing, whatever the teardown made `accepted` say.
+      const taken = live.accepted === true && !spent
+      if (taken) this.commitWakes(entry, live)
+      const stored = taken ? await this.persist(entry, seenOf(plan.keys), live.messages) : undefined
       // A fenced turn is not over until its cancellation path has decided whether
       // the child is kept: otherwise the next turn on this session could start
       // while the retirement is in flight and reuse a child being terminated.
@@ -1455,6 +1516,11 @@ export class Sessions {
       // other refusal is what the user has to read.
       if (live.fenced.value || !turnStillRunning(error)) throw error
       this.note("turn.orphaned", { sessionID: entry.sessionID })
+      // From here until an attempt is admitted, this session's updates belong to the turn
+      // the cancel is ending, not to this one: the runtime forwards a turn no prompt waits
+      // on as ordinary updates of the same session (`vibe/acp/agent.py:857-861`), and none
+      // of them names the turn it came from, so `update` drops them while this holds (§3.1).
+      live.recovering = true
       await client.cancel(sessionId)
       // A stop that landed while the stale turn was being retired fences this turn,
       // so it is not answered with a prompt the user already asked to abandon.
@@ -1469,10 +1535,18 @@ export class Sessions {
         await this.pause(live, wait)
         if (live.fenced.value) throw refusal
         this.note("turn.orphan_retry", { sessionID: entry.sessionID, attempt: index + 1 })
+        // Cleared before the resend is issued, never after it resolves: an attempt Vibe
+        // admits emits its own updates before it answers, so waiting for the answer would
+        // drop the turn that is actually running. A refusal sets it again for the next wait,
+        // which is where the teardown keeps arriving — so the only window left is the
+        // instant of one refused attempt, and a teardown update that lands inside it is
+        // undone with the turn, which is put back to where it stood (§3.1).
+        live.recovering = false
         try {
           return await client.prompt(sessionId, prompt)
         } catch (retry) {
           if (live.fenced.value || !turnStillRunning(retry)) throw retry
+          live.recovering = true
           refusal = retry
         }
       }
@@ -1939,10 +2013,18 @@ export class Sessions {
    */
   private retrying(entry: Entry, notice: RetryingNotification): void {
     const live = entry.live
-    // The rule the stream follows: a fenced, closing, finished or not-yet-delivered turn
-    // is not the one a notice from this session belongs to (§3.5). A steered turn is
-    // closing, and its retry is not something the user is waiting for any more.
-    if (live === undefined || live.fenced.value || live.closing.value || live.finished.value || !live.delivered) {
+    // The rule the stream follows: a fenced, closing, finished, recovering or not-yet-delivered
+    // turn is not the one a notice from this session belongs to (§3.5). A steered turn is
+    // closing, and its retry is not something the user is waiting for any more; a recovering
+    // one has no turn of its own yet, so the notice can only be the abandoned turn's.
+    if (
+      live === undefined ||
+      live.fenced.value ||
+      live.closing.value ||
+      live.finished.value ||
+      live.recovering === true ||
+      !live.delivered
+    ) {
       return
     }
     if (entry.vibeSessionId !== undefined && notice.sessionId !== entry.vibeSessionId) return
@@ -1956,10 +2038,22 @@ export class Sessions {
   private update(entry: Entry, sessionId: string, update: Record<string, unknown> & { sessionUpdate?: string }): void {
     if (entry.vibeSessionId !== undefined && sessionId !== entry.vibeSessionId) return
     const live = entry.live
+    const kind = update.sessionUpdate
+    // A session reopened on a turn Vibe still calls running keeps forwarding that abandoned
+    // turn while it is torn down — its chunks, its tool calls, its plan and its counters
+    // (`vibe/acp/agent.py:857-861,898-901`) — and nothing in an ACP update names the turn it
+    // belongs to. So while this turn waits out a refusal, every update about a turn is
+    // dropped: it is not taken as acceptance, it fires no steer, it moves no counters, and
+    // it is not emitted into this turn's stream (§3.1, §3.5). Session-level bookkeeping
+    // still lands, because it describes the session and neither turn. The load replay is
+    // behind us by then, so nothing this turn needs is dropped with them.
+    if (live?.recovering === true && (kind === undefined || TURN_UPDATES.has(kind))) {
+      this.note("turn.orphan_update", { sessionID: entry.sessionID, update: kind })
+      return
+    }
     // The first notification that can only follow an accepted prompt is Vibe's own
     // evidence that it took the request, so the delivered count is recorded durably
     // right here — not only when the turn's bookkeeping finally runs.
-    const kind = update.sessionUpdate
     if (live?.delivered === true && kind !== undefined && ACCEPTANCE.has(kind)) live.accepted = true
     this.acknowledge(entry, live)
     // A steer that arrived while this turn had nothing Vibe was running: this update is
@@ -2934,7 +3028,7 @@ function refusedBeforeAdmission(error: unknown): boolean {
  * Whether Vibe refused the prompt because it still believes a turn is running — the
  * turn a crashed child cut off (§3.1). This refusal has no code of its own: it is the
  * runtime's own `RuntimeError` reaching the client as an internal error
- * (`vibe/app_server/session.py:358`, `vibe/acp/agent.py:884-894`), so it is recognised
+ * (`vibe/app_server/session.py:392`, `vibe/acp/agent.py:1025-1029`), so it is recognised
  * by its message and by nothing else.
  */
 function turnStillRunning(error: unknown): boolean {

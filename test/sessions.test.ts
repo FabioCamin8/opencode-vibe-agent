@@ -250,11 +250,36 @@ describe("delivery accounting", () => {
     await h.dispose()
   })
 
+  /**
+   * What the abandoned turn still sends once the cancel arrives: a tool call, the text it
+   * was writing, and the session's counters. Vibe forwards a turn no prompt waits on as
+   * this session's own updates (`vibe/acp/agent.py:857-861,898-901`), and nothing in one
+   * names the turn it belongs to.
+   */
+  const TEARDOWN = [
+    { update: { id: "stale-1", status: "completed" } },
+    { text: "STALE-TEARDOWN" },
+    { usage: { used: 900_000, promptTokens: 900_000, completionTokens: 900 } },
+  ]
+
+  /**
+   * Waits until every teardown update has been read, which the drop it is noted with
+   * records. `observed` names what a build that acted on them does instead, so a case about
+   * ignoring them fails on its own expectation rather than on this wait.
+   */
+  async function teardownRead(h: Harness, observed: () => boolean): Promise<void> {
+    const notes = () => h.events.filter((event) => event.event === "turn.orphan_update").length
+    await waitFor(() => (notes() >= TEARDOWN.length || observed() ? true : undefined))
+  }
+
   // The shape a live re-check reproduced twice: the child is killed after Vibe journalled
   // the prompt, `session/load` reopens the session, and Vibe still reports the crash's own
   // turn as running. `session/cancel` is a notification, so the teardown it starts
   // finishes a moment later — the window the resent prompt has to outlast.
-  async function afterCrash(staleTurn: { readonly refusals: number | "always" }) {
+  async function afterCrash(staleTurn: {
+    readonly refusals: number | "always"
+    readonly teardown?: typeof TEARDOWN
+  }) {
     const storage = new MemoryStorage()
     const h = harness(
       { staleTurn, turns: [[{ text: "a" }, { exit: 1 }], [{ text: "b" }]] },
@@ -344,6 +369,156 @@ describe("delivery accounting", () => {
     expect(h.prompts()).toHaveLength(5)
     // The wait ended with the fence, not when its two seconds were up.
     expect(Date.now() - fencedAt).toBeLessThan(1_000)
+    await h.dispose()
+  })
+
+  test("a stale turn's teardown is not this turn's evidence", async () => {
+    const { h, storage } = await afterCrash({ refusals: 2, teardown: TEARDOWN })
+
+    const second = await h.settle({ prompt: conversation("one", "two") })
+    // The teardown was real: it crossed the wire while the resends waited out the cancel.
+    expect(h.entries("stale-teardown")).toHaveLength(1)
+    expect(second.error).toBeUndefined()
+    // None of it is this turn's answer, and none of it made this turn count as taken.
+    expect(text(second.parts)).toBe("b")
+
+    // Nor are its counters this turn's: the turn reports its own reply's output, never the
+    // stale turn's snapshot, which the last attempt would otherwise report as its delta.
+    expect(finish(second.parts)!.usage.outputTokens.total).toBe(3)
+    expect(finish(second.parts)!.usage.inputTokens.total).toBeUndefined()
+
+    // Each update was dropped as the orphan it is, in the order it arrived.
+    expect(h.events.filter((event) => event.event === "turn.orphan_update").map((event) => event.data?.update)).toEqual([
+      "tool_call_update",
+      "agent_message_chunk",
+      "usage_update",
+    ])
+
+    // The message Vibe took is recorded once, on the count it took.
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ seen: { count: 2 }, messages: 2 })
+    await h.dispose()
+  })
+
+  test("a teardown that never finishes leaves the row the turn before it wrote", async () => {
+    const { h, storage } = await afterCrash({ refusals: "always", teardown: TEARDOWN })
+    const before = storage.values.get(STORAGE_SESSION + "session-1")
+
+    const second = await h.settle({ prompt: conversation("one", "two") })
+    // The bounded attempts ran out: the refusal Vibe gave is the user's to read.
+    expect(String(second.error)).toContain("A turn is already running")
+    expect(h.entries("stale-teardown")).toHaveLength(1)
+
+    // The teardown made the request look delivered. The refusal that outlasted the recovery
+    // is the proof it never was, so the row is exactly the one the turn before it wrote —
+    // no count for a message Vibe never took, and no marker either.
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toEqual(before)
+    await h.dispose()
+
+    // And a fresh host on that storage rolls the row forward: the refused message is still
+    // undelivered, so it travels in the next prompt instead of being skipped.
+    const revived = harness({ turns: [[{ text: "c" }]] }, { storage })
+    const resumed = await revived.settle({ prompt: conversation("one", "two") })
+    expect(resumed.error).toBeUndefined()
+    expect(revived.prompts()).toHaveLength(1)
+    expect(revived.prompts()[0]).toContain("two")
+    await revived.dispose()
+  })
+
+  test("a refusal that outlasts the recovery takes back what the teardown recorded", async () => {
+    const storage = new MemoryStorage()
+    const h = harness(
+      {
+        // The teardown lands while the very first attempt is in flight, which is the
+        // arrival the plugin cannot tell from a turn of its own: it has issued the prompt
+        // and has no refusal yet.
+        staleTurn: { refusals: "always", teardown: TEARDOWN, teardownAt: 1 },
+        turns: [[{ text: "a" }, { exit: 1 }]],
+      },
+      { storage, hostTools: [] },
+    )
+    await h.ready()
+    const first = await h.settle({ prompt: userPrompt("one") })
+    expect(first.error).toBeDefined()
+    await waitFor(() => (h.events.some((event) => event.event === "child.exited") ? true : undefined))
+    // A background result the host enqueued; no request has carried it yet.
+    h.sessions.inboxEvent("session.inbox.enqueued", {
+      sessionID: "session-1",
+      inboxID: "msg_w",
+      item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
+    })
+    expect(h.sessions.wakeIdsFor("session-1", ["msg_w"])).toEqual(["msg_w"])
+
+    const second = await h.settle({ prompt: conversation("one", "two"), wakes: ["msg_w"] })
+    expect(String(second.error)).toContain("A turn is already running")
+
+    // That update was read as this turn's: it recorded the message and committed the id.
+    // The refusal that outlasted the recovery is the proof neither happened, so both go
+    // back to what they were — an id recorded as delivered is never published again, and
+    // that background result would be lost with the message.
+    const row = storage.values.get(STORAGE_SESSION + "session-1")
+    expect(row).toMatchObject({ seen: { count: 1 }, messages: 1, pending: ["msg_w"] })
+    expect(row).not.toHaveProperty("wakes")
+    expect(h.sessions.wakeIdsFor("session-1", ["msg_w"])).toEqual(["msg_w"])
+    await h.dispose()
+  })
+
+  test("a steer recorded during the wait cancels the resend, never the abandoned turn", async () => {
+    // The second turn holds after its first text, so the steer's cancel is the one that
+    // ends the resend rather than racing its reply.
+    const storage = new MemoryStorage()
+    const h = harness(
+      { staleTurn: { refusals: 2, teardown: TEARDOWN }, turns: [[{ text: "a" }, { exit: 1 }], [{ text: "b" }, { gate: "turn-may-end" }]] },
+      { storage, cancelSettleMs: 500 },
+    )
+    const first = await h.settle({ prompt: userPrompt("one") })
+    expect(first.error).toBeDefined()
+    await waitFor(() => (h.events.some((event) => event.event === "child.exited") ? true : undefined))
+
+    const second = h.settle({ prompt: conversation("one", "two") })
+    await waitFor(() => h.entries("stale-teardown")[0])
+    // A message typed now has no turn of its own Vibe is running, so the steer is recorded
+    // instead of cancelling the turn the recovery is retiring.
+    h.sessions.inboxEvent("session.inbox.enqueued", {
+      sessionID: "session-1",
+      inboxID: "in_1",
+      item: { type: "user", delivery: "steer", payload: {} },
+    })
+    const steered = () => h.events.filter((event) => event.event === "turn.steered").length
+    await teardownRead(h, () => steered() > 0)
+    expect(steered()).toBe(0)
+    // The recovery's own cancel is the only one on the wire.
+    expect(h.entries("cancel")).toHaveLength(1)
+
+    // Once the resend is admitted, its first update is the evidence that Vibe is running a
+    // turn this side can end, and the steer lands there.
+    await waitFor(() => (steered() === 1 ? true : undefined), 3_000)
+    expect(h.entries("cancel")).toHaveLength(2)
+    h.open("turn-may-end")
+    const result = await second
+    expect(result.error).toBeUndefined()
+    expect(text(result.parts)).toBe("b")
+    await h.dispose()
+  })
+
+  test("a fence during the wait leaves the row the turn before it wrote", async () => {
+    const { h, storage } = await afterCrash({ refusals: "always", teardown: TEARDOWN })
+    const before = storage.values.get(STORAGE_SESSION + "session-1")
+
+    const abort = new AbortController()
+    const live = h.driveLive({ prompt: conversation("one", "two"), signal: abort.signal })
+    // The fence lands inside the first wait, after the teardown has been read.
+    await waitFor(() => h.entries("stale-teardown")[0])
+    await teardownRead(h, () => text(live.parts).length > 0)
+    abort.abort()
+    const cancelled = await live.done
+
+    // The turn ends as a normal stop, with nothing of the abandoned turn in it…
+    expect(cancelled.error).toBeUndefined()
+    expect(finish(cancelled.parts)?.finishReason.unified).toBe("stop")
+    expect(text(cancelled.parts)).toBe("")
+    // …and the row is the one before it: a fenced request of unknown outcome would
+    // otherwise be read against a count the teardown wrote.
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toEqual(before)
     await h.dispose()
   })
 })

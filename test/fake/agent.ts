@@ -36,12 +36,16 @@
 //                                      // exists, so a test owns the window before the
 //                                      // turn is running instead of racing it; an array
 //                                      // names one per prompt, `null` echoing at once
-//     "staleTurn": { "refusals": 2 },  // the turn a crash left running: after
+//     "staleTurn": { "refusals": 2, "teardown": [ update, ... ] },
+//                                      // the turn a crash left running: after
 //                                      // `session/load` every prompt is refused with
 //                                      // "A turn is already running" (-32603) until a
 //                                      // `session/cancel`, then `refusals` more are
 //                                      // refused before one is accepted; "always" is a
-//                                      // turn that never settles
+//                                      // turn that never settles. The cancel also sends
+//                                      // that abandoned turn's `teardown` updates, as
+//                                      // the runtime's unsolicited forwarder does for a
+//                                      // turn no prompt waits on
 //     "trust": "trusted",              // `_meta.workspace_trust.status` on session/new and
 //                                      // session/load (`"session"`, `"untrusted"`, …);
 //                                      // absent leaves `_meta` off entirely
@@ -371,8 +375,21 @@ interface Script {
    * the turn starts, so a refused prompt consumes no scripted turn and journals nothing.
    * A `session/cancel` starts the teardown, which takes `refusals` more prompts to
    * finish (`"always"`: a turn that never settles, so every attempt is refused).
+   *
+   * `teardown` is what that abandoned turn still sends once the cancel arrives, as steps
+   * it emits on the same session. The runtime forwards a turn no prompt waits on as this
+   * session's own updates (`vibe/acp/agent.py:857-861,898-901`), so a client receives its
+   * chunks, tool calls and counters as if they belonged to whatever prompt is in flight.
    */
-  readonly staleTurn?: { readonly refusals: number | "always" }
+  readonly staleTurn?: {
+    readonly refusals: number | "always"
+    readonly teardown?: ReadonlyArray<Step>
+    /**
+     * Send `teardown` while answering this refused prompt (1-based) instead of only on the
+     * cancel, so the update lands inside an attempt the client already issued.
+     */
+    readonly teardownAt?: number
+  }
   readonly usage?: Record<string, number> | null
   /** One `PromptResponse.usage` per prompt, in order; overrides `usage`. */
   readonly usages?: ReadonlyArray<Record<string, number> | null>
@@ -470,7 +487,7 @@ let promptServing = false
  * says whether that cancel has arrived. Vibe retires the turn asynchronously, so the
  * prompts that arrive first are refused exactly as the runtime refuses them.
  */
-let stale: { readonly refusals: number | "always"; left: number; armed: boolean } | undefined
+let stale: { readonly refusals: number | "always"; left: number; armed: boolean; refused: number } | undefined
 /** Sessions that wrote their own model or level, as Vibe scopes them per session. */
 const wroteModel = new Set<string>()
 const wroteThinking = new Set<string>()
@@ -577,6 +594,16 @@ function update(payload: Record<string, unknown>, sessionId: string): void {
   // `_run_turn` marks the turn active before it forwards anything.
   if (promptServing) turnActive = true
   notify("session/update", { sessionId, update: payload })
+}
+
+/**
+ * The abandoned turn's teardown, on the session it is being torn down in. The steps emit
+ * synchronously, so the whole teardown is on the wire before this call returns.
+ */
+function emitTeardown(sessionId: string): void {
+  const teardown = script.staleTurn?.teardown ?? []
+  void runSteps(teardown, sessionId, undefined)
+  log({ ev: "stale-teardown", updates: teardown.length })
 }
 
 /** One `usage_update`: `used` is the measured call, the rest is the cumulative `_meta`. */
@@ -1015,12 +1042,13 @@ async function handle(line: string): Promise<void> {
       const sessionId = String(params.sessionId)
       log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
       // The crash left this session's own turn active, and the load reports the session
-      // with it still running (`vibe/app_server/session.py:358`).
+      // with it still running (`vibe/app_server/session.py:392`).
       if (script.staleTurn !== undefined) {
         stale = {
           refusals: script.staleTurn.refusals,
           left: script.staleTurn.refusals === "always" ? 0 : script.staleTurn.refusals,
           armed: false,
+          refused: 0,
         }
       }
       mcpSpawnAll(params.mcpServers)
@@ -1113,6 +1141,11 @@ async function handle(line: string): Promise<void> {
         // cancel has arrived, the teardown still has `left` prompts to lose.
         log({ ev: "recv", method, sessionId: params.sessionId, prompt: params.prompt })
         log({ ev: "stale-refused", sessionId: params.sessionId, prompt: params.prompt })
+        stale.refused += 1
+        // A teardown update that lands on an attempt already issued, rather than between
+        // two of them: the teardown is asynchronous, so this is the arrival a client that
+        // attributes by time cannot tell from a turn of its own.
+        if (script.staleTurn?.teardownAt === stale.refused) emitTeardown(String(params.sessionId))
         send({ id, error: { code: -32603, message: "A turn is already running" } })
         if (stale.armed && stale.refusals !== "always") {
           stale.left -= 1
@@ -1198,8 +1231,13 @@ async function handle(line: string): Promise<void> {
     }
     case "session/cancel": {
       // The cancel is what ends a stale turn; the teardown it starts is asynchronous, so
-      // the prompts that arrive before it finishes are still refused.
-      if (stale !== undefined) stale.armed = true
+      // the prompts that arrive before it finishes are still refused. The turn nobody
+      // waits on keeps reporting as it is torn down, on this very session
+      // (`vibe/acp/agent.py:857-861,898-901`).
+      if (stale !== undefined) {
+        stale.armed = true
+        emitTeardown(String(params.sessionId))
+      }
       // Vibe ignores a cancel while no turn is active (`vibe/acp/session.py:40-43`), so a
       // client that cancels before its prompt reached the turn loses the cancel entirely.
       if (script.deafCancel === true && !turnActive) {
