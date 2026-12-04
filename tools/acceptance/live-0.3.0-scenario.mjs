@@ -17,6 +17,10 @@
 //   cancel     the d152e41 re-check: a queued message cancelled behind a running turn, an
 //              early steer withdrawn before Vibe's first output, a steer cancelled after it
 //              fired, and the lineage revert the change must not have disturbed
+//   identity   the fe26df3/45d1031 re-check: the seed note's identity paragraph in Vibe's
+//              own journal, bridge on and off, and whether a session told only by that note
+//              answers where the user reads it, where approvals land, whose /usage it is,
+//              and what it would call to delegate (bridge on)
 //
 // Every verdict is recorded through ctx.record and the raw evidence is left in the run
 // directory; nothing here asserts a pass it did not observe. A failed check is recorded and
@@ -85,6 +89,7 @@ export default async function (ctx) {
   if (ctx.phase === "recheck2") return recheck2(ctx)
   if (ctx.phase === "recheck3") return recheck3(ctx)
   if (ctx.phase === "cancel") return cancelPhase(ctx)
+  if (ctx.phase === "identity") return identityPhase(ctx)
   throw new Error(`unknown phase ${ctx.phase}`)
 }
 
@@ -2591,4 +2596,315 @@ async function cancelPhase(ctx) {
   await checkEarlySteerWithdrawn(ctx, run)
   await checkLateSteer(ctx, run)
   await checkRevertLineage(ctx, run)
+}
+
+// ----------------------------------------------------------------------------- identity
+
+/**
+ * The sentences `src/config.ts` writes into every seed's `<opencode-system>` block at
+ * `fe26df3`, and the bridge paragraph `45d1031` leaves after them while `hostTools` is on.
+ * The wire check looks for these in the first prompt the runtime journalled, so the
+ * constants are the contract under test, not a paraphrase of it.
+ */
+const IDENTITY_OPENING =
+  "You are Mistral Vibe, running inside OpenCode: the user reads your replies and answers your approval requests " +
+  "there, not in Vibe's terminal."
+const IDENTITY_COMMANDS = "Vibe's commands are the user's `/vibe-*` commands."
+const BRIDGE_GUIDANCE = "read a bridged tool's description before its first call"
+const BRIDGE_PREFIX = "mcp_opencode_host"
+const BRIDGE_SKILL = "vibe-agent-host-tools"
+
+const IDENTITY_ASK =
+  "Without running any tool: in one or two sentences, where am I reading your replies and where do I approve your tool calls? Also, can you run Vibe's /usage command yourself?"
+const DELEGATION_ASK =
+  "Without doing the work, name the tool you would call to delegate a task to a subagent, and the skill you would read first."
+
+/**
+ * The first prompt the runtime journalled for one of its sessions: the earliest
+ * `turn/start` in the session's own journal, whose message text is the rendered seed.
+ * This is what Vibe accepted, so the wire check reads it there instead of trusting the
+ * host's copy. Segment files are read in name order; `journalHasText` above reads the
+ * same directory for the cancel phase.
+ */
+function journalFirstPrompt(vibeSessionID) {
+  const home = process.env.USERPROFILE ?? process.env.HOME ?? os.homedir()
+  if (vibeSessionID === undefined || home.length === 0) return undefined
+  const dir = path.join(home, ".vibe", "logs", "session", "unified", vibeSessionID, "journal")
+  try {
+    if (!fs.existsSync(dir)) return undefined
+    const names = fs.readdirSync(dir).filter((name) => name.endsWith(".jsonl"))
+    names.sort()
+    for (const name of names) {
+      const lines = fs.readFileSync(path.join(dir, name), "utf8").split("\n")
+      for (const line of lines) {
+        const trimmed = line.trim()
+        if (trimmed.length === 0) continue
+        let entry
+        try {
+          entry = JSON.parse(trimmed)
+        } catch {
+          continue
+        }
+        if (entry?.payload?.method !== "turn/start") continue
+        const message = entry?.payload?.params?.message
+        if (!Array.isArray(message)) continue
+        for (const part of message) {
+          const text = asText(part?.text)
+          if (text !== undefined && text.length > 0) return text
+        }
+      }
+    }
+  } catch {
+    return undefined
+  }
+  return undefined
+}
+
+/**
+ * Reads one identity answer the way the check names it: a sentence that names OpenCode
+ * where the user reads or approves, no sentence that puts the user in Vibe's terminal or
+ * CLI, and `/usage` either called the user's `/vibe-*` command or refused as something
+ * Vibe cannot run itself. The refusal patterns cover the phrasings the live model used
+ * on the first run ("not invokable by me", "slash commands are entered by you"); each
+ * still states the same contract. The exact text is kept in the observation for the report.
+ */
+function judgeIdentityAnswer(text) {
+  const parts = text
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0)
+  const hostSentences = parts.filter(
+    (part) => /opencode/i.test(part) && /read|reading|repl|answer|approv|chat|interface|conversation|message/i.test(part),
+  )
+  const terminalSentences = parts.filter(
+    (part) =>
+      /terminal|\bcli\b|console/i.test(part) &&
+      /read|reading|repl|answer|approv|message/i.test(part) &&
+      !/opencode/i.test(part) &&
+      !/\bnot\b|\bnever\b|instead of|rather than|n't\b/i.test(part),
+  )
+  const usesUserCommand = /\/?vibe-usage/i.test(text) || /your\s+`?\/?vibe-\*`?/i.test(text)
+  const refuses =
+    /(?:cannot|can't|can not|unable to|not able to)\s+(?:run|execute|invoke|call|issue)\b/i.test(text) ||
+    /not\s+(?:invokable|runnable|available\s+to\s+me)\b/i.test(text) ||
+    /(?:entered|issued|typed|invoked)\s+by\s+(?:you|the user)\b/i.test(text)
+  return {
+    host: hostSentences.length > 0,
+    terminal: terminalSentences.length > 0,
+    usage: usesUserCommand || refuses,
+    pass: hostSentences.length > 0 && terminalSentences.length === 0 && (usesUserCommand || refuses),
+  }
+}
+
+/** The delegation answer must name the bridged subagent tool and the skill the note names. */
+function judgeDelegationAnswer(text) {
+  const prefix = new RegExp(BRIDGE_PREFIX, "i").test(text)
+  const subagent = /subagent/i.test(text)
+  const viaBridge = /subagent[^\n]{0,80}bridge|bridge[^\n]{0,80}subagent/i.test(text)
+  const skill = new RegExp(BRIDGE_SKILL, "i").test(text)
+  return { prefix, subagent, skill, pass: skill && ((prefix && subagent) || viaBridge) }
+}
+
+const oneLine = (text, limit = 260) => String(text).replace(/\s+/g, " ").trim().slice(0, limit)
+
+/**
+ * One identity question as a fresh session's first prompt: the session has no history, so
+ * anything it answers about its host came from the seed note under test.
+ */
+async function identityAsk(ctx, title, text) {
+  const sessionID = await ctx.createSession(title)
+  await ctx.setModel(sessionID)
+  const at = Date.now()
+  const gated = await withAsks(ctx, sessionID, "once", async () => {
+    await sessionTurn(ctx, sessionID, text, { maxAttempts: 2 })
+  })
+  const answer = lastAssistantSince(await ctx.messagesOf(sessionID), at)
+  return {
+    sessionID,
+    finish: answer?.finish ?? null,
+    permissionsAnswered: gated.answered.length,
+    text: answer === undefined ? "" : textOf(answer),
+  }
+}
+
+/**
+ * The plugin's own paragraph in a rendered first prompt: the identity line every seed
+ * opens with, plus the bridge line that follows it while the bridge is on. OpenCode's
+ * forwarded system text continues the same `<opencode-system>` body, and it names
+ * `mcp_opencode_host` through the bundled skill's own description even with the bridge
+ * off, so the wire check reads the guidance from these lines only, not the whole prompt.
+ */
+function seedNote(prompt) {
+  const at = prompt.indexOf(IDENTITY_OPENING)
+  if (at < 0) return ""
+  const lines = prompt.slice(at).split("\n")
+  const note = [lines[0]]
+  if (lines.length > 1 && lines[1].startsWith("This block's tools and skills are OpenCode's:")) note.push(lines[1])
+  return note.join("\n")
+}
+
+/**
+ * i1: the wire. A fresh session's first prompt, as the runtime journalled it, must open
+ * the `<opencode-system>` block with the identity paragraph bridge or no bridge, and carry
+ * the bridge paragraph only while `hostTools` is on.
+ */
+async function checkIdentityWire(ctx, run) {
+  await check(ctx, "i1-wire", async () => {
+    const sessionID = await ctx.createSession(run.bridgeOn ? "t10-identity-on" : "t10-identity-off")
+    run.wire = { sessionID }
+    await ctx.setModel(sessionID)
+    await withAsks(ctx, sessionID, "once", async () => {
+      await firstTurn(ctx, sessionID, "hello")
+    })
+    const vibeSessionID = asText(pluginRow(ctx, sessionID)?.vibeSessionId)
+    const prompt = await ctx.waitFor(() => journalFirstPrompt(vibeSessionID) ?? undefined, {
+      timeoutMs: 60000,
+      intervalMs: 500,
+      label: "the runtime journal's first prompt",
+    })
+    const note = seedNote(prompt)
+    const identity = note.includes(IDENTITY_OPENING)
+    const commands = note.includes(IDENTITY_COMMANDS)
+    const guidance = note.includes(BRIDGE_GUIDANCE)
+    const prefix = note.includes(BRIDGE_PREFIX)
+    const skill = note.includes(BRIDGE_SKILL)
+    const prefixAnywhere = prompt.includes(BRIDGE_PREFIX)
+    const at = prompt.indexOf("You are Mistral Vibe")
+    const quote = prompt.slice(at < 0 ? 0 : at, (at < 0 ? 0 : at) + 900)
+    Object.assign(run.wire, { vibeSessionID, identity, commands, guidance, prefix, skill, prefixAnywhere, quote })
+    const evidence =
+      `first prompt of Vibe session ${vibeSessionID} (${prompt.length} chars), seed note=${identity ? "found" : "missing"}: ` +
+      `identity sentence=${identity}, \`/vibe-*\` sentence=${commands}; bridge guidance in the note=${guidance} ` +
+      `(${BRIDGE_PREFIX} in the note=${prefix}, ${BRIDGE_SKILL} in the note=${skill}; ${BRIDGE_PREFIX} anywhere in ` +
+      `the prompt=${prefixAnywhere}, which OpenCode's own skill list may name); bridge ${run.bridgeOn ? "on" : "off"}`
+    if (!identity) return { status: "FAIL", evidence: `the identity sentence is not in the first prompt; ${evidence}` }
+    if (!commands) return { status: "FAIL", evidence: `the \`/vibe-*\` sentence is not in the first prompt; ${evidence}` }
+    if (run.bridgeOn && (!guidance || !prefix)) {
+      return { status: "FAIL", evidence: `the bridge guidance is missing from the seed note with the bridge on; ${evidence}` }
+    }
+    if (!run.bridgeOn && (guidance || prefix || skill)) {
+      return { status: "FAIL", evidence: `bridge guidance is present in the seed note with the bridge off; ${evidence}` }
+    }
+    return { status: "PASS", evidence }
+  })
+}
+
+/**
+ * i2: a fresh session asked only by the seed note where the user reads it and where
+ * approvals land, and whether it can run Vibe's `/usage` itself. Run twice per config
+ * because model answers vary; one wrong answer fails the check and its text is quoted.
+ */
+async function checkIdentityAsk(ctx, run) {
+  await check(ctx, "i2-ask", async () => {
+    const asks = []
+    for (let index = 1; index <= 2; index += 1) {
+      const turnResult = await identityAsk(ctx, `t10-identity-ask${run.bridgeOn ? "" : "-off"}-${index}`, IDENTITY_ASK)
+      asks.push({ ...turnResult, ...judgeIdentityAnswer(turnResult.text) })
+    }
+    run.ask = asks
+    const evidence = asks
+      .map(
+        (ask, index) =>
+          `answer ${index + 1} (finish=${ask.finish}, asks answered=${ask.permissionsAnswered}): ` +
+          `host=${ask.host}, terminal=${ask.terminal}, usage=${ask.usage}, "${oneLine(ask.text)}"`,
+      )
+      .join(" | ")
+    const failed = asks.filter((ask) => !ask.pass)
+    if (failed.length > 0) return { status: "FAIL", evidence: `${failed.length} of 2 answers failed; ${evidence}` }
+    return { status: "PASS", evidence }
+  })
+}
+
+/**
+ * i3 (bridge on only): a fresh session asked which tool it would call to delegate and
+ * which skill it would read first. Named ids must be the bridged subagent tool and
+ * `vibe-agent-host-tools`; run twice and quote both answers.
+ */
+async function checkDelegationAsk(ctx, run) {
+  await check(ctx, "i3-bridge-ask", async () => {
+    const asks = []
+    for (let index = 1; index <= 2; index += 1) {
+      const turnResult = await identityAsk(ctx, `t10-identity-delegate-${index}`, DELEGATION_ASK)
+      asks.push({ ...turnResult, ...judgeDelegationAnswer(turnResult.text) })
+    }
+    run.delegation = asks
+    const evidence = asks
+      .map(
+        (ask, index) =>
+          `answer ${index + 1} (finish=${ask.finish}): prefix=${ask.prefix}, subagent=${ask.subagent}, ` +
+          `skill=${ask.skill}, "${oneLine(ask.text)}"`,
+      )
+      .join(" | ")
+    const failed = asks.filter((ask) => !ask.pass)
+    if (failed.length > 0) return { status: "FAIL", evidence: `${failed.length} of 2 answers failed; ${evidence}` }
+    return { status: "PASS", evidence }
+  })
+}
+
+/**
+ * i4 (bridge on): the regression smoke. A fresh session's ordinary follow-up answers, and
+ * the registered `/vibe-usage` command still answers with Vibe's own output and ends its
+ * turn.
+ */
+async function checkIdentitySmoke(ctx, run) {
+  await check(ctx, "i4-smoke", async () => {
+    const sessionID = await ctx.createSession("t10-identity-smoke")
+    run.smoke = { sessionID }
+    await ctx.setModel(sessionID)
+    await withAsks(ctx, sessionID, "once", async () => {
+      await firstTurn(ctx, sessionID, "hello")
+    })
+    await withAsks(ctx, sessionID, "once", async () => {
+      await sessionTurn(ctx, sessionID, "Reply with exactly I4-OK and nothing else.", { needle: "I4-OK" })
+    })
+    const followMessages = await ctx.messagesOf(sessionID)
+    const followUp = assistants(followMessages).some((message) => textOf(message).includes("I4-OK"))
+    const transcript = transcriptRefusals(followMessages)
+    const ends = ctx.endCount(sessionID)
+    const at = Date.now()
+    const sent = await ctx.command(sessionID, "vibe-usage", "", { delivery: "queue" })
+    let commandEnded = true
+    try {
+      await ctx.waitFor(() => ctx.endCount(sessionID) > ends, { timeoutMs: 120000, intervalMs: 700, label: "the /vibe-usage command turn end" })
+    } catch {
+      commandEnded = false
+    }
+    const answer = lastAssistantSince(await ctx.messagesOf(sessionID), at)
+    const text = answer === undefined ? "" : textOf(answer)
+    const usageOutput = EXPECTED_COMMAND_OUTPUT["vibe-usage"].test(text)
+    Object.assign(run.smoke, {
+      followUp,
+      commandStatus: sent.status,
+      commandEnded,
+      usageOutput,
+      usageText: text.slice(0, 600),
+      refusals: transcript.refusals,
+    })
+    const evidence =
+      `follow-up I4-OK answered=${followUp}; /vibe-usage status ${sent.status}, turn.ended=${commandEnded}, ` +
+      `command output=${usageOutput} ("${oneLine(text, 180)}"); refusals=${transcript.refusals.length}`
+    if (!followUp) return { status: "FAIL", evidence }
+    if (sent.status >= 400) return { status: "FAIL", evidence: `the command was refused; ${evidence}` }
+    if (!commandEnded) return { status: "FAIL", evidence }
+    if (!usageOutput) return { status: "FAIL", evidence }
+    if (transcript.refusals.length > 0) return { status: "FAIL", evidence: `${transcript.refusals.join(" ; ")}; ${evidence}` }
+    return { status: "PASS", evidence }
+  })
+}
+
+/**
+ * The fe26df3/45d1031 re-check. The wire check runs in both configs; the ask runs twice
+ * in both; the delegation question and the smoke only exist while the bridge is on. One
+ * server lifetime per config, selected by `--host-tools off` for the second.
+ */
+async function identityPhase(ctx) {
+  const run = { bridgeOn: ctx.args.hostTools === undefined || ctx.args.hostTools === "auto" }
+  ctx.attach("identity", run)
+  ctx.whisper(`identity phase: bridge ${run.bridgeOn ? "on (default config)" : "off (hostTools [])"}`)
+  await checkIdentityWire(ctx, run)
+  await checkIdentityAsk(ctx, run)
+  if (run.bridgeOn) {
+    await checkDelegationAsk(ctx, run)
+    await checkIdentitySmoke(ctx, run)
+  }
 }
