@@ -4,6 +4,9 @@
 //   smoke      boot, first turn, dump the shapes the other phases depend on
 //   main       steering, context, commands, plan, permissions, delegation, restart, lineage
 //   bridge-off prestart off + hostTools [], steering still works
+//   recheck    the 03eab99 re-check: the four commands on an idle session, a command as a
+//              steer, an attachment on a command, a failing tool call in a plain turn, and
+//              the two steering shapes as a smoke
 //
 // Every verdict is recorded through ctx.record and the raw evidence is left in the run
 // directory; nothing here asserts a pass it did not observe. A failed check is recorded and
@@ -65,6 +68,7 @@ export default async function (ctx) {
   if (ctx.phase === "main2") return main2(ctx)
   if (ctx.phase === "lineage") return lineage(ctx)
   if (ctx.phase === "bridge-off") return bridgeOff(ctx)
+  if (ctx.phase === "recheck") return recheck(ctx)
   throw new Error(`unknown phase ${ctx.phase}`)
 }
 
@@ -1115,6 +1119,222 @@ async function bridgeOff(ctx) {
     const evidence = `turn.steered=${steered.length}; answered=${answered}; steers seen=${steered.map((entry) => entry.at).join(",")}`
     run.steering = { steered: steered.length, answered }
     if (steered.length === 0 || !answered) return { status: "FAIL", evidence }
+    return { status: "PASS", evidence }
+  })
+}
+
+// -------------------------------------------------------------------------------- recheck
+
+/** Vibe's own answers for the four registered commands (vibe/acp/commands/controller.py). */
+const EXPECTED_COMMAND_OUTPUT = {
+  "vibe-usage": /Vibe plan: \d+% used|Sign in to Mistral|billed per use|No Vibe plan usage/i,
+  "vibe-mcp": /### MCP auth status|No MCP servers configured/i,
+  "vibe-reload": /Configuration reloaded|Failed to reload config/i,
+  "vibe-log": /## Current Log Directory|Session logging is disabled/i,
+}
+/** Prose that says the command was read as chat, so a shape match is not enough on its own. */
+const COMMAND_PROSE = /isn't a command|is not a command|don't have a usage report|I can inspect|isn't available to me/i
+
+const lastAssistantSince = (messages, at) =>
+  assistants(sorted(messages))
+    .filter((message) => (message.time?.created ?? 0) >= at)
+    .slice(-1)[0]
+
+/**
+ * The targeted re-check of 03eab99 on one server lifetime. Each command is sent alone to an
+ * idle session with `queue`, so no open turn can steal its answer; the attachment rides on
+ * a warmed session; the failing-tool question is a plain prompt, which is what it asks about.
+ */
+async function recheck(ctx) {
+  const run = {}
+  ctx.attach("recheck", run)
+  const s1 = await ctx.createSession("t9-recheck")
+  run.session = s1
+  await ctx.setModel(s1)
+  await firstTurn(ctx, s1, "Reply with exactly READY-R and nothing else.")
+
+  // c: every command answers with Vibe's own output and its turn ends.
+  await check(ctx, "c-commands", async () => {
+    const results = {}
+    for (const [name, args] of [["vibe-usage", ""], ["vibe-mcp", "status"], ["vibe-reload", ""], ["vibe-log", ""]]) {
+      const at = Date.now()
+      const endsBefore = ctx.endCount(s1)
+      const sent = await ctx.command(s1, name, args, { delivery: "queue" })
+      let ended = true
+      try {
+        await ctx.waitFor(() => ctx.endCount(s1) > endsBefore, { timeoutMs: 90000, intervalMs: 700, label: `${name} turn end` })
+      } catch {
+        ended = false
+      }
+      const answer = lastAssistantSince(await ctx.messagesOf(s1), at)
+      const text = answer ? textOf(answer) : ""
+      results[name] = {
+        status: sent.status,
+        ended,
+        matched: EXPECTED_COMMAND_OUTPUT[name].test(text),
+        prose: COMMAND_PROSE.test(text),
+        finish: answer?.finish ?? null,
+        text: text.slice(0, 400),
+      }
+    }
+    const evidence = Object.entries(results)
+      .map(
+        ([name, value]) =>
+          `${name}: status ${value.status}, turn.ended=${value.ended}, finish=${value.finish}, ` +
+          `command output=${value.matched}, prose=${value.prose}, "${value.text.replace(/\n/g, " ").slice(0, 130)}"`,
+      )
+      .join(" | ")
+    run.c = results
+    const wrong = Object.entries(results)
+      .filter(([, value]) => !value.matched || value.prose || !value.ended)
+      .map(([name]) => name)
+    if (wrong.length > 0) return { status: "FAIL", evidence: `${wrong.join(", ")}: ${evidence}` }
+    return { status: "PASS", evidence }
+  })
+
+  // k: a command with a file attachment still executes.
+  const s2 = await ctx.createSession("t9-recheck-attachment")
+  run.attachmentSession = s2
+  await ctx.setModel(s2)
+  await firstTurn(ctx, s2, "Reply with exactly READY-K and nothing else.")
+  await check(ctx, "k-command-attachment", async () => {
+    const file = `${String(ctx.work).replaceAll("\\", "/")}/notes/architecture.md`
+    const at = Date.now()
+    const endsBefore = ctx.endCount(s2)
+    const sent = await ctx.command(s2, "vibe-mcp", "status", {
+      delivery: "queue",
+      files: [{ uri: `file:///${file}`, name: "architecture.md" }],
+    })
+    let ended = true
+    try {
+      await ctx.waitFor(() => ctx.endCount(s2) > endsBefore, { timeoutMs: 90000, intervalMs: 700, label: "the attachment command turn end" })
+    } catch {
+      ended = false
+    }
+    const answer = lastAssistantSince(await ctx.messagesOf(s2), at)
+    const text = answer ? textOf(answer) : ""
+    const matched = EXPECTED_COMMAND_OUTPUT["vibe-mcp"].test(text)
+    const evidence =
+      `POST command with ${file}: status ${sent.status}, turn.ended=${ended}, finish=${answer?.finish ?? "?"}, ` +
+      `command output=${matched}, "${text.replace(/\n/g, " ").slice(0, 200)}"`
+    run.k = { status: sent.status, ended, matched, text }
+    if (sent.status >= 400) return { status: "FAIL", evidence }
+    if (!ended || !matched) return { status: "FAIL", evidence }
+    return { status: "PASS", evidence }
+  })
+
+  // f: a command sent as a steer interrupts the running turn and answers as a command.
+  await check(ctx, "f-command-steer", async () => {
+    const steeredBefore = notesMatching(ctx.notes(), "turn.steered").length
+    let at
+    let shell
+    await withAsks(ctx, s1, "once", async () => {
+      const posted = await ctx.post(s1, "Use your shell tool to run exactly this command: sleep 25. When it finishes, reply F-SLEEP-DONE.")
+      if (posted.status >= 400) throw new Error(`prompt refused: ${posted.status}`)
+      shell = await waitForShellRunning(ctx, s1, 90000)
+      const endsBefore = ctx.endCount(s1)
+      at = Date.now()
+      const sent = await ctx.command(s1, "vibe-usage", "", { delivery: "steer" })
+      if (sent.status >= 400) throw new Error(`steered command refused: ${sent.status}`)
+      await ctx.waitFor(() => ctx.endCount(s1) >= endsBefore + 2, { timeoutMs: 120000, intervalMs: 500, label: "the steered command and its turn" })
+    })
+    const answer = lastAssistantSince(await ctx.messagesOf(s1), at)
+    const text = answer ? textOf(answer) : ""
+    const steered = notesMatching(ctx.notes(), "turn.steered").slice(steeredBefore)
+    const matched = EXPECTED_COMMAND_OUTPUT["vibe-usage"].test(text)
+    const evidence =
+      `shell ${String(shell.name)} running at the steer; turn.steered=${steered.length} (${steered.map((entry) => entry.at).join(",")}); ` +
+      `command output=${matched}, prose=${COMMAND_PROSE.test(text)}, "${text.replace(/\n/g, " ").slice(0, 160)}"`
+    run.f = { steered: steered.length, matched, text }
+    if (steered.length === 0) return { status: "FAIL", evidence }
+    if (!matched) return { status: "FAIL", evidence }
+    return { status: "PASS", evidence }
+  })
+
+  // a-steer: the same steer with an ordinary message still works.
+  await check(ctx, "a-steer", async () => {
+    const steeredBefore = notesMatching(ctx.notes(), "turn.steered").length
+    let shell
+    await withAsks(ctx, s1, "once", async () => {
+      const m1 = await ctx.post(s1, "Use your shell tool to run exactly this command: sleep 20. When it finishes, reply A-SLEEP-DONE.")
+      if (m1.status >= 400) throw new Error(`prompt refused: ${m1.status}`)
+      shell = await waitForShellRunning(ctx, s1, 90000)
+      const endsBefore = ctx.endCount(s1)
+      const m2 = await ctx.post(s1, "Stop what you are doing. Reply with exactly STEER-R-OK and nothing else.")
+      if (m2.status >= 400) throw new Error(`steer refused: ${m2.status}`)
+      await ctx.waitFor(() => ctx.endCount(s1) >= endsBefore + 2, { timeoutMs: 120000, intervalMs: 500, label: "the message steer and its follow-up" })
+    })
+    const messages = await ctx.messagesOf(s1)
+    const steered = notesMatching(ctx.notes(), "turn.steered").slice(steeredBefore)
+    const answered = assistants(messages).some((message) => textOf(message).includes("STEER-R-OK"))
+    const evidence = `shell ${String(shell.name)} running at the steer; turn.steered=${steered.length}; answered=${answered}`
+    run.a = { steered: steered.length, answered }
+    if (steered.length === 0 || !answered) return { status: "FAIL", evidence }
+    return { status: "PASS", evidence }
+  })
+
+  // An ordinary follow-up on the idle session still starts and settles its own turn.
+  await check(ctx, "follow-up", async () => {
+    const result = await turn(ctx, s1, "Reply with exactly FOLLOW-UP-OK and nothing else.", { timeoutMs: 120000 })
+    const answered = assistants(result.messages).some((message) => textOf(message).includes("FOLLOW-UP-OK"))
+    const evidence = `follow-up answered=${answered}; finish=${lastAssistantSince(result.messages, 0)?.finish ?? "?"}`
+    run.followUp = { answered }
+    if (!answered) return { status: "FAIL", evidence }
+    return { status: "PASS", evidence }
+  })
+
+  // p: a plain prompt whose shell command fails must still end its turn and answer.
+  await check(ctx, "p-failing-tool", async () => {
+    const endsBefore = ctx.endCount(s1)
+    let toolAt
+    let endedAt
+    let settled
+    let ended = false
+    await withAsks(ctx, s1, "once", async () => {
+      const posted = await ctx.post(
+        s1,
+        "Use your shell tool to run exactly this command: ls /definitely/missing/dir. When it fails, reply with exactly P-TOOL-OK and nothing else.",
+      )
+      if (posted.status >= 400) throw new Error(`prompt refused: ${posted.status}`)
+      try {
+        settled = await ctx.waitFor(
+          async () => {
+            const messages = await ctx.messagesOf(s1)
+            const parts = assistants(messages)
+              .flatMap((message) => toolsOf(message))
+              .filter((part) => String(part.name ?? "").includes("shell") && part.state?.status !== "running" && part.state?.status !== "pending")
+            return parts.length > 0 ? parts[parts.length - 1] : undefined
+          },
+          { timeoutMs: 120000, intervalMs: 700, label: "the failing shell tool to settle" },
+        )
+      } catch {
+        return
+      }
+      toolAt = Date.now()
+      try {
+        endedAt = await ctx.waitFor(async () => (ctx.endCount(s1) > endsBefore ? Date.now() : undefined), {
+          timeoutMs: 120000,
+          intervalMs: 500,
+          label: "the turn to end after the failing tool",
+        })
+        ended = true
+      } catch {
+        ended = false
+      }
+    })
+    const messages = await ctx.messagesOf(s1)
+    const answered = assistants(messages).some((message) => textOf(message).includes("P-TOOL-OK"))
+    const secondsAfterTool = toolAt === undefined || endedAt === undefined ? undefined : Math.round((endedAt - toolAt) / 100) / 10
+    const state = settled?.state
+    const evidence =
+      `shell command="${String(state?.input?.command ?? state?.input ?? "?")}" settled=${settled?.state?.status ?? "none"}; ` +
+      `turn ended after the tool=${ended}${secondsAfterTool === undefined ? "" : ` in ${secondsAfterTool}s`}; ` +
+      `tool error="${String(state?.error ?? state?.output ?? state?.metadata?.output ?? "").replace(/\n/g, " ").slice(0, 160)}"; P-TOOL-OK answered=${answered}`
+    run.p = { settled: settled?.state?.status ?? null, ended, secondsAfterTool, answered, state }
+    if (settled === undefined) return { status: "NOT-RUN", evidence: `the model ran no shell tool; ${evidence}` }
+    if (!ended) return { status: "FAIL", evidence: `the turn did not end after the failing tool; ${evidence}` }
+    if (secondsAfterTool !== undefined && secondsAfterTool > 120) return { status: "FAIL", evidence }
+    if (!answered) return { status: "FAIL", evidence }
     return { status: "PASS", evidence }
   })
 }
