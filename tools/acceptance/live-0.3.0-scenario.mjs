@@ -1444,10 +1444,22 @@ const interrupt = (ctx, sessionID) =>
 /**
  * A restart is a crash from the plugin's point of view. The next request resolves the runtime
  * lazily, reloads the catalogue and is re-posted once if it arrived before that (`sessionTurn`).
+ * The note index is taken before the kill, so the wait can only see the new generation's own
+ * `runtime.resolved`; a baseline taken after the server is healthy misses a note emitted during
+ * boot, which is what made an earlier attempt time out at 180 s.
  */
 async function restartServer(ctx) {
+  const notesBefore = ctx.noteIndex()
   await ctx.restart()
   await ctx.sleep(500)
+  try {
+    await ctx.waitFor(
+      () => ctx.notesSince(notesBefore).some((entry) => /runtime\.(resolved|placeholder)/.test(entry.note)),
+      { timeoutMs: 120000, intervalMs: 500, label: "the restarted generation's runtime note" },
+    )
+  } catch (error) {
+    ctx.whisper(`warning: ${String(error?.message ?? error)}; the next turn's no-route retry covers it`)
+  }
 }
 
 /**
@@ -1461,7 +1473,6 @@ async function sessionTurn(ctx, sessionID, text, options = {}) {
   const maxTurnMs = options.maxTurnMs ?? 180000
   const maxAttempts = options.maxAttempts ?? 3
   const needle = options.needle
-  const noteBefore = ctx.noteIndex()
   let noRouteRetries = 0
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     let at = Date.now()
@@ -1483,16 +1494,14 @@ async function sessionTurn(ctx, sessionID, text, options = {}) {
       const idle = messages.find((message) => message?.type === "idle" && message?.error !== undefined && (message.time?.created ?? 0) >= at)
       if (idle?.error?.type === "provider.no-route") {
         if (noRouteRetries >= 2) break
-        const ready =
-          ctx.notesSince(noteBefore).some((entry) => /runtime\.(resolved|placeholder)/.test(entry.note)) &&
-          providerUpdates(ctx.opencodeLog) >= 2
-        if (!ready) {
-          lastProgress = Date.now()
-          continue
-        }
+        // The route can be missing until the runtime has resolved and the catalogue has
+        // reloaded. `restartServer` already waits for that note, but a note that landed
+        // before this turn began is not evidence for this turn, so the retry is bounded
+        // by time instead of by a note index: wait, re-select the model, post once more.
         noRouteRetries += 1
+        await ctx.sleep(10000)
         await ctx.setModel(sessionID)
-        await ctx.sleep(1500)
+        await ctx.sleep(1000)
         at = Date.now()
         ends = ctx.endCount(sessionID)
         lastProgress = Date.now()
@@ -1535,15 +1544,28 @@ async function sessionTurn(ctx, sessionID, text, options = {}) {
 }
 
 /**
- * Stops a running turn through the session API a moment after it is posted, which is between
- * its durable marker and the runtime's own acceptance of it whenever that window can be hit.
- * The row and the journal are read after the turn ends, so the caller can report which path
- * the runtime took.
+ * Stops a running turn through the session API once the runtime has journalled its prompt but
+ * before the turn settles — the Escape shape. An interrupt before the runtime takes the prompt
+ * describes a different case, and `confirm` refuses that one on purpose: nothing proves the
+ * prompt arrived. Waiting for the journal puts the stop inside the window the fix is about,
+ * where the replay holds the prompt and only the count decides. The row and the journal are
+ * read after the turn ends, so the caller can report which path the runtime took.
  */
 async function abortWithMarker(ctx, sessionID, needle, endBefore) {
   const rowBefore = pluginRow(ctx, sessionID)
   const vibeSessionID = asText(rowBefore?.vibeSessionId)
-  await ctx.sleep(50)
+  let journalled = needle === undefined
+  if (needle !== undefined) {
+    try {
+      journalled = await ctx.waitFor(() => (journalHasText(vibeSessionID, needle) ? true : undefined), {
+        timeoutMs: 60000,
+        intervalMs: 100,
+        label: "the runtime journal to take the prompt",
+      })
+    } catch {
+      journalled = false
+    }
+  }
   const stopped = await interrupt(ctx, sessionID)
   await ctx.waitFor(() => ctx.endCount(sessionID) > endBefore, {
     timeoutMs: 90000,
@@ -1551,9 +1573,9 @@ async function abortWithMarker(ctx, sessionID, needle, endBefore) {
     label: "the aborted turn to end",
   })
   const row = pluginRow(ctx, sessionID)
-  const journalled = needle === undefined ? false : journalHasText(vibeSessionID, needle)
-  ctx.whisper(`abort: journalled=${journalled}, rowAfter=${JSON.stringify(row)}`)
-  return { journalled, stopped, row }
+  const stillJournalled = needle === undefined ? journalled : journalHasText(vibeSessionID, needle)
+  ctx.whisper(`abort: journalled=${stillJournalled}, rowAfter=${JSON.stringify(row)}`)
+  return { journalled: stillJournalled, stopped, row }
 }
 
 /**
@@ -1569,7 +1591,7 @@ async function crashWithMarker(ctx, sessionID, needle) {
     try {
       journalled = await ctx.waitFor(() => (journalHasText(vibeSessionID, needle) ? true : undefined), {
         timeoutMs: 30000,
-        intervalMs: 5,
+        intervalMs: 250,
         label: "the runtime journal to take the prompt",
       })
     } catch {
@@ -1663,7 +1685,7 @@ async function checkCommandThenAbort(ctx, run) {
       restarted: state.restarted,
       notice: state.notice,
       row: aborted.row,
-      extra: `; command output=${EXPECTED_COMMAND_OUTPUT["vibe-usage"].test(usage.text)}, command messages added=${String(commandAddedMessages)}`,
+      extra: `; journalled=${aborted.journalled}, command output=${EXPECTED_COMMAND_OUTPUT["vibe-usage"].test(usage.text)}, command messages added=${String(commandAddedMessages)}`,
     })
   })
 }
@@ -1853,9 +1875,13 @@ function logCommandOnly(text) {
 
 /**
  * s4: a plain `/log` with a second line must travel wrapped (91fd445) and be answered as chat.
- * The wrap is proven from the runtime's own journal entry, which holds the exact text sent, and
- * from the accepted message count; that evidence survives a slow model answer.
+ * The second line asks for a fixed token so the model needs no tool: asking what the directory
+ * is for made it run a shell command, Vibe asked approval in `ask` mode, and a phase that does
+ * not answer asks waited forever. The wrap is proven from the runtime's own journal entry,
+ * which holds the exact text sent, and from the accepted message count.
  */
+const CHAT_ANSWER = "S4-CHAT"
+
 async function checkMultiLineLog(ctx, run) {
   await check(ctx, "s4-multiline-log", async () => {
     const sessionID = await ctx.createSession("t9-recheck2-s4")
@@ -1865,35 +1891,39 @@ async function checkMultiLineLog(ctx, run) {
     const before = pluginRow(ctx, sessionID)
     const vibeSessionID = asText(before?.vibeSessionId)
     const at = Date.now()
-    const text = "/log\nexplain what this directory is for."
-    const sent = await sessionTurn(ctx, sessionID, text, { maxAttempts: 3, maxTurnMs: 240000 })
+    const ends = ctx.endCount(sessionID)
+    const secondLine = `reply exactly ${CHAT_ANSWER} and nothing else`
+    const text = `/log\n${secondLine}`
+    let sent
+    const asked = await withAsks(ctx, sessionID, "once", async () => {
+      sent = await sessionTurn(ctx, sessionID, text, { needle: CHAT_ANSWER, maxAttempts: 2, maxTurnMs: 240000 })
+    })
     let wrapped = false
     try {
       wrapped = await ctx.waitFor(
-        () =>
-          journalHasText(vibeSessionID, "explain what this directory is for") && journalHasText(vibeSessionID, "/log")
-            ? true
-            : undefined,
+        () => (journalHasText(vibeSessionID, secondLine) && journalHasText(vibeSessionID, "/log") ? true : undefined),
         { timeoutMs: 60000, intervalMs: 100, label: "the runtime journal to hold the second line" },
       )
     } catch {
       wrapped = false
     }
-    const ended = ctx.endCount(sessionID) > 0
+    const ended = ctx.endCount(sessionID) > ends
     const answer = lastAssistantSince(await ctx.messagesOf(sessionID), at)
     const answerText = answer ? textOf(answer) : ""
     const after = pluginRow(ctx, sessionID)
     const added = before === undefined || after === undefined ? undefined : after.messages - before.messages
     const bare = logCommandOnly(answerText)
-    Object.assign(run.s4, { before, after, added, bare, wrapped, answer: answerText, attempts: sent.attempts })
+    const replied = answerText.includes(CHAT_ANSWER)
+    Object.assign(run.s4, { before, after, added, bare, wrapped, replied, answer: answerText, attempts: sent?.attempts })
     const evidence =
-      `posted "/log\\nexplain what this directory is for.": status ${sent.sent.status}, finish=${answer?.finish ?? "?"}, ` +
-      `attempts=${sent.attempts}, the runtime journal holds the second line=${wrapped}, messages added=${String(added)}, ` +
-      `bare command output=${bare}, turn ended=${ended}, ` +
+      `posted "/log\\n${secondLine}": status ${sent?.sent.status ?? "?"}, finish=${answer?.finish ?? "?"}, ` +
+      `attempts=${sent?.attempts ?? "?"}, permissions answered=${asked.answered.length}, ` +
+      `the runtime journal holds the second line=${wrapped}, messages added=${String(added)}, ` +
+      `bare command output=${bare}, replied ${CHAT_ANSWER}=${replied}, turn ended=${ended}, ` +
       `"${answerText.replace(/\n/g, " ").slice(0, 220)}"`
     if (!wrapped) return { status: "FAIL", evidence: "the second line never reached the runtime journal" }
     if (added === undefined || added < 1) return { status: "FAIL", evidence: `the turn added no history message, so it travelled as a command; ${evidence}` }
-    if (bare) return { status: "FAIL", evidence }
+    if (!replied || bare) return { status: "FAIL", evidence }
     return { status: "PASS", evidence }
   })
 }
@@ -1933,11 +1963,11 @@ async function checkPlainUsage(ctx, run) {
 async function recheck2(ctx) {
   const run = {}
   ctx.attach("recheck2", run)
-  await checkMultiLineLog(ctx, run)
-  await checkPlainUsage(ctx, run)
   await checkCommandThenAbort(ctx, run)
   await checkCommandThenCrash(ctx, run)
   await checkAbortedCommand(ctx, run)
-  await checkCrashedCommand(ctx, run)
   await checkCommandsThenRestart(ctx, run)
+  await checkMultiLineLog(ctx, run)
+  await checkPlainUsage(ctx, run)
+  await checkCrashedCommand(ctx, run)
 }
