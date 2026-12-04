@@ -303,8 +303,8 @@ is a second entrypoint rather than a log line. The GUI has none: a GUI entrypoin
 `gui-experimental` bundle, so in the desktop app the placeholder model's reply is the notice.
 
 Status in 0.2.0: in a manual check against OpenCode 2.4.3 with an unresolvable `binary`, the placeholder model and its
-reply appeared and no toast did, in the TUI or the GUI. Until the cause is found (0.3.0), the placeholder model's
-reply is the only notice this design can rely on.
+reply appeared and no toast did, in the TUI or the GUI. Until the cause is found (a later release), the placeholder
+model's reply is the only notice this design can rely on.
 
 ## 4. Permissions
 

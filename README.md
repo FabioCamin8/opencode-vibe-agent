@@ -42,7 +42,7 @@ opencode plugin add opencode-vibe-agent
 ```
 
 The command installs the package from npm and adds it to your global OpenCode configuration. To pin a release, name it:
-`opencode plugin add opencode-vibe-agent@0.2.0`.
+`opencode plugin add opencode-vibe-agent@0.3.0`.
 
 To edit the configuration by hand instead, add the package to OpenCode's plugin list. Put it in
 `~/.config/opencode/opencode.json` for every project, or in `opencode.json` at the root of one project:
@@ -68,7 +68,7 @@ To stay on one release, pin the version in the specifier — OpenCode installs e
 
 ```json
 {
-  "plugins": ["opencode-vibe-agent@0.2.0"]
+  "plugins": ["opencode-vibe-agent@0.3.0"]
 }
 ```
 
@@ -159,7 +159,7 @@ that fixes it. This works the same in the TUI and the desktop GUI.
 
 The package also exports a TUI entrypoint (`exports["./tui"]`, `src/tui.ts`) meant to show the same message as a
 startup toast. In OpenCode 2.4.3 that toast does not appear, in the TUI or the GUI, so do not rely on it. Making it
-appear is planned for 0.3.0 ([Planned for 0.3.0](#planned-for-030)).
+appear is planned ([Planned](#planned)).
 
 ### From source
 
@@ -441,9 +441,10 @@ commands take the plain names. Each one sends `/<name>` and whatever you typed a
 | `/vibe-reload` | Reloads Vibe's configuration, agent instructions and skills from disk. |
 | `/vibe-log` | Shows the path to the current session's log directory. |
 
-Vibe's other commands are not registered: `/proxy-setup`, `/leanstall`, `/unleanstall`, `/data-retention`, `/help` and
-`/retry` typed in a session reach Vibe as text and run there, as long as OpenCode has no command of that name.
-`/compact` runs OpenCode's own compaction, which needs a non-Vibe `agents.compaction.model`
+Vibe's other commands are not registered. `/proxy-setup`, `/leanstall`, `/unleanstall`, `/data-retention`, `/help` and
+`/retry` typed in a session stay ordinary prompt text and are answered as chat, because only the four above are sent
+unwrapped. A name OpenCode claims itself runs OpenCode's command instead: `/compact` is OpenCode's own compaction,
+which needs a non-Vibe `agents.compaction.model`
 ([Title and compaction need a non-Vibe model](#title-and-compaction-need-a-non-vibe-model)).
 
 The list is offered for every model in the location; with a non-Vibe model selected the text goes to that model
@@ -593,15 +594,26 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 
 ## Known limitations and planned work
 
-### Known limitations in 0.2.0
+### Known limitations in 0.3.0
 
-- **The first start with an empty cache takes 20–35 s before Vibe's models appear.** Discovery reads each model's
-  reasoning levels by switching Vibe to that model, 2–4 s each. A message sent in that window fails with "Model
-  unavailable"; send it again once the models are listed. Later starts use the cached list
+- **The first start with an empty cache runs one discovery pass before Vibe's models appear.** Discovery now reads
+  each model's reasoning levels from its own catalogue entry, so it no longer switches Vibe to every model; a runtime
+  that names no levels for a model still does, 2–4 s for that model. A message sent before the models are listed fails
+  with "Model unavailable"; send it again once they are. Later starts use the cached list
   ([Models and reasoning effort](#models-and-reasoning-effort)).
-- **A session's first message waits about 8–14 s for Vibe to start.** Every OpenCode session starts its own
-  `vibe-acp` process on its first message — a subagent child on a `vibe-agent` model included — and later messages
-  in the session reuse the process ([Parallel agents](#parallel-agents)).
+- **A session's first message waits for Vibe to start when no spare is ready.** `prestart` starts one `vibe-acp` and
+  completes its handshake at activation, and the first session whose directory matches adopts that process; the next
+  spare starts behind the adoption, so a later session adopts too once it is ready. A session in another directory — a
+  worktree session usually is — adopts nothing and spawns on its first message, as every session did in 0.2.0, and
+  later messages in a session reuse its process. The spare costs one idle process per OpenCode location
+  ([Options](#options), [Parallel agents](#parallel-agents)).
+- **A `/vibe-*` command runs only as a follow-up message on its own.** Sent as a session's first message, or delivered
+  together with another message, it is ordinary text and is answered as chat, and a command's prompt carries no
+  attachment ([Vibe commands](#vibe-commands)).
+- **Steering cancels the running turn.** A native Vibe tool running at that moment is interrupted and its side effects
+  stay, the answer being written is not continued, and the message starts a new turn in the same session. OpenCode's
+  default delivery for a message typed mid-turn is `steer`; a message set to `queue` waits for the turn
+  ([Sessions, reloads and recovery](#sessions-reloads-and-recovery)).
 - **A delegated `subagent` child runs in the background.** Its later result reaches the session as a wake, delivered
   after Vibe ends its current turn.
 - **Host MCP tools are capped at 60 s.** Vibe caps every tool call provided by an ACP *client* at 60 s, and this
@@ -646,14 +658,13 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 - **The context window is read from Vibe's catalogue, not from ACP.** A model missing from that file keeps OpenCode's
   200 000 default.
 
-### Planned for 0.3.0
+### Planned
 
-- Reading reasoning levels from Vibe's model catalogue instead of switching Vibe to each model, to shorten the first
-  start.
-- A Vibe process started in advance, so a new session or a subagent child does not wait for it on its first message.
 - `subagent_wait`: waiting for a child inside one tool call.
+- Delivering a message typed mid-turn into the running turn instead of cancelling it. It needs an upstream `vibe-acp`
+  method: the steer this version sends cancels the turn
+  ([Sessions, reloads and recovery](#sessions-reloads-and-recovery)).
 - Host tool calls that legitimately run longer than Vibe's fixed 60 s MCP cap.
-- Delivering a message typed during a bridged call into the running turn.
 - Per-session tool toggles, if Vibe adds a switch for them.
 - An OpenCode-native mode in which Vibe's own built-in tools are off.
 - A startup toast for a missing or outdated runtime, in the TUI and the GUI app. Until then the placeholder model's
