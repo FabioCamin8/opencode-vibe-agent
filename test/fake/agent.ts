@@ -23,10 +23,11 @@
 //                                     // what another process saved in the shared
 //                                     // configuration, reported to a session that
 //                                     // has not written that field itself
-//     "silent": true,                  // take a prompt without echoing it: Vibe echoes
-//                                      // every prompt as `user_message_chunk` before it
-//                                      // runs anything, and only a silent fake can model
-//                                      // the window where no acceptance evidence exists
+//     "silent": true,                  // take a prompt without echoing it: Vibe echoes a
+//                                      // prompt as `user_message_chunk` only to its VS Code
+//                                      // client, so for this plugin a silent fake is the
+//                                      // realistic one for the window where no acceptance
+//                                      // evidence exists yet
 //     "deafCancel": true,              // ignore `session/cancel` until the turn is
 //                                      // running, as Vibe does while no turn is active
 //                                      // (vibe/acp/session.py:40-43); the dropped cancel

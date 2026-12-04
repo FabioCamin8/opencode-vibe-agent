@@ -72,7 +72,8 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   user messages already delivered; `messages` = how many user messages the Vibe session has accepted, one per prompt).
   `inflight` is written **before** a prompt is sent, carrying the `messages` count it starts from, and is replaced by
   the new `seen` and `messages` as soon as Vibe's first notification that can only follow an accepted prompt arrives:
-  Vibe journals the user message and echoes it as a `user_message_chunk` before it runs anything, so a turn cut off
+  Vibe journals the user message before it runs anything (it echoes it as a `user_message_chunk` only to its VS Code
+  client), and its first update of the turn follows that journal entry, so a turn cut off
   mid-flight leaves a row that already says what was delivered. Only acceptance is recorded, never dispatch: the one
   error taken as "nothing ran" is a request JSON-RPC rejects before dispatch (`-32600`, `-32601`, `-32602`), whose
   marker is removed so those messages are sent again. Every other outcome leaves the marker, because the outcome is
@@ -177,7 +178,8 @@ the model reads the text render alone.
   before Vibe has taken the turn cannot cancel anything yet — the runtime ignores `session/cancel` while no turn is
   active (`vibe/acp/session.py:40-43`), so one sent early is dropped and leaves a turn that closes with nothing left to
   end it. The turn records that steer instead and sends the cancel on Vibe's first evidence that it is running it: the
-  first `session/update` of the turn, which a turn the runtime has not started never sends.
+  first `session/update` of the turn, which a turn the runtime has not started never sends. Vibe echoes the prompt only
+  to its own VS Code client (`vibe/acp/agent.py:965,1000`), so for this plugin that update is the model's first output.
 - `session.deleted`, dispose and child crash terminate the job; kill-on-close covers a plugin crash. No Vibe process the
   plugin did not start is ever signalled.
 
