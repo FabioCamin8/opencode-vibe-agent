@@ -1613,6 +1613,39 @@ describe("the wake ledger", () => {
     await h.dispose()
   })
 
+  test("a cancelled notification id leaves the pending set and never the row's committed ones", async () => {
+    const storage = new MemoryStorage()
+    const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] }, { hostTools: [], storage })
+    await h.ready()
+    const enqueued = (inboxID: string) => ({
+      sessionID: "session-1",
+      inboxID,
+      item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
+    })
+    h.sessions.inboxEvent("session.inbox.enqueued", enqueued("msg_pending"))
+    h.sessions.inboxEvent("session.inbox.enqueued", enqueued("msg_delivered"))
+    expect(h.sessions.wakeIdsFor("session-1", ["msg_pending", "msg_delivered"])).toEqual([
+      "msg_pending",
+      "msg_delivered",
+    ])
+    // One request carries the second id, so the row commits it.
+    await h.drive({ prompt: userPrompt(wakeBlock("delivered")), wakes: ["msg_delivered"] })
+    // The host cancels both messages. The one no request carried must not be published:
+    // its result was withdrawn, and the `context` hook reads the pending set alone.
+    h.sessions.inboxEvent("session.inbox.cancelled", { sessionID: "session-1", inboxID: "msg_pending" })
+    h.sessions.inboxEvent("session.inbox.cancelled", { sessionID: "session-1", inboxID: "msg_delivered" })
+    expect(h.sessions.wakeIdsFor("session-1", ["msg_pending", "msg_delivered"])).toEqual([])
+    // The committed id is the row's, not the pending set's, so the cancellation cannot
+    // take it back: the row the next turn writes still lists it, and the withdrawn id is
+    // in no row at all.
+    await h.drive({ prompt: conversation(wakeBlock("delivered"), "next") })
+    // SAFETY: the row is this plugin's own session record, written by the turn above.
+    const row = storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[]; pending?: string[] }
+    expect(row.wakes).toEqual(["msg_delivered"])
+    expect(row.pending ?? []).toEqual([])
+    await h.dispose()
+  })
+
   test("an enqueued notification that no request carried survives a reload", async () => {
     const storage = new MemoryStorage()
     const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { hostTools: [], storage })

@@ -24,6 +24,7 @@ import {
   commandText,
   DEFAULT_APPROVAL_MODE,
   decideHostTools,
+  INBOX_EVENTS,
   KIND_HEADER,
   PACKAGE_NAME,
   PLUGIN_ID,
@@ -337,11 +338,13 @@ export default Plugin.define({
           }),
         { providerID: PROVIDER_ID },
       )
-      // Both inbox events decide something for a running turn: an enqueue is a steer or a
-      // wake, and a delivery change can promote a queued message into a steer (§3.5).
+      // Every inbox event decides something for a running turn: an enqueue is a steer or a
+      // wake, a delivery change can promote a queued message into a steer, and a
+      // cancellation withdraws both a steer the turn recorded before Vibe started it and a
+      // notification id no request carried yet (§3.5, §3.9).
       yield* Effect.forkScoped(
         ctx.event
-          .subscribe({ types: ["session.inbox.enqueued", "session.inbox.delivery.changed"] })
+          .subscribe({ types: INBOX_EVENTS })
           .pipe(
             Stream.runForEach((event) =>
               Effect.promise(async () => {

@@ -13,6 +13,7 @@ import { Effect, Fiber } from "effect"
 import {
   AGENT_HEADER,
   DEFAULT_APPROVAL_MODE,
+  INBOX_EVENTS,
   KIND_HEADER,
   PROVIDER_ID,
   ROUTE_HEADER,
@@ -465,6 +466,21 @@ describe("the Vibe commands", () => {
       mcp.execute({ sessionID: "session-1", prompt: { text: "  login flow " }, delivery: "steer" }),
     )
     expect(submitted).toEqual([{ sessionID: "session-1", text: "/mcp login flow", delivery: "steer" }])
+  })
+})
+
+describe("the inbox subscription", () => {
+  test("a cancellation is listened to beside the enqueue and the delivery change", () => {
+    // The three events are everything the host says about the inbox: an enqueue is a
+    // steer or a wake, a delivery change promotes a queued message into a steer, and a
+    // cancellation withdraws a steer the turn had recorded before Vibe started it, or a
+    // wake id no request carried yet (§3.5, §3.9). Nothing else reports a withdrawal, so
+    // a subscription without it leaves the turn to cancel for a message that is gone.
+    expect([...INBOX_EVENTS]).toEqual([
+      "session.inbox.enqueued",
+      "session.inbox.delivery.changed",
+      "session.inbox.cancelled",
+    ])
   })
 })
 

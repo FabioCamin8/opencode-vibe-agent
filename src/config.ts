@@ -282,6 +282,19 @@ export function bridgeNote(skill?: string): string {
 export const WAKE_CHANNEL = "wakes"
 
 /**
+ * The host's inbox events this plugin listens to (ARCHITECTURE §3.5, §3.9). An enqueue
+ * carries the item, so it is where a `steer` delivery and a synthetic subagent
+ * notification arrive; a delivery change promotes a queued message into a steer; and a
+ * cancellation is the only word that a message a turn recorded, or a notification id no
+ * request carried yet, was taken back.
+ */
+export const INBOX_EVENTS = [
+  "session.inbox.enqueued",
+  "session.inbox.delivery.changed",
+  "session.inbox.cancelled",
+] as const
+
+/**
  * The two placeholder models a resolution failure registers (D8, ARCHITECTURE §3.1).
  * The ids are fixed strings so the sentence a user pastes into a support report is
  * greppable, and so `PLACEHOLDER_TEXT[id]` can be the whole lookup the language model

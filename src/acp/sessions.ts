@@ -308,10 +308,13 @@ interface Live {
   /** The background-notification ids this turn's prompt delivers (§3.9). */
   wakes?: readonly string[]
   /**
-   * Set when a steer arrived before Vibe had taken this turn: there was nothing to cancel
-   * yet, so the turn cancels on the first evidence that Vibe is running it (§3.5).
+   * The inbox ids of the steers this turn recorded because a steer arrived before Vibe
+   * had taken it: there was nothing to cancel yet, so the turn cancels on the first
+   * evidence that Vibe is running it (§3.5). An id the host cancels leaves the set, and a
+   * set that empties is the record gone: the turn fires nothing for a message nobody will
+   * send. Present only while it holds something.
    */
-  steer?: boolean
+  steer?: Set<string>
 }
 
 interface Entry {
@@ -2059,8 +2062,9 @@ export class Sessions {
     // A steer that arrived while this turn had nothing Vibe was running: this update is
     // the first evidence that it is running the turn, so the cancel lands now (§3.5). It
     // comes after `acknowledge`, which a closing turn would skip — and the acceptance this
-    // notification proves is exactly what makes the cancel safe to send.
-    if (live?.steer === true) this.steer(live)
+    // notification proves is exactly what makes the cancel safe to send. A steer the host
+    // cancelled in the meantime left the record, and an empty one fires nothing.
+    if (live?.steer !== undefined) this.steer(live)
     if (update.sessionUpdate === "usage_update") {
       const counts = countsFromUpdate(update)
       if (counts === undefined) return
@@ -2695,10 +2699,14 @@ export class Sessions {
    * notification is remembered per session until a request delivers it — only the
    * notification id is kept, never the child session, state or text. A user message the
    * host enqueued (or promoted) as a `steer` cancels the running turn so the request
-   * that follows carries it. Everything else changes nothing: a queued delivery, an item
+   * that follows carries it, and a cancellation takes back what the two events above
+   * recorded (`withdraw`). Everything else changes nothing: a queued delivery, an item
    * of another kind, the turn's own message, a session with no live turn.
    */
-  inboxEvent(type: "session.inbox.enqueued" | "session.inbox.delivery.changed", data: unknown): void {
+  inboxEvent(
+    type: "session.inbox.enqueued" | "session.inbox.cancelled" | "session.inbox.delivery.changed",
+    data: unknown,
+  ): void {
     const record = data as
       | {
           sessionID?: unknown
@@ -2709,6 +2717,10 @@ export class Sessions {
       | undefined
     if (typeof record?.sessionID !== "string" || typeof record.inboxID !== "string") return
     const { sessionID, inboxID } = record
+    if (type === "session.inbox.cancelled") {
+      this.withdraw(sessionID, inboxID)
+      return
+    }
     if (type === "session.inbox.enqueued" && record.item?.type === "synthetic") {
       // The wake ledger is the bridge's (§3.9): with it off nothing reads it, and a
       // synthetic item is a background result, never a steer.
@@ -2736,7 +2748,27 @@ export class Sessions {
     if (this.serving.get(sessionID)?.includes(inboxID) === true) return
     const live = this.entries.get(sessionID)?.live
     if (live === undefined) return
-    this.steer(live)
+    this.steer(live, inboxID)
+  }
+
+  /**
+   * The host cancelled an inbox message (ARCHITECTURE §3.5, §3.9). A notification id no
+   * request has carried yet leaves the pending set, so the `context` hook publishes
+   * nothing for a result the user withdrew; a committed id is not pending and the row that
+   * holds it is never touched here. A steer this turn recorded before Vibe took it leaves
+   * that record too, and a record that empties fires nothing: the turn it would have
+   * cancelled has no message left to replace it, so cancelling would end it for nothing. A
+   * steer that already sent its cancel is not undone — the turn is closing on it, and the
+   * message travels to Vibe in the request the host sends next.
+   */
+  private withdraw(sessionID: string, inboxID: string): void {
+    this.pendingWakes.get(sessionID)?.delete(inboxID)
+    const live = this.entries.get(sessionID)?.live
+    const recorded = live?.steer
+    if (live === undefined || recorded === undefined || !recorded.delete(inboxID)) return
+    if (recorded.size > 0) return
+    live.steer = undefined
+    this.note("turn.steer_withdrawn", { sessionID })
   }
 
   /**
@@ -2829,10 +2861,13 @@ export class Sessions {
    * A turn Vibe has not taken yet is not cancelled: the runtime ignores `session/cancel`
    * while no turn is active (`vibe/acp/session.py:40-43`), so the cancel would be dropped
    * and this turn would close with nothing left to end it — every later ask answered
-   * `cancelled`, every later steer swallowed. Such a turn records the steer instead, and
-   * `update` cancels on the first evidence that Vibe is running it.
+   * `cancelled`, every later steer swallowed. Such a turn records the steer's inbox id
+   * instead, and `update` cancels on the first evidence that Vibe is running it. The id is
+   * what a later cancellation removes: an update that proves nothing yet leaves the record
+   * as it was, and an id the host withdraws before the turn runs leaves no reason to
+   * cancel at all.
    */
-  private steer(live: Live): void {
+  private steer(live: Live, inboxID?: string): void {
     if (live.fenced.value || live.closing.value) return
     // A parked bridged call is answered by the continuation of the same request, which
     // carries the steer too (§4.6): cancelling here would discard the native result.
@@ -2841,13 +2876,20 @@ export class Sessions {
     )
     if (parked) return
     if (live.accepted !== true) {
-      live.steer = true
+      // Called from `update` with no id, that is a record already made: nothing new to add.
+      if (inboxID === undefined) return
+      const recorded = live.steer ?? new Set<string>()
+      recorded.add(inboxID)
+      live.steer = recorded
       return
     }
     const entry = this.entryOf(live)
     const client = entry?.child
     const vibeSessionId = entry?.vibeSessionId
     if (client === undefined || vibeSessionId === undefined) return
+    // The cancel answers every steer recorded so far, so no record is left behind for a
+    // cancellation to withdraw: one that arrives now describes a fired steer.
+    live.steer = undefined
     live.closing.value = true
     this.note("turn.steered", { sessionID: live.sessionID })
     // `cancel` never rejects and swallows its own transport failure, so the notice needs
