@@ -388,7 +388,7 @@ const IDENTITY =
   "terminal shortcuts do not apply, and Vibe's commands are the user's `/vibe-*` commands."
 const BRIDGE_TOOLS =
   "This block's tools and skills are OpenCode's: reach them through your mcp_opencode_host tools, and read a bridged " +
-  "tool's description first, which says when to prefer it to Vibe's own and what the call takes."
+  "tool's description before its first call."
 const BRIDGE_SKILL =
   "Load a listed skill with mcp_opencode_host.skill; read vibe-agent-host-tools before delegating, asking, or " +
   "tracking todos."

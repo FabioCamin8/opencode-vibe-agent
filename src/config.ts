@@ -288,7 +288,7 @@ export function bridgeNote(skill?: string): string {
   const prefix = `mcp_${BRIDGE_SERVER.replaceAll(/[^A-Za-z0-9_]/g, "_")}`
   const head =
     `This block's tools and skills are OpenCode's: reach them through your ${prefix} tools, and read a bridged ` +
-    "tool's description first, which says when to prefer it to Vibe's own and what the call takes."
+    "tool's description before its first call."
   if (skill === undefined) return head
   return `${head} Load a listed skill with ${prefix}.skill; read ${skill} before delegating, asking, or tracking todos.`
 }

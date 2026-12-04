@@ -131,8 +131,8 @@ its `<opencode-system>` block with a short note on where the model runs: Mistral
 reads the replies and answers the approval asks, and where titles, compaction and slash commands are OpenCode's.
 Vibe's terminal shortcuts do not apply, and its four commands reach it only as the user's `/vibe-*` commands. With the
 bridge on, the note adds that the tools and skills that block names are OpenCode's, reached through these
-`mcp_opencode_host` tools; that a bridged tool's description says when to prefer it to Vibe's own and what the call
-takes, so it is read before the first call; and the bundled skill is named when this activation registered it.
+`mcp_opencode_host` tools; that a bridged tool's description is read before its first call, since a tool Vibe also has
+natively says there when to prefer it; and the bundled skill is named when this activation registered it.
 A request that passes no `subagent` leaves the session with no delegation tool at all, which is said once as
 `tools.no-delegation`. A policy `ask` is not a usable way to approve a bridged tool: the ask is raised while the host
 executes a call the plugin already parked, so it lands on a step whose stream has ended, and the parked MCP call has
