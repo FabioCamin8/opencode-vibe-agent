@@ -60,12 +60,13 @@ function parseModel(spec) {
   const variant = variantParts.length > 0 ? variantParts.join("#") : undefined
   const slash = withProvider.indexOf("/")
   if (slash < 1 || slash === withProvider.length - 1) throw new ModelBudgetRefused(`"${spec}" is not provider/model[#variant]`)
-  return {
+  const model = {
     providerID: withProvider.slice(0, slash),
     id: withProvider.slice(slash + 1),
     key: withProvider,
-    ...(variant === undefined ? {} : { variant }),
   }
+  if (variant !== undefined) model.variant = variant
+  return model
 }
 
 function modelRef(model) {
@@ -159,12 +160,13 @@ function makeApi(port, password) {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
-      const response = await fetch(base + route, {
+      const request = {
         method,
         headers: { authorization: auth, "content-type": "application/json" },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         signal: controller.signal,
-      })
+      }
+      if (body !== undefined) request.body = JSON.stringify(body)
+      const response = await fetch(base + route, request)
       const text = await response.text()
       let json
       try {
@@ -348,34 +350,30 @@ async function main() {
           // approval surface, so every shell ask is published instead of denied.
           { action: "shell", resource: "*", effect: "ask" },
         ]
-  writeJson(configFile, {
+  const pluginOptions = {
+    binary: vibeAcp,
+    bridgeBinary: WIN(process.execPath),
+    prestart: args.prestart === "on",
+  }
+  if (hostTools !== undefined) pluginOptions.hostTools = hostTools
+  const buildAgent = { model: modelRef(sessionModel) }
+  // OMO's shape: the agent's own provider options, merged over the model settings.
+  if (args.agentMode !== undefined) buildAgent.options = { mode: args.agentMode }
+  const config = {
     model: modelRef(sessionModel),
-    plugins: [
-      {
-        package: WIN(tapDir),
-        options: {
-          binary: vibeAcp,
-          bridgeBinary: WIN(process.execPath),
-          prestart: args.prestart === "on",
-          ...(hostTools === undefined ? {} : { hostTools }),
-        },
-      },
-    ],
+    plugins: [{ package: WIN(tapDir), options: pluginOptions }],
     agents: {
       general: { model: modelRef(childModel) },
       title: { model: modelRef(utilityModel) },
       compaction: { model: modelRef(utilityModel) },
       summary: { model: modelRef(utilityModel) },
-      build: {
-        model: modelRef(sessionModel),
-        // OMO's shape: the agent's own provider options, merged over the model settings.
-        ...(args.agentMode === undefined ? {} : { options: { mode: args.agentMode } }),
-      },
+      build: buildAgent,
       plan: { model: modelRef(utilityModel) },
       explore: { model: modelRef(utilityModel) },
     },
-    ...(permissions.length === 0 ? {} : { permissions }),
-  })
+  }
+  if (permissions.length > 0) config.permissions = permissions
+  writeJson(configFile, config)
 
   const operatorAuth = path.join(operatorHome, ".local", "share", "opencode", "auth.json")
   const runAuth = path.join(xdg, "data", "opencode", "auth.json")
@@ -434,11 +432,9 @@ async function main() {
     server.pid = proc.pid
     return proc
   }
-  let killed = false
   const killServer = async () => {
     if (server.pid === undefined) return
     const pid = server.pid
-    killed = true
     taskkill(pid)
     for (let i = 0; i < 60; i += 1) {
       if (!processTable().some((row) => row.pid === pid)) break
@@ -511,6 +507,9 @@ async function main() {
     }
   }, 250)
 
+  // The API's page cursor: a bare string, or an object wrapping one. Decoded here because
+  // everything below this line is the host's JSON, not a type this rig controls.
+  const asText = (value) => (Object.prototype.toString.call(value) === "[object String]" ? value : undefined)
   const fetchAllMessages = async (sessionID) => {
     const all = []
     let cursor
@@ -522,8 +521,8 @@ async function main() {
       all.push(...data)
       const next = res.json?.cursor?.next
       if (next === null || next === undefined) break
-      cursor = typeof next === "string" ? next : next?.cursor ?? next?.value
-      if (typeof cursor !== "string") break
+      cursor = asText(next) ?? asText(next?.cursor) ?? asText(next?.value)
+      if (cursor === undefined) break
     }
     return all
   }
@@ -570,28 +569,32 @@ async function main() {
     return id
   }
   const setModel = async (sessionID, model = sessionModel) => {
-    const result = await api("POST", `/session/${sessionID}/model`, {
-      model: { providerID: model.providerID, id: model.id, ...(model.variant ? { variant: model.variant } : {}) },
-    })
+    const selection = { providerID: model.providerID, id: model.id }
+    if (model.variant) selection.variant = model.variant
+    const result = await api("POST", `/session/${sessionID}/model`, { model: selection })
     return result
   }
   const post = async (sessionID, text, options = {}) => {
-    const body = { text, ...(options.delivery ? { delivery: options.delivery } : {}), ...(options.files ? { files: options.files } : {}) }
+    const body = { text }
+    if (options.delivery) body.delivery = options.delivery
+    if (options.files) body.files = options.files
     const sent = await api("POST", `/session/${sessionID}/prompt`, body, options.timeoutMs ?? 60000)
     return { status: sent.status, json: sent.json, id: sent.json?.data?.id }
   }
   const command = async (sessionID, name, text = "", options = {}) => {
-    const body = { name, text, ...(options.delivery ? { delivery: options.delivery } : {}), ...(options.files ? { files: options.files } : {}) }
+    const body = { name, text }
+    if (options.delivery) body.delivery = options.delivery
+    if (options.files) body.files = options.files
     const sent = await api("POST", `/session/${sessionID}/command`, body, options.timeoutMs ?? 60000)
     return { status: sent.status, json: sent.json }
   }
   const pendingPermissions = async (sessionID) =>
     (await api("GET", `/session/${sessionID}/permission`, undefined, 20000)).json?.data ?? []
-  const replyPermission = async (sessionID, requestID, decision, message) =>
-    api("POST", `/session/${sessionID}/permission/${requestID}/reply`, {
-      decision,
-      ...(message === undefined ? {} : { message }),
-    })
+  const replyPermission = async (sessionID, requestID, decision, message) => {
+    const body = { decision }
+    if (message !== undefined) body.message = message
+    return api("POST", `/session/${sessionID}/permission/${requestID}/reply`, body)
+  }
   const noteIndex = () => notes.length
   const notesSince = (index) => notes.slice(index)
   const endCount = (sessionID) => notes.filter((entry) => entry.note.startsWith("turn.ended ") && entry.note.includes(`"sessionID":"${sessionID}"`)).length
@@ -696,7 +699,9 @@ async function main() {
   }
   const observations = { run: WIN(runDir), phase: args.phase, startedAt: now(), checks: [], notes: [] }
   const record = (id, status, evidence, detail) => {
-    observations.checks.push({ id, status, evidence, ...(detail === undefined ? {} : { detail }) })
+    const check = { id, status, evidence }
+    if (detail !== undefined) check.detail = detail
+    observations.checks.push(check)
     whisper(`CHECK ${id} ${status}: ${evidence}`)
   }
   const attach = (key, value) => {
@@ -780,7 +785,7 @@ async function main() {
     })
     whisper("server healthy")
     const scenario = await import(new URL(`file:///${WIN(scenarioFile)}`).href)
-    if (typeof scenario.default !== "function") throw new Error("the scenario module has no default export")
+    if (!(scenario.default instanceof Function)) throw new Error("the scenario module has no default export")
     await scenario.default(ctx)
   } catch (error) {
     failure = error

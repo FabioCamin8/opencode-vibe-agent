@@ -13,7 +13,6 @@ import fs from "node:fs"
 
 const sorted = (messages) => [...messages].sort((a, b) => (a?.time?.created ?? 0) - (b?.time?.created ?? 0))
 const assistants = (messages) => sorted(messages).filter((message) => message?.type === "assistant")
-const isNoRoute = (message) => message?.type === "idle" && message?.error?.type === "provider.no-route"
 const isAssistant = (message) => message?.type === "assistant"
 const textOf = (message) =>
   (message?.content ?? [])
@@ -21,9 +20,11 @@ const textOf = (message) =>
     .map((part) => part.text)
     .join("\n")
 const toolsOf = (message) => (message?.content ?? []).filter((part) => part?.type === "tool")
+// Tool output parts are the host's JSON: a text entry, or a structured one worth printing.
+const asText = (value) => (Object.prototype.toString.call(value) === "[object String]" ? value : undefined)
 const toolText = (part) =>
   (part?.state?.content ?? [])
-    .map((entry) => (typeof entry?.text === "string" ? entry.text : JSON.stringify(entry)))
+    .map((entry) => asText(entry?.text) ?? JSON.stringify(entry))
     .join("\n")
 
 function providerUpdates(opencodeLog) {
@@ -130,9 +131,6 @@ async function commandTurn(ctx, sessionID, name, text, options = {}) {
   })
   return { sent, messages: await ctx.messagesOf(sessionID) }
 }
-
-const newAssistantIds = (messages, known) =>
-  assistants(messages).filter((message) => !known.has(message.id))
 
 const waitForAssistantText = (ctx, sessionID, needle, timeoutMs = 240000) =>
   ctx.waitFor(
@@ -259,7 +257,7 @@ async function probe(ctx) {
     pendingSeen,
     replyStatus,
     ended,
-    autoAnswerType: typeof auto,
+    autoAnswerType: auto === undefined ? "undefined" : "object",
     autoAnswerKeys: auto === undefined ? "undefined" : Object.keys(auto),
     autoAnswered: auto?.answered,
     elapsedMs: Date.now() - began,
@@ -559,7 +557,7 @@ async function main(ctx) {
   ctx.whisper(`primary session ${s1}`)
 
   const notesAtActivation = ctx.noteIndex()
-  const first = await firstTurn(ctx, s1, "Reply with exactly READY-1 and nothing else.")
+  await firstTurn(ctx, s1, "Reply with exactly READY-1 and nothing else.")
   const notes = ctx.notes()
   const activationNotes = notes.slice(notesAtActivation).map((entry) => entry.note)
   const warmed = notesMatching(notes, "child.warmed")
@@ -685,7 +683,7 @@ async function main(ctx) {
     const firstToken = assistants(messages)
       .filter((message) => (message.time?.created ?? 0) >= (m1.json?.data?.time?.created ?? 0) && (message.time?.created ?? 0) < (m2.json?.data?.time?.created ?? Infinity))
       .map((message) => message.time?.firstToken)
-      .filter((value) => typeof value === "number")
+      .filter((value) => Number.isFinite(value))
     const steeredAt = steered.length > 0 ? Date.parse(steered[0].at) : undefined
     const afterFirstUpdate = steeredAt !== undefined && firstToken.length > 0 ? steeredAt >= firstToken[0] : undefined
     const evidence =
@@ -814,7 +812,6 @@ async function main(ctx) {
 
   // i + r1 + j + l: delegation to a vibe-agent child, park and continuation, usage across the park.
   await check(ctx, "i-vibe-child", async () => {
-    const known = new Set(assistants(await ctx.messagesOf(s1)).map((message) => message.id))
     const endsBefore = ctx.endCount(s1)
     const parkedBefore = notesMatching(ctx.notes(), "park.injected").length
     const promptText =
@@ -823,7 +820,7 @@ async function main(ctx) {
       "Do not wait for it. End your turn with VIBE-PARENT-DONE."
     const sent = await ctx.post(s1, promptText)
     if (sent.status >= 400) throw new Error(`prompt refused: ${sent.status}`)
-    const parked = await withAsks(ctx, s1, "once", () => ctx.waitNote((note) => note.startsWith("park.injected"), 180000, 0))
+    await withAsks(ctx, s1, "once", () => ctx.waitNote((note) => note.startsWith("park.injected"), 180000, 0))
     const child = await ctx.waitFor(
       async () => {
         const sessions = (await ctx.get("/session")) ?? []
