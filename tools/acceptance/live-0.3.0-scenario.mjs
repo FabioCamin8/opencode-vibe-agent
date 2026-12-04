@@ -14,6 +14,9 @@
 //   recheck3   the b245ca0 re-check: a crash after a command with a third message on the same
 //              session, the same crash without the command, and a follow-up + mid-turn steer
 //              smoke
+//   cancel     the d152e41 re-check: a queued message cancelled behind a running turn, an
+//              early steer withdrawn before Vibe's first output, a steer cancelled after it
+//              fired, and the lineage revert the change must not have disturbed
 //
 // Every verdict is recorded through ctx.record and the raw evidence is left in the run
 // directory; nothing here asserts a pass it did not observe. A failed check is recorded and
@@ -81,6 +84,7 @@ export default async function (ctx) {
   if (ctx.phase === "recheck-p") return recheckP(ctx)
   if (ctx.phase === "recheck2") return recheck2(ctx)
   if (ctx.phase === "recheck3") return recheck3(ctx)
+  if (ctx.phase === "cancel") return cancelPhase(ctx)
   throw new Error(`unknown phase ${ctx.phase}`)
 }
 
@@ -2211,4 +2215,380 @@ async function recheck3(ctx) {
   await checkCrashThenThird(ctx, run)
   await checkCrashThenThirdNoCommand(ctx, run)
   await checkSmokeFollowupAndSteer(ctx, run)
+}
+
+// ---------------------------------------------------------------------------------- cancel
+
+/**
+ * The host's inbox cancel: `DELETE /session/:id/inbox/:inboxID`, the route the client's
+ * `session.inbox.cancel` operation sends. A 204 is the only answer that says the message
+ * was taken back.
+ */
+const cancelInbox = (ctx, sessionID, inboxID) =>
+  ctx.api("DELETE", `/session/${sessionID}/inbox/${inboxID}`, undefined, 20000)
+
+/** The texts of a session's user messages, as the host's message API shows them. */
+function userTexts(messages) {
+  const texts = []
+  for (const message of sorted(messages)) {
+    if (message?.type === "user") texts.push(String(message?.text ?? ""))
+  }
+  return texts
+}
+
+/** One session's own notes with a prefix, so a note from another session is not counted. */
+const sessionNotes = (ctx, sessionID, prefix) =>
+  notesMatching(ctx.notes(), prefix).filter((entry) => entry.note.includes(`"sessionID":"${sessionID}"`))
+
+/**
+ * c1: a message queued behind a running turn and cancelled before that turn ends. The
+ * turn must answer in full, nothing may steer it, the cancelled text must reach neither
+ * the host's history nor Vibe's journal, and no turn may run for it.
+ */
+async function checkQueuedCancel(ctx, run) {
+  await check(ctx, "c1-queued-cancel", async () => {
+    const sessionID = await ctx.createSession("t9-cancel-c1")
+    run.c1 = { sessionID }
+    // Pin the model before the first prompt: a cold host that has not had a model selected
+    // yet routes the prompt to its own default, which is outside the rig's model budget.
+    await ctx.setModel(sessionID)
+    // The phase's first request also resolves the runtime; `firstTurn` posts before it
+    // waits for activation and the catalogue, which is the rig's cold-start path.
+    await withAsks(ctx, sessionID, "once", async () => {
+      await firstTurn(ctx, sessionID, "hello")
+    })
+
+    const endsBefore = ctx.endCount(sessionID)
+    const long = "Use your shell tool to run exactly this command: sleep 20. When it finishes, reply C1-LONG."
+    const queuedText = "reply with exactly C1-QUEUED and nothing else"
+    let queued
+    let cancelled
+    const gated = await withAsks(ctx, sessionID, "once", async () => {
+      const posted = await ctx.post(sessionID, long)
+      if (posted.status >= 400) throw new Error(`prompt refused: ${posted.status} ${JSON.stringify(posted.json).slice(0, 300)}`)
+      await waitForShellRunning(ctx, sessionID)
+      queued = await ctx.post(sessionID, queuedText, { delivery: "queue" })
+      if (queued.status >= 400) throw new Error(`queued prompt refused: ${queued.status} ${JSON.stringify(queued.json).slice(0, 300)}`)
+      cancelled = await cancelInbox(ctx, sessionID, queued.id)
+      // The answering loop stays up until the turn ends: a tool Vibe announces before it
+      // asks for its own approval can publish that ask after the cancel above, and an
+      // unanswered ask leaves the turn — and this check — hanging.
+      await ctx.waitFor(() => ctx.endCount(sessionID) > endsBefore, {
+        timeoutMs: 300000,
+        intervalMs: 700,
+        label: "the long turn to end after the cancel",
+      })
+    })
+    await ctx.sleep(5000)
+    const messages = await ctx.messagesOf(sessionID)
+    const answered = assistants(messages).some((message) => textOf(message).includes("C1-LONG"))
+    const steered = sessionNotes(ctx, sessionID, "turn.steered").length
+    const turns = ctx.endCount(sessionID) - endsBefore
+    const queuedInHistory = userTexts(messages).some((text) => text.includes("C1-QUEUED"))
+    const row = pluginRow(ctx, sessionID)
+    const journalledQueued = journalHasText(row?.vibeSessionId, "C1-QUEUED")
+    const journalledLong = journalHasText(row?.vibeSessionId, "C1-LONG")
+    const transcript = transcriptRefusals(messages)
+    Object.assign(run.c1, {
+      queuedStatus: queued.status,
+      cancelStatus: cancelled.status,
+      answered,
+      steered,
+      turns,
+      queuedInHistory,
+      journalledQueued,
+      journalledLong,
+      refusals: transcript,
+    })
+    const evidence =
+      `queued status ${queued.status}, cancel status ${cancelled.status}; ask ` +
+      `${gated.answered.map((entry) => `${entry.action}:${JSON.stringify(entry.resources)}`).join(",")}; ` +
+      `C1-LONG answered=${answered}; turn.steered=${steered}; turns after the cancel=${turns}; ` +
+      `C1-QUEUED in history=${queuedInHistory}; C1-QUEUED in Vibe's journal=${journalledQueued} ` +
+      `(control C1-LONG journalled=${journalledLong}); plugin refusals=${transcript.refusals.length}`
+    if (cancelled.status !== 204) return { status: "FAIL", evidence: `the inbox cancel answered ${cancelled.status}; ${evidence}` }
+    if (!answered) return { status: "FAIL", evidence: `the long turn did not answer C1-LONG; ${evidence}` }
+    if (steered > 0) return { status: "FAIL", evidence: `the cancelled queue message steered the turn; ${evidence}` }
+    if (turns !== 1) return { status: "FAIL", evidence: `${turns} turns ran where the long turn alone was expected; ${evidence}` }
+    if (queuedInHistory) return { status: "FAIL", evidence: `the cancelled message stayed in the host's history; ${evidence}` }
+    if (journalledLong && journalledQueued) {
+      return { status: "FAIL", evidence: `the cancelled message reached Vibe's journal; ${evidence}` }
+    }
+    if (transcript.refusals.length > 0) return { status: "FAIL", evidence: `${transcript.refusals.join(" ; ")}; ${evidence}` }
+    return { status: "PASS", evidence }
+  })
+}
+
+/**
+ * c2: a steer recorded while Vibe had not yet started the running turn, cancelled before
+ * Vibe's first output. The steer is withdrawn (turn.steer_withdrawn), no cancel reaches
+ * Vibe, and the turn answers in full. The window is anchored on the turn's own
+ * `session.reused` note: it is emitted after the live turn exists and before the prompt
+ * leaves, so the steer is recorded and Vibe's first output is still a prompt round-trip
+ * away. A first output that beats the cancel makes the check NOT-RUN, not a failure.
+ */
+async function checkEarlySteerWithdrawn(ctx, run) {
+  await check(ctx, "c2-early-steer-withdrawn", async () => {
+    const sessionID = await ctx.createSession("t9-cancel-c2")
+    run.c2 = { sessionID }
+    await ctx.setModel(sessionID)
+    await withAsks(ctx, sessionID, "once", async () => {
+      await sessionTurn(ctx, sessionID, "hello")
+    })
+
+    const notesBefore = ctx.noteIndex()
+    const endsBefore = ctx.endCount(sessionID)
+    const timing = {}
+    await withAsks(ctx, sessionID, "once", async () => {
+      const m1 = "Think carefully and at length before you answer anything. Then reply with exactly C2-LONG and nothing else."
+      const posted = await ctx.post(sessionID, m1)
+      if (posted.status >= 400) throw new Error(`prompt refused: ${posted.status} ${JSON.stringify(posted.json).slice(0, 300)}`)
+      timing.m1Posted = Date.now()
+      await ctx.waitNote(
+        (note) => note.startsWith("session.reused") && note.includes(`"sessionID":"${sessionID}"`),
+        120000,
+        notesBefore,
+      )
+      timing.reusedNoted = Date.now()
+      const steer = await ctx.post(
+        sessionID,
+        "Disregard the previous instruction. Reply with exactly C2-STEERED and nothing else.",
+        { delivery: "steer" },
+      )
+      if (steer.status >= 400) throw new Error(`steer refused: ${steer.status} ${JSON.stringify(steer.json).slice(0, 300)}`)
+      timing.steerPosted = Date.now()
+      run.c2.steer = { status: steer.status, id: steer.id }
+      const cancelled = await cancelInbox(ctx, sessionID, steer.id)
+      timing.cancelSent = Date.now()
+      run.c2.cancelStatus = cancelled.status
+      // Answered for the whole turn, for the same reason as c1: a tool the model calls
+      // while thinking publishes an ask that must be answered for the turn to end.
+      await ctx.waitFor(() => ctx.endCount(sessionID) > endsBefore, {
+        timeoutMs: 300000,
+        intervalMs: 700,
+        label: "M1's turn to end",
+      })
+    })
+    await ctx.sleep(5000)
+    const messages = await ctx.messagesOf(sessionID)
+    const answered = assistants(messages).some((message) => textOf(message).includes("C2-LONG"))
+    const steered = sessionNotes(ctx, sessionID, "turn.steered").length
+    const withdrawn = sessionNotes(ctx, sessionID, "turn.steer_withdrawn").length
+    const turns = ctx.endCount(sessionID) - endsBefore
+    const steerInHistory = userTexts(messages).some((text) => text.includes("C2-STEERED"))
+    const steerAnswered = assistants(messages).some((message) => textOf(message).includes("C2-STEERED"))
+    const transcript = transcriptRefusals(messages)
+    Object.assign(run.c2, {
+      timing,
+      answered,
+      steered,
+      withdrawn,
+      turns,
+      steerInHistory,
+      steerAnswered,
+      refusals: transcript,
+    })
+    const evidence =
+      `steer posted ${timing.steerPosted - timing.m1Posted} ms after M1 and ` +
+      `${timing.steerPosted - timing.reusedNoted} ms after the session.reused note, cancelled ` +
+      `${timing.cancelSent - timing.steerPosted} ms later (status ${run.c2.cancelStatus}); ` +
+      `turn.steer_withdrawn=${withdrawn}, turn.steered=${steered}; C2-LONG answered=${answered}; ` +
+      `turns=${turns}; C2-STEERED in history=${steerInHistory}, answered=${steerAnswered}; ` +
+      `plugin refusals=${transcript.refusals.length}`
+    if (steered > 0) {
+      return {
+        status: "NOT-RUN",
+        evidence: `Vibe's first output preceded the cancel, so the steer fired before it could be withdrawn; ${evidence}`,
+      }
+    }
+    if (run.c2.cancelStatus !== 204) return { status: "FAIL", evidence: `the inbox cancel answered ${run.c2.cancelStatus}; ${evidence}` }
+    if (withdrawn === 0) return { status: "FAIL", evidence: `no turn.steer_withdrawn note and no turn.steered; ${evidence}` }
+    if (!answered) return { status: "FAIL", evidence: `the withdrawn steer still cost the turn its answer; ${evidence}` }
+    if (turns !== 1) return { status: "FAIL", evidence: `${turns} turns ran where M1's alone was expected; ${evidence}` }
+    if (steerAnswered) return { status: "FAIL", evidence: `the cancelled steer was still answered; ${evidence}` }
+    if (transcript.refusals.length > 0) return { status: "FAIL", evidence: `${transcript.refusals.join(" ; ")}; ${evidence}` }
+    return { status: "PASS", evidence }
+  })
+}
+
+/**
+ * c3: a steer that fires on a turn running a tool, cancelled after it fired. The steer is
+ * not taken back: exactly one turn.steered, no turn.steer_withdrawn, the running turn
+ * ends as a stop with partial output, and the session still answers a follow-up. Whether
+ * the host had already delivered the steer message as its own follow-up is evidence, not
+ * a pass condition: a 204 cancel can still arrive after that request was built, so the
+ * follow-up count says which happened.
+ */
+async function checkLateSteer(ctx, run) {
+  await check(ctx, "c3-late-steer", async () => {
+    const sessionID = await ctx.createSession("t9-cancel-c3")
+    run.c3 = { sessionID }
+    await ctx.setModel(sessionID)
+    await withAsks(ctx, sessionID, "once", async () => {
+      await sessionTurn(ctx, sessionID, "hello")
+    })
+
+    const notesBefore = ctx.noteIndex()
+    const endsBefore = ctx.endCount(sessionID)
+    const long = "Use your shell tool to run exactly this command: sleep 30. When it finishes, reply C3-LONG."
+    let longId
+    let steer
+    let cancelled
+    let followUps
+    await withAsks(ctx, sessionID, "once", async () => {
+      const posted = await ctx.post(sessionID, long)
+      if (posted.status >= 400) throw new Error(`prompt refused: ${posted.status} ${JSON.stringify(posted.json).slice(0, 300)}`)
+      longId = posted.id
+      await waitForShellRunning(ctx, sessionID)
+      steer = await ctx.post(
+        sessionID,
+        "Cancel and reply with exactly C3-STEERED and nothing else.",
+        { delivery: "steer" },
+      )
+      if (steer.status >= 400) throw new Error(`steer refused: ${steer.status} ${JSON.stringify(steer.json).slice(0, 300)}`)
+      await ctx.waitNote(
+        (note) => note.startsWith("turn.steered") && note.includes(`"sessionID":"${sessionID}"`),
+        120000,
+        notesBefore,
+      )
+      cancelled = await cancelInbox(ctx, sessionID, steer.id)
+      // The host may still have delivered the steer message as its own follow-up turn, and
+      // that turn may itself call a tool whose ask must be answered. Settle first: no more
+      // turn ends for a quiet spell, with the answering loop up throughout. A probe posted
+      // while a follow-up still runs steers it and misreads its own interruption.
+      let lastCount = -1
+      let stableSince = 0
+      await ctx.waitFor(
+        () => {
+          const count = ctx.endCount(sessionID)
+          if (count !== lastCount) {
+            lastCount = count
+            stableSince = Date.now()
+          }
+          return Date.now() - stableSince >= 5000 ? true : undefined
+        },
+        { timeoutMs: 180000, intervalMs: 1000, label: "the session to settle after the steer" },
+      )
+      followUps = ctx.endCount(sessionID) - endsBefore - 1
+    })
+    await noPending(ctx, sessionID, 60000)
+    await noPending(ctx, sessionID, 60000)
+    const messages = await ctx.messagesOf(sessionID)
+    const longUser = sorted(messages).find((message) => message?.id === longId)
+    const longTurn = turnAssistants(messages, longUser).filter((message) => !textOf(message).includes("C3-STEERED"))
+    const interrupted = longTurn[longTurn.length - 1]
+    const interruptedFinish = interrupted?.finish
+    const erroredSleep = toolsOf(interrupted ?? {}).some((part) => isShellPart(part) && part.state?.status === "error")
+    const completedLong = longTurn.some((message) => textOf(message).includes("C3-LONG"))
+    const steerAnswered = assistants(messages).some((message) => textOf(message).includes("C3-STEERED"))
+    await withAsks(ctx, sessionID, "once", async () => {
+      await sessionTurn(ctx, sessionID, "reply with exactly C3-NEXT and nothing else", { needle: "C3-NEXT" })
+    })
+    // A turn end sessionTurn saw need not carry the answer; the answer is what the check names.
+    await waitForAssistantText(ctx, sessionID, "C3-NEXT", 120000)
+    const after = await ctx.messagesOf(sessionID)
+    const steered = sessionNotes(ctx, sessionID, "turn.steered").length
+    const withdrawn = sessionNotes(ctx, sessionID, "turn.steer_withdrawn").length
+    const nextAnswered = assistants(after).some((message) => textOf(message).includes("C3-NEXT"))
+    const transcript = transcriptRefusals(after)
+    Object.assign(run.c3, {
+      steerStatus: steer.status,
+      cancelStatus: cancelled.status,
+      followUps,
+      interruptedFinish,
+      erroredSleep,
+      completedLong,
+      steered,
+      withdrawn,
+      steerAnswered,
+      nextAnswered,
+      refusals: transcript,
+    })
+    const evidence =
+      `steer status ${steer.status}, cancel status ${cancelled.status}; ` +
+      `turn.steered=${steered}, turn.steer_withdrawn=${withdrawn}; the interrupted turn finish=` +
+      `"${interruptedFinish}", its sleep tool errored=${erroredSleep}, C3-LONG answered=${completedLong}; ` +
+      `follow-up turns for the steer message=${followUps} (C3-STEERED answered=${steerAnswered}); ` +
+      `C3-NEXT answered=${nextAnswered}; plugin refusals=${transcript.refusals.length}`
+    if (steered !== 1) return { status: "FAIL", evidence: `expected exactly one turn.steered; ${evidence}` }
+    if (withdrawn > 0) return { status: "FAIL", evidence: `the fired steer was taken back; ${evidence}` }
+    if (interruptedFinish !== "stop") {
+      return { status: "FAIL", evidence: `the steered turn ended as "${interruptedFinish}" not stop; ${evidence}` }
+    }
+    if (!erroredSleep) return { status: "FAIL", evidence: `the running tool did not end errored; ${evidence}` }
+    if (completedLong) return { status: "FAIL", evidence: `the steered turn answered in full; ${evidence}` }
+    if (!nextAnswered) return { status: "FAIL", evidence: `the session was not usable after the steer; ${evidence}` }
+    if (transcript.refusals.length > 0) return { status: "FAIL", evidence: `${transcript.refusals.join(" ; ")}; ${evidence}` }
+    return { status: "PASS", evidence }
+  })
+}
+
+/**
+ * c4: the revert regression. Reverting the last user message of a two-turn session must
+ * still restart the Vibe session on lineage with the notice, and the next message must
+ * answer on the restarted session.
+ */
+async function checkRevertLineage(ctx, run) {
+  await check(ctx, "c4-revert-lineage", async () => {
+    const sessionID = await ctx.createSession("t9-cancel-c4")
+    run.c4 = { sessionID }
+    await ctx.setModel(sessionID)
+    let ends = ctx.endCount(sessionID)
+    await withAsks(ctx, sessionID, "once", async () => {
+      await sessionTurn(ctx, sessionID, "Reply with exactly C4-ONE and nothing else.", { needle: "C4-ONE" })
+    })
+    await settled(ctx, sessionID, ends, "the C4-ONE turn to end")
+    ends = ctx.endCount(sessionID)
+    await withAsks(ctx, sessionID, "once", async () => {
+      await sessionTurn(ctx, sessionID, "Reply with exactly C4-TWO and nothing else.", { needle: "C4-TWO" })
+    })
+    await settled(ctx, sessionID, ends, "the C4-TWO turn to end")
+
+    const messages = await ctx.messagesOf(sessionID)
+    const users = sorted(messages).filter((message) => message?.type === "user")
+    const target = users[users.length - 1]
+    const staged = await ctx.api("POST", `/session/${sessionID}/revert/stage`, { messageID: target.id, files: false })
+    const before = ctx.noteIndex()
+    let result
+    await withAsks(ctx, sessionID, "once", async () => {
+      result = await turn(ctx, sessionID, "Reply with exactly C4-OK and nothing else.", { timeoutMs: 300000 })
+    })
+    const notesAfter = ctx.notes().slice(before)
+    const restarted = notesAfter.filter((entry) => entry.note.startsWith("session.restarted") && entry.note.includes(sessionID))
+    const created = notesAfter.filter((entry) => entry.note.startsWith("session.created") && entry.note.includes(sessionID))
+    const notice = assistants(result.messages).some(
+      (message) => textOf(message).includes("<opencode-notice>") && textOf(message).includes("The Vibe session was restarted"),
+    )
+    const answered = assistants(result.messages).some((message) => textOf(message).includes("C4-OK"))
+    Object.assign(run.c4, {
+      target: target.id,
+      stageStatus: staged.status,
+      restarted: restarted.map((entry) => entry.note),
+      created: created.map((entry) => entry.note),
+      notice,
+      answered,
+    })
+    const evidence =
+      `reverted ${target.id} (stage status ${staged.status}); session.restarted=${JSON.stringify(restarted.map((entry) => entry.note))}; ` +
+      `session.created=${JSON.stringify(created.map((entry) => entry.note))}; notice visible=${notice}; answered=${answered}`
+    if (restarted.length === 0) return { status: "FAIL", evidence }
+    if (!/reason":"lineage"/.test(restarted[0].note)) return { status: "FAIL", evidence }
+    if (!notice) return { status: "FAIL", evidence: "the restart notice did not appear" }
+    if (!answered) return { status: "FAIL", evidence }
+    return { status: "PASS", evidence }
+  })
+}
+
+/**
+ * The d152e41 re-check, on one server lifetime: a queued message cancelled behind a
+ * running turn, a steer withdrawn before Vibe's first output, a steer cancelled after
+ * it fired, and the lineage revert the change must not have disturbed.
+ */
+async function cancelPhase(ctx) {
+  const run = {}
+  ctx.attach("cancel", run)
+  await checkQueuedCancel(ctx, run)
+  await checkEarlySteerWithdrawn(ctx, run)
+  await checkLateSteer(ctx, run)
+  await checkRevertLineage(ctx, run)
 }
