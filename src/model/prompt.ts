@@ -232,6 +232,19 @@ const COMMAND_NAMES: ReadonlySet<string> = new Set(VIBE_COMMANDS.map((command) =
 /** One line holding `/<name>`, then whatever arguments follow it. */
 const COMMAND_LINE = /^\/(\S+)(?:\s[\s\S]*)?$/
 
+/** The label `textOf` renders for one attachment part; the user typed none of it. */
+const ATTACHMENT_LABEL = /^\[attachment: [^\]\n]*\]$/
+
+/**
+ * The lines a rendered `<user>` block holds: the message's own text, and a label for each
+ * attachment it carried. Absent for anything that is not one of those blocks.
+ */
+function blockLines(rendered: string): ReadonlyArray<string> | undefined {
+  const lines = rendered.split("\n")
+  if (lines[0] !== "<user>" || lines[lines.length - 1] !== "</user>") return undefined
+  return lines.slice(1, -1)
+}
+
 /**
  * The command line a lone user block opens with, when Vibe will run it (ARCHITECTURE §3.2).
  *
@@ -242,18 +255,22 @@ const COMMAND_LINE = /^\/(\S+)(?:\s[\s\S]*)?$/
  * bare command line instead.
  *
  * Everything else that block rendered to goes with its wrapper. An `[attachment: …]` label
- * is not an argument any command handler reads, and a second line is neither: a command
- * that took them would be answered with the render rather than the command. Two or more
- * messages delivered together stay wrapped, because that prompt opens with the first of
- * them and no single line is the whole prompt.
+ * is not an argument any command handler reads, and a second line of text is neither: a
+ * command that took it would be answered with the first line alone and the rest of what
+ * the user typed dropped. Two or more messages delivered together stay wrapped, because
+ * that prompt opens with the first of them and no single line is the whole prompt.
  */
 export function commandPrompt(users: ReadonlyArray<string>): string | undefined {
   if (users.length !== 1) return undefined
-  // A rendered block is `<user>`, the message's own first line, then the rest of it.
-  const line = users[0]?.split("\n")[1]?.trim()
-  if (line === undefined) return undefined
-  const name = COMMAND_LINE.exec(line)?.[1]?.toLowerCase()
-  return name !== undefined && COMMAND_NAMES.has(name) ? line : undefined
+  const [line, ...extra] = blockLines(users[0] ?? "") ?? []
+  const command = line?.trim()
+  if (command === undefined) return undefined
+  const name = COMMAND_LINE.exec(command)?.[1]?.toLowerCase()
+  if (name === undefined || !COMMAND_NAMES.has(name)) return undefined
+  // Only what the render added may follow the command: an attachment label is not an
+  // argument a handler reads, and a blank line carries nothing to lose. Anything the user
+  // typed below it would be dropped with the wrapper, so that block stays chat.
+  return extra.every((rest) => rest.trim().length === 0 || ATTACHMENT_LABEL.test(rest.trim())) ? command : undefined
 }
 
 /**

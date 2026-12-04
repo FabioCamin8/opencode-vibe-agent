@@ -33,6 +33,11 @@ describe("a follow-up that is one of Vibe's commands", () => {
     [["/reload"], "/reload"],
     // The message's own padding is not part of the command: Vibe strips it either way.
     [["  /log  "], "/log"],
+    // A label the render added is not something the user typed: it goes with the wrapper,
+    // and the command line is all that travels.
+    [["/mcp status\n[attachment: text/markdown]"], "/mcp status"],
+    // Nor is a blank line below it: nothing on it is lost with the wrapper.
+    [["/log\n"], "/log"],
   ])("%p is sent as %p", (texts, sent) => {
     expect(followUp(delivered(users(...texts)))).toBe(sent)
   })
@@ -65,6 +70,9 @@ describe("a follow-up that is not a command Vibe runs", () => {
     ["hello\n/usage", ["hello\n/usage"], "<user>\nhello\n/usage\n</user>"],
     // Two messages delivered together are one prompt, so no single line opens it.
     ["/usage then hello", ["/usage", "hello"], "<user>\n/usage\n</user>\n<user>\nhello\n</user>"],
+    // A second line the user typed is not an argument any command handler reads, so
+    // sending the command alone would answer the first line and drop the rest.
+    ["/log\nexplain this", ["/log\nexplain this"], "<user>\n/log\nexplain this\n</user>"],
   ])("%s stays inside the render it belongs to", (_why, texts, wrapped) => {
     expect(followUp(delivered(users(...texts)))).toBe(wrapped)
   })
