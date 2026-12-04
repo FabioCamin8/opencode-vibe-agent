@@ -492,6 +492,9 @@ describe("delivery accounting", () => {
     // Once the resend is admitted, its first update is the evidence that Vibe is running a
     // turn this side can end, and the steer lands there.
     await waitFor(() => (steered() === 1 ? true : undefined), 3_000)
+    // The steer is noted before its cancel reaches the fake's log, so the second cancel is
+    // waited for rather than read in the same instant.
+    await waitFor(() => (h.entries("cancel").length === 2 ? true : undefined), 3_000)
     expect(h.entries("cancel")).toHaveLength(2)
     h.open("turn-may-end")
     const result = await second
