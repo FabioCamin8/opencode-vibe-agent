@@ -66,6 +66,7 @@ const ALLOWED_MODELS = {
       // Leg C: a direct-API provider with no agent runtime in between, in fallback order.
       // Nexus Auto is the owner's cross-provider child for the 0.3.0 live run (Task 9).
       ["opencode/fireworks-ai/auto", new Set(["high"])],
+      ["fireworks-ai/auto", new Set(["high"])],
       ["openrouter/baidu/ernie-5.5-flash-preview:free", new Set([ANY_VARIANT])],
       ["opencode/deepseek-v4.1-flash-free", new Set([ANY_VARIANT])],
       ["opencode/mimo-v2.6-flash-free", new Set([ANY_VARIANT])],
