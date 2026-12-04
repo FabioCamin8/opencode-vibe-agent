@@ -7,6 +7,7 @@
 //   recheck    the 03eab99 re-check: the four commands on an idle session, a command as a
 //              steer, an attachment on a command, a failing tool call in a plain turn, and
 //              the two steering shapes as a smoke
+//   recheck-p  only the failing-tool turn
 //
 // Every verdict is recorded through ctx.record and the raw evidence is left in the run
 // directory; nothing here asserts a pass it did not observe. A failed check is recorded and
@@ -69,6 +70,7 @@ export default async function (ctx) {
   if (ctx.phase === "lineage") return lineage(ctx)
   if (ctx.phase === "bridge-off") return bridgeOff(ctx)
   if (ctx.phase === "recheck") return recheck(ctx)
+  if (ctx.phase === "recheck-p") return recheckP(ctx)
   throw new Error(`unknown phase ${ctx.phase}`)
 }
 
@@ -153,14 +155,19 @@ const waitForShellRunning = (ctx, sessionID, timeoutMs = 90000) =>
       const latest = assistants(sorted(messages)).slice(-2)
       for (const message of latest) {
         for (const part of toolsOf(message)) {
-          const name = String(part.name ?? "")
-          if ((name === "shell" || name.endsWith("shell") || name === "bash") && part.state?.status === "running") return part
+          if (isShellPart(part) && part.state?.status === "running") return part
         }
       }
       return undefined
     },
     { timeoutMs, intervalMs: 700, label: "a running shell tool" },
   )
+
+/** A shell tool part, whatever this OpenCode calls it (`shell`, `bash`, …). */
+const isShellPart = (part) => {
+  const name = String(part.name ?? "")
+  return name === "shell" || name.endsWith("shell") || name === "bash"
+}
 
 /** The latest turn's assistant messages, as pairs of (parked, continuation) when a park split one. */
 function turnAssistants(messages, userMessage) {
@@ -1284,57 +1291,89 @@ async function recheck(ctx) {
   })
 
   // p: a plain prompt whose shell command fails must still end its turn and answer.
+  await checkFailingTool(ctx, s1, run)
+}
+
+/**
+ * The open question from the previous live run: a plain prompt asks for a shell command that
+ * fails, and the turn must still end and answer. Nothing steers it.
+ */
+async function checkFailingTool(ctx, sessionID, run) {
   await check(ctx, "p-failing-tool", async () => {
-    const endsBefore = ctx.endCount(s1)
-    let toolAt
-    let endedAt
+    const endsBefore = ctx.endCount(sessionID)
     let settled
     let ended = false
-    await withAsks(ctx, s1, "once", async () => {
+    let completedAt
+    let endedAt
+    let postedAt
+    await withAsks(ctx, sessionID, "once", async () => {
       const posted = await ctx.post(
-        s1,
+        sessionID,
         "Use your shell tool to run exactly this command: ls /definitely/missing/dir. When it fails, reply with exactly P-TOOL-OK and nothing else.",
       )
       if (posted.status >= 400) throw new Error(`prompt refused: ${posted.status}`)
+      postedAt = posted.json?.data?.time?.created ?? Date.now()
       try {
         settled = await ctx.waitFor(
           async () => {
-            const messages = await ctx.messagesOf(s1)
+            const messages = await ctx.messagesOf(sessionID)
             const parts = assistants(messages)
               .flatMap((message) => toolsOf(message))
-              .filter((part) => String(part.name ?? "").includes("shell") && part.state?.status !== "running" && part.state?.status !== "pending")
+              // Only this prompt's tool calls: a steered check above can leave its own
+              // interrupted shell part in the same session.
+              .filter(
+                (part) =>
+                  isShellPart(part) &&
+                  part.state?.status !== "running" &&
+                  part.state?.status !== "pending" &&
+                  (part.time?.created ?? 0) >= postedAt,
+              )
             return parts.length > 0 ? parts[parts.length - 1] : undefined
           },
-          { timeoutMs: 120000, intervalMs: 700, label: "the failing shell tool to settle" },
+          { timeoutMs: 120000, intervalMs: 500, label: "the failing shell tool to settle" },
         )
       } catch {
         return
       }
-      toolAt = Date.now()
+      completedAt = settled.time?.completed
       try {
-        endedAt = await ctx.waitFor(async () => (ctx.endCount(s1) > endsBefore ? Date.now() : undefined), {
-          timeoutMs: 120000,
-          intervalMs: 500,
-          label: "the turn to end after the failing tool",
-        })
+        await ctx.waitFor(() => ctx.endCount(sessionID) > endsBefore, { timeoutMs: 120000, intervalMs: 400, label: "the turn to end after the failing tool" })
         ended = true
       } catch {
         ended = false
       }
+      const endNote = ctx
+        .notes()
+        .filter((entry) => entry.note.startsWith("turn.ended ") && entry.note.includes(`"sessionID":"${sessionID}"`))
+        .slice(-1)[0]
+      endedAt = endNote === undefined ? undefined : Date.parse(endNote.at)
     })
-    const messages = await ctx.messagesOf(s1)
+    const messages = await ctx.messagesOf(sessionID)
     const answered = assistants(messages).some((message) => textOf(message).includes("P-TOOL-OK"))
-    const secondsAfterTool = toolAt === undefined || endedAt === undefined ? undefined : Math.round((endedAt - toolAt) / 100) / 10
+    const secondsAfterTool =
+      completedAt === undefined || endedAt === undefined ? undefined : Math.round((endedAt - completedAt) / 100) / 10
     const state = settled?.state
     const evidence =
-      `shell command="${String(state?.input?.command ?? state?.input ?? "?")}" settled=${settled?.state?.status ?? "none"}; ` +
-      `turn ended after the tool=${ended}${secondsAfterTool === undefined ? "" : ` in ${secondsAfterTool}s`}; ` +
-      `tool error="${String(state?.error ?? state?.output ?? state?.metadata?.output ?? "").replace(/\n/g, " ").slice(0, 160)}"; P-TOOL-OK answered=${answered}`
-    run.p = { settled: settled?.state?.status ?? null, ended, secondsAfterTool, answered, state }
+      `shell ${String(settled?.name ?? "?")} state=${state?.status ?? "none"} command="${String(state?.input?.command ?? "?")}"; ` +
+      `output="${toolText(settled).replace(/\n/g, " ").slice(0, 160)}"; ` +
+      `tool completed at ${completedAt ?? "?"}, turn.ended at ${endedAt === undefined ? "none" : new Date(endedAt).toISOString()}` +
+      `${secondsAfterTool === undefined ? "" : ` (${secondsAfterTool}s after the tool)`}; P-TOOL-OK answered=${answered}`
+    run.p = { state: state?.status ?? null, postedAt, completedAt, endedAt, secondsAfterTool, answered, output: toolText(settled) }
     if (settled === undefined) return { status: "NOT-RUN", evidence: `the model ran no shell tool; ${evidence}` }
     if (!ended) return { status: "FAIL", evidence: `the turn did not end after the failing tool; ${evidence}` }
     if (secondsAfterTool !== undefined && secondsAfterTool > 120) return { status: "FAIL", evidence }
     if (!answered) return { status: "FAIL", evidence }
     return { status: "PASS", evidence }
   })
+}
+
+/** Just the failing-tool turn, so a fix to its detector can be proven without the rest. */
+async function recheckP(ctx) {
+  const run = {}
+  ctx.attach("recheck", run)
+  const s1 = await ctx.createSession("t9-recheck-p")
+  run.session = s1
+  await ctx.setModel(s1)
+  await firstTurn(ctx, s1, "Reply with exactly READY-R and nothing else.")
+  await checkFailingTool(ctx, s1, run)
 }
