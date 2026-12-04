@@ -451,12 +451,17 @@ The list is offered for every model in the location; with a non-Vibe model selec
 unchanged. Whether a command steers or queues is OpenCode's own delivery setting for the message: a steered command
 cancels the running turn, a queued one waits its turn.
 
+Typing a name from the table as the whole of a message has the same effect as its `vibe-` command: `/usage` sends the
+text `/vibe-usage` sends, and Vibe runs it. What reaches Vibe is decided by the text of the message alone, not by which
+command produced it.
+
 Vibe runs a command only when the prompt opens with it, so a command sent on its own after the first message reaches
 Vibe as `/name` and its arguments, without the wrapper every other message is rendered into. That prompt carries
-nothing else: Vibe's commands take no attachments, so a file or an image sent with one is not passed on. A session's
-first message carries the plugin's system seed in front of it, so a command sent there reaches Vibe as plain text —
-send anything else first, then the command. A command delivered together with another message keeps that message's
-wrapper and is answered as chat.
+nothing else: Vibe's commands take no attachments, so a file or an image sent with one is not passed on, and a command
+with further lines of text below it is answered as chat rather than from its first line alone. A session's first
+message carries the plugin's system seed in front of it, so a command sent there reaches Vibe as plain text — send
+anything else first, then the command. A command delivered together with another message keeps that message's wrapper
+and is answered as chat.
 
 ## Parallel agents
 
@@ -596,20 +601,20 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 
 ### Known limitations in 0.3.0
 
-- **The first start with an empty cache runs one discovery pass before Vibe's models appear.** Discovery now reads
-  each model's reasoning levels from its own catalogue entry, so it no longer switches Vibe to every model; a runtime
-  that names no levels for a model still does, 2–4 s for that model. A message sent before the models are listed fails
-  with "Model unavailable"; send it again once they are. Later starts use the cached list
+- **The first start with an empty cache runs one discovery pass before Vibe's models appear.** Each model's reasoning
+  levels come from its own catalogue entry, so discovery does not switch Vibe to every model; a runtime that names no
+  levels for a model still does, 2–4 s for that model. A message sent before the models are listed fails with "Model
+  unavailable"; send it again once they are. Later starts use the cached list
   ([Models and reasoning effort](#models-and-reasoning-effort)).
 - **A session's first message waits for Vibe to start when no spare is ready.** `prestart` starts one `vibe-acp` and
   completes its handshake at activation, and the first session whose directory matches adopts that process; the next
   spare starts behind the adoption, so a later session adopts too once it is ready. A session in another directory — a
-  worktree session usually is — adopts nothing and spawns on its first message, as every session did in 0.2.0, and
-  later messages in a session reuse its process. The spare costs one idle process per OpenCode location
+  worktree session usually is — adopts nothing and spawns on its first message, and later messages in a session reuse
+  its process. The spare costs one idle process per OpenCode location
   ([Options](#options), [Parallel agents](#parallel-agents)).
-- **A `/vibe-*` command runs only as a follow-up message on its own.** Sent as a session's first message, or delivered
-  together with another message, it is ordinary text and is answered as chat, and a command's prompt carries no
-  attachment ([Vibe commands](#vibe-commands)).
+- **A `vibe-*` command runs only as a follow-up message that is nothing but the command.** Sent as a session's first
+  message, with further lines of text below it, or delivered together with another message, it is ordinary text and is
+  answered as chat, and a command's prompt carries no attachment ([Vibe commands](#vibe-commands)).
 - **Steering cancels the running turn.** A native Vibe tool running at that moment is interrupted and its side effects
   stay, the answer being written is not continued, and the message starts a new turn in the same session. OpenCode's
   default delivery for a message typed mid-turn is `steer`; a message set to `queue` waits for the turn

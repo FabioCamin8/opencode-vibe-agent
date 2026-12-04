@@ -68,10 +68,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Known limitations
 
-- A `/vibe-*` command is executed only as a follow-up message on its own. Vibe runs a command when the prompt opens
-  with it, so a command sent as a session's first message — whose prompt carries the plugin's system seed — or
-  delivered together with another message keeps the wrapper and is answered as chat. A command's prompt carries no
-  attachment either: `[attachment: …]` is not an argument, and a file or an image sent with one is not passed on.
+- A `vibe-*` command is executed only as a follow-up message that is nothing but the command. Vibe runs a command when
+  the prompt opens with it, so a command sent as a session's first message — whose prompt carries the plugin's system
+  seed — or delivered together with another message keeps the wrapper and is answered as chat, and so does a command
+  with further lines of text below it. A command's prompt carries no attachment either: `[attachment: …]` is not an
+  argument, and a file or an image sent with one is not passed on.
 - Steering cancels the turn it interrupts. A native Vibe tool running at that moment is interrupted and its side
   effects stay, the answer being written is not continued, and the message starts a new turn in the same session.
   OpenCode's default delivery for a message typed mid-turn is `steer`; `queue` waits for the turn to end.

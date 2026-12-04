@@ -69,7 +69,8 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   policy, no trust-store handling. The environment is inherited minus `MISTRAL_API_KEY`; Vibe still selects the
   credential itself (it may load its own home `.env`), and §5 checks what it selected.
 - Plugin storage keeps `opencodeSessionId → {vibeSessionId, seen, messages, inflight}` (`seen` = the count and hash of
-  user messages already delivered; `messages` = how many user messages the Vibe session has accepted, one per prompt).
+  user messages already delivered; `messages` = how many user messages the Vibe session has accepted, one per prompt
+  that became one — a command prompt leaves it where it was, §3.2).
   `inflight` is written **before** a prompt is sent, carrying the `messages` count it starts from, and is replaced by
   the new `seen` and `messages` as soon as Vibe's first notification that can only follow an accepted prompt arrives:
   Vibe journals the user message before it runs anything (it echoes it as a `user_message_chunk` only to its VS Code
@@ -82,8 +83,10 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   A row that still carries `inflight` is never resumed on trust. The saved session is reopened with `session/load` and
   the marker is settled against that replay, which proves delivery only when the replay ends with exactly the payload
   the marker describes **and** holds one user message more than the marker started from — the count is what tells a
-  repeated message apart from the request that never arrived. Then the counts catch up and the turn continues on that
-  session with only the messages it adds. A replay that does not prove it keeps the safe refusal with an explanation,
+  repeated message apart from the request that never arrived. A command prompt's marker is proven by that count alone:
+  the runtime answers a command from its own handler and journals no user message for it, so the replay holds exactly
+  what the marker started from (§3.2). Then the counts catch up and the turn continues on that session with only the
+  messages it adds. A replay that does not prove it keeps the safe refusal with an explanation,
   because a compacted or trimmed replay lacks what would show the arrival, absence is not proof of non-delivery, and a
   row written before the count was kept cannot be settled at all. Nothing is resent and no marker is cleared without
   that evidence, and a recovery that cannot be recorded refuses the request instead of running on a count storage never
@@ -145,11 +148,17 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   resolves the name against its own registry, lowercasing it first (vibe/acp/commands/controller.py:123-135). A rendered
   `<user>` block never passes that test, so `followUp` unwraps it when the block's first content line is `/name` or
   `/name <args>` and the name is one of the four the plugin registers. What the block rendered besides that line — an
-  `[attachment: <media type>]` label, a second line — goes with the wrapper: no command handler reads it, and a label
-  read as an argument is wrong rather than merely redundant. Nothing derived from the render moves, because the lineage
-  key stays the wrapped block and the in-flight replay check recomputes the same `followUp`. Two messages delivered
-  together stay wrapped, since that prompt opens with the first of them, and so does a session's first prompt, which
-  carries the system seed in front of the user's text: Vibe answers both as chat.
+  `[attachment: <media type>]` label, a second line of text — goes with the wrapper: no command handler reads it, and a
+  label read as an argument is wrong rather than merely redundant, while a line typed below the command would be dropped
+  rather than answered. Only labels the render added, and blank lines, may follow it. Two messages delivered together
+  stay wrapped, since that prompt opens with the first of them, and so does a session's first prompt, which carries the
+  system seed in front of the user's text: Vibe answers both as chat.
+- A command turn adds no user message to Vibe's history. The runtime answers it from its own command handler and
+  journals no user message for it, and only a journal entry is what `session/load` replays; the delivered count still
+  advances, because the message was delivered. What is recorded after that prompt is therefore the accepted count it
+  started from, and a stranded marker for it is settled by that count alone (§3.1). Nothing already recorded moves: the
+  lineage key stays the wrapped block and the replay check recomputes the same `followUp` from the same prompt, so the
+  unwrapping changes what a prompt appends to that history and never how the messages before it are numbered.
 
 ### 3.3 Utility requests
 OpenCode `title`, `compaction` and `generate` requests are not served by Vibe. The `model.request` hook marks
