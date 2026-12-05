@@ -221,12 +221,6 @@ and refreshes it in the background after six hours. Each thinking level Vibe rep
 those are what one Vibe build advertised, not a contract. OpenCode rejects a variant a model does not have, so never
 invent a level.
 
-**Missing a model in OpenCode?** Run `/model` in Vibe to refresh its model list. If the model appears there but is
-still missing in OpenCode, the plugin may be using a cached list. `/reload` reuses that list until it is six hours old.
-
-On macOS or Linux, run `OPENCODE_DB=:memory: opencode --standalone` from the same project folder to check what the
-plugin discovers without its usual cache. This does not update the cache in your usual OpenCode instance.
-
 Choosing `Default` in the variant menu means **no variant**, so the model runs with Vibe's own `thinking` setting. Every
 other menu entry is an explicit level. Discovery publishes the strongest level a model advertises as its settings, which
 is what `Default` resolves to; a model that advertises no levels gets no default rather than an invented one.
@@ -277,6 +271,20 @@ own default effort. Put the effort on the agent, or pick it in the model menu, w
 
 A fifth path exists — writing Vibe models into an OMO Slim preset — and it is covered in
 [its own section](#using-vibe-models-with-omo-slim-optional). It is optional; nothing here depends on it.
+
+### When a model is missing
+
+`vibe-agent/vibe-not-installed` and `vibe-agent/vibe-outdated` are the two placeholder models: either one means the
+plugin found no `vibe-acp`, or found one below 3.2.0, instead of a catalogue. Install or upgrade the runtime with the
+command that model's reply prints, then restart OpenCode, which runs activation again and resolves the runtime once
+more. Activation logs the runtime it settled on — `[vibe-agent] runtime.resolved <binary> v<version>`, or
+`runtime.placeholder` with the failure — which is the line a support report starts with ([Diagnostics](#diagnostics)).
+
+With a current runtime, what OpenCode shows may be the cached catalogue rather than what discovery would publish now. A
+cache due for a refresh is served while that refresh runs, and the new model appears when it publishes. To see what
+discovery finds with no cache in the way, start OpenCode on an in-memory database from the same project folder:
+`OPENCODE_DB=:memory: opencode --standalone`, or in PowerShell `$env:OPENCODE_DB=":memory:"; opencode --standalone`.
+That run reads and writes a cache of its own and leaves your usual one as it was.
 
 ## Images
 
