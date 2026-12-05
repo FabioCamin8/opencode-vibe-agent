@@ -231,9 +231,11 @@ the model reads the text render alone.
   plugin did not start is ever signalled.
 - `containment: "taskkill"` is the explicit Windows opt-in for a host whose runtime cannot create a Job Object (no
   `bun:ffi`). The child is started without one, and teardown runs `taskkill /PID <pid> /T /F` and reports it gone only
-  when its own exit was observed; a missing Windows Job Object is otherwise the §2.4 refusal, unchanged. The opt-in
-  gives up kill-on-close: a host that crashes leaves the job-less child and its descendants running, and the plugin says
-  so at activation (`containment.taskkill`). POSIX spawning is unchanged, because its process group is the owner there.
+  when its own exit was observed; a missing Windows Job Object is otherwise the §2.4 refusal, unchanged. `taskkill`
+  finds the tree by pid, so a root that exits before the command runs can leave a pid Windows has already reused, and
+  the kill reaches a process this plugin never started. The opt-in gives up kill-on-close: a host that crashes
+  leaves the job-less child and its descendants running, and the plugin says so at activation
+  (`containment.taskkill`). POSIX spawning is unchanged, because its process group is the owner there.
 
 ### 3.6 Streaming and usage
 ACP updates map to OpenCode stream parts once each: text, reasoning, provider-executed tool calls (announced on first

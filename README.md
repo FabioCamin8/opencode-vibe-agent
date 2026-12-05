@@ -88,7 +88,9 @@ restart. The provider appears as **Vibe Agent** (`vibe-agent`).
 
 `containment` keeps the default fail-closed: on a Windows host without `bun:ffi` a Vibe child is refused unless
 `containment: "taskkill"` is set. The option changes only how Windows owns and ends the tree; it never relaxes a
-permission, the budget gate or the runtime floor.
+permission, the budget gate or the runtime floor. `taskkill` finds the tree by pid, so a root that exits before the
+command runs can leave a pid Windows has already handed to another process, and the kill reaches that process's tree
+instead.
 
 When `binary` is unset the plugin looks, in order, at `VIBE_ACP_PATH`, the absolute entries of `PATH`, and the `uv`
 tool directory: `UV_TOOL_BIN_DIR` when it is set, else `XDG_BIN_HOME`, then `$XDG_DATA_HOME/../bin`, then
