@@ -111,11 +111,13 @@ export default Plugin.define({
       const prestart = raw ?? true
       // Windows containment (ARCHITECTURE §3.5): absent is the Job Object, and a child
       // that cannot be assigned to one is refused. `"taskkill"` is the explicit opt-in
-      // to a job-less spawn, read and validated before any child is started on it.
+      // to a job-less spawn, read and validated before any child is started on it. What
+      // it gives up is a Windows guarantee, so only a Windows host is told about it;
+      // POSIX ignores the option and keeps its process group.
       const rawContainment = options.containment
       if (!isContainment(rawContainment)) throw new Error(CONTAINMENT_REFUSAL)
       const containment = rawContainment ?? "job"
-      if (containment === "taskkill") {
+      if (containment === "taskkill" && process.platform === "win32") {
         console.error(
           "[vibe-agent] containment.taskkill the Windows Job Object is skipped, so kill-on-close is not available " +
             "and a child orphaned by a host crash is not cleaned up",
