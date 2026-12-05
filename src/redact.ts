@@ -37,6 +37,7 @@ export function sanitize(value: unknown, limit = DEFAULT_LIMIT): string {
 export class Tail {
   private text = ""
   private readonly limit: number
+
   constructor(limit = 8 * 1024) {
     this.limit = limit
   }
