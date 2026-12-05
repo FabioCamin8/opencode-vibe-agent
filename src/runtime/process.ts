@@ -272,7 +272,11 @@ function killRoot(child: ChildProcess) {
 }
 
 export interface Teardown {
-  /** The child and everything it started are confirmed gone. */
+  /**
+   * What this teardown proved. The Job Object and POSIX paths prove the tree is empty; the
+   * job-less `taskkill` path proves only the child's own exit, so a descendant the kill
+   * missed is still loose while the teardown counts as confirmed.
+   */
   readonly confirmed: boolean
   /** What could not be guaranteed, for the diagnostic path. */
   readonly note?: string
