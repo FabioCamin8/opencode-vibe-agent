@@ -23,17 +23,47 @@
 //                                     // what another process saved in the shared
 //                                     // configuration, reported to a session that
 //                                     // has not written that field itself
-//     "silent": true,                  // take a prompt without echoing it: Vibe echoes
-//                                      // every prompt as `user_message_chunk` before it
-//                                      // runs anything, and only a silent fake can model
-//                                      // the window where no acceptance evidence exists
+//     "silent": true,                  // take a prompt without echoing it: Vibe echoes a
+//                                      // prompt as `user_message_chunk` only to its VS Code
+//                                      // client, so for this plugin a silent fake is the
+//                                      // realistic one for the window where no acceptance
+//                                      // evidence exists yet
+//     "deafCancel": true,              // ignore `session/cancel` until the turn is
+//                                      // running, as Vibe does while no turn is active
+//                                      // (vibe/acp/session.py:40-43); the dropped cancel
+//                                      // is logged as `cancel-dropped`
+//     "echoGate": "turn-running",      // hold the acceptance echo until that marker
+//                                      // exists, so a test owns the window before the
+//                                      // turn is running instead of racing it; an array
+//                                      // names one per prompt, `null` echoing at once
+//     "staleTurn": { "refusals": 2, "teardown": [ update, ... ] },
+//                                      // the turn a crash left running: after
+//                                      // `session/load` every prompt is refused with
+//                                      // "A turn is already running" (-32603) until a
+//                                      // `session/cancel`, then `refusals` more are
+//                                      // refused before one is accepted; "always" is a
+//                                      // turn that never settles. The cancel also sends
+//                                      // that abandoned turn's `teardown` updates, as
+//                                      // the runtime's unsolicited forwarder does for a
+//                                      // turn no prompt waits on
 //     "trust": "trusted",              // `_meta.workspace_trust.status` on session/new and
 //                                      // session/load (`"session"`, `"untrusted"`, …);
 //                                      // absent leaves `_meta` off entirely
 //     "load": { "error": "…", "replay": [ step, ... ], "usageAfterReply": true,
-//               "trust": "untrusted" },  // the load's own status, when it differs
-//     "turns": [[ step, ... ], ...]   // one step list per session/prompt, in order
+//               "trust": "untrusted" },  // the load's own status, when it differs; a
+//                                      // `replay` replaces the journal this fixture wrote
+//     "turns": [[ step, ... ], ...],  // one step list per session/prompt that reaches the
+//                                     // model, in order: a command takes none
+//     "lateUsage": [ { ... } ]        // one usage_update per prompt, after its reply,
+//                                     // as Vibe's fire-and-forget send can arrive
 //   }
+//
+// The history is the fixture's own: a prompt it accepts is journalled, and
+// `session/load` replays that journal — the user message under the id its echo carried.
+// A prompt that is exactly one of the command lines this provider sends bare is executed
+// by the runtime's command handler instead: it answers, takes no model turn, and never
+// becomes a user message in the history, so it is not in what a load replays
+// (vibe/acp/commands/controller.py:123-135).
 //
 // Step shape:
 //   { "text": "..." } | { "thought": "..." }
@@ -43,8 +73,13 @@
 //   { "call": { "id": "c1", "tool": "read_file", "input": { "filePath": "a" },
 //               "status": "completed", "text": "ok", "rawOutput": { "output": "…" } } }
 //   { "update": { "id": "c1", "status": "completed", "text": "ok" } }
+//   { "plan": [ { "content": "…", "status": "in_progress", "priority": "high" } ] }
+//                                  // one `plan` notification: Vibe's todo list
 //   { "profile": { "model": "m2", "mode": "auto-approve" } }  // unsolicited switch
 //   { "usage": { "promptTokens": 10, "completionTokens": 2 } }
+//   { "retrying": { "category": "rate_limit", "detail": "slow down" } }
+//                                  // Vibe's `_session/retrying` extension notice; its
+//                                  // `sessionId` defaults to the session being prompted
 //   { "permission": { "id": "c1", "scope": ["outside_directory"] } }
 //   { "permissions": [{ "id": "c1" }, { "id": "c2" }] }   // concurrent asks
 //   { "backgroundPermission": { "id": "c1" } }            // ask, without waiting
@@ -251,9 +286,21 @@ interface Step {
     readonly error?: string
     readonly withInput?: { readonly tool: string; readonly input: unknown }
   }
+  /**
+   * One `plan` notification: the todo list Vibe keeps for the turn. Every entry
+   * carries a `priority`, as Vibe's do: the ACP schema deserializes an entry without
+   * one away, so a script that omits it reaches the plugin as an empty list.
+   */
+  readonly plan?: ReadonlyArray<{ readonly content: string; readonly status: string; readonly priority: string }>
   /** An unsolicited profile switch: Vibe re-pushes the whole selector. */
   readonly profile?: { readonly model?: string; readonly mode?: string }
   readonly usage?: Record<string, unknown>
+  /**
+   * Vibe's `_session/retrying` extension notice, sent mid-turn while it retries. A step
+   * that names its own `sessionId` scripts a notice still on the wire from a session the
+   * turn no longer serves, as a lineage restart leaves behind.
+   */
+  readonly retrying?: { readonly category: string; readonly detail: string; readonly sessionId?: string }
   readonly permission?: Ask
   readonly permissions?: ReadonlyArray<Ask>
   readonly backgroundPermission?: Ask
@@ -281,7 +328,17 @@ interface Step {
 }
 
 interface Script {
-  readonly models?: ReadonlyArray<{ readonly id: string; readonly name?: string; readonly thinking?: string[] }>
+  /**
+   * `entryLevels` is what the model's catalogue entry carries when it differs from the
+   * selector's: `_meta` is wire data from another process, so a test can put something
+   * other than a level name there.
+   */
+  readonly models?: ReadonlyArray<{
+    readonly id: string
+    readonly name?: string
+    readonly thinking?: string[]
+    readonly entryLevels?: readonly unknown[]
+  }>
   readonly initialModels?: readonly string[]
   readonly identity?: Record<string, unknown>
   readonly account?: Record<string, unknown>
@@ -294,12 +351,56 @@ interface Script {
   /**
    * Take prompts without echoing them. Real Vibe journals the prompt and streams it back
    * as `user_message_chunk` before it does any work, so a silent script is the only way
-   * to model the window in which dispatch is not yet acceptance.
+   * to model the window in which dispatch is not yet acceptance. A prompt is journalled
+   * with that echo, so a script that says nothing about history says nothing about it
+   * either: whether Vibe journalled it is the test's to state, in `load.replay`.
    */
   readonly silent?: boolean
+  /**
+   * Ignore a `session/cancel` that arrives before the turn is running, as Vibe does while
+   * no turn is active (`vibe/acp/session.py:40-43`). The ignored cancel is logged as
+   * `cancel-dropped`, so a test can tell it from one that ended the turn.
+   */
+  readonly deafCancel?: boolean
+  /**
+   * Hold the acceptance echo until this marker exists in the state directory. The window
+   * in which a cancel is too early is then the test's to open, never a race against the
+   * fixture's own start-up. An array names one marker per prompt, `null` for a prompt
+   * that echoes at once, so a later turn can be held while the earlier ones run.
+   */
+  readonly echoGate?: string | ReadonlyArray<string | null>
+  /**
+   * A turn a crash left running, as the runtime still reports it after `session/load`:
+   * every prompt is refused with `A turn is already running` and `-32603`, raised before
+   * the turn starts, so a refused prompt consumes no scripted turn and journals nothing.
+   * A `session/cancel` starts the teardown, which takes `refusals` more prompts to
+   * finish (`"always"`: a turn that never settles, so every attempt is refused).
+   *
+   * `teardown` is what that abandoned turn still sends once the cancel arrives, as steps
+   * it emits on the same session. The runtime forwards a turn no prompt waits on as this
+   * session's own updates (`vibe/acp/agent.py:857-861,898-901`), so a client receives its
+   * chunks, tool calls and counters as if they belonged to whatever prompt is in flight.
+   */
+  readonly staleTurn?: {
+    readonly refusals: number | "always"
+    readonly teardown?: ReadonlyArray<Step>
+    /**
+     * Send `teardown` while answering this refused prompt (1-based) instead of only on the
+     * cancel, so the update lands inside an attempt the client already issued.
+     */
+    readonly teardownAt?: number
+  }
   readonly usage?: Record<string, number> | null
   /** One `PromptResponse.usage` per prompt, in order; overrides `usage`. */
   readonly usages?: ReadonlyArray<Record<string, number> | null>
+  /**
+   * One `usage_update` per prompt, sent after that prompt's reply. Vibe sends the
+   * counters fire-and-forget (`vibe/acp/agent.py:1947`), so a turn's last snapshot can
+   * land after it answered.
+   */
+  readonly lateUsage?: ReadonlyArray<Record<string, unknown> | null>
+  /** How long after the reply a `lateUsage` snapshot is sent; defaults to 20 ms. */
+  readonly lateUsageDelayMs?: number
   readonly stallInitializeMs?: number
   /**
    * `_meta.workspace_trust.status` on `session/new`, and on `session/load` unless that
@@ -335,6 +436,12 @@ interface Script {
    * category rather than by that id (vibe/acp/utils.py:212-224).
    */
   readonly levelId?: string
+  /**
+   * Put each model's own levels on its model entry (`_meta.thinking_levels`), as Vibe
+   * 3.2.0 does (vibe/acp/utils.py:190-208). Absent names them only on the selected
+   * model, which is the runtime the client falls back to switching for.
+   */
+  readonly levelMeta?: boolean
   /** Advertise `promptCapabilities.image` on `initialize`; absent is text only. */
   readonly imageCapability?: boolean
   readonly turns?: ReadonlyArray<ReadonlyArray<Step>>
@@ -366,12 +473,83 @@ let currentThinking = models[0]!.thinking?.[0]
 let currentMode = "accept-edits"
 let catalogLoaded = false
 let cancelled = false
+/**
+ * Whether this process has a turn to cancel. Vibe's `cancel_prompt` returns before it
+ * interrupts anything while no turn is active, so a cancel that arrives too early is
+ * lost: `turn_active` only becomes true once `_run_turn` has started the turn.
+ */
+let turnActive = false
+/** Whether a `session/prompt` is being served, so only its updates mark the turn active. */
+let promptServing = false
+/**
+ * The turn a crash left running, while this fixture still reports it: `left` is how many
+ * prompts a `session/cancel` still has to lose before the teardown finishes, and `armed`
+ * says whether that cancel has arrived. Vibe retires the turn asynchronously, so the
+ * prompts that arrive first are refused exactly as the runtime refuses them.
+ */
+let stale: { readonly refusals: number | "always"; left: number; armed: boolean; refused: number } | undefined
 /** Sessions that wrote their own model or level, as Vibe scopes them per session. */
 const wroteModel = new Set<string>()
 const wroteThinking = new Set<string>()
 
 function nextSessionId(): string {
   return `sess-${counter("session-index") + 1}`
+}
+
+/**
+ * The command names this provider sends bare, lowercased the way the runtime lowercases
+ * them (`.upstream/mistral-vibe/vibe/acp/commands/controller.py:123-135`). It executes a
+ * prompt only when the prompt opens with one, and the user message it was sent never
+ * enters the session's history: the handler answers from its own state.
+ */
+const COMMANDS: ReadonlySet<string> = new Set(["usage", "mcp", "reload", "log"])
+
+/**
+ * The command line a prompt is, when it is exactly one: the name, an optional argument,
+ * and no second line. A prompt carrying more is a chat message whose first line happens
+ * to open with a command, which is what the runtime answers with the model.
+ */
+function commandLine(text: string): string | undefined {
+  const trimmed = text.trim()
+  const name = /^\/(\S+)(?:\s[^\n]*)?$/.exec(trimmed)?.[1]?.toLowerCase()
+  return name !== undefined && COMMANDS.has(name) ? trimmed : undefined
+}
+
+/** One user message this fixture accepted: what the runtime journals, and what it replays. */
+interface JournalEntry {
+  readonly sessionId: string
+  readonly messageId: string
+  readonly text: string
+}
+
+const journalPath = join(stateDir, "journal.jsonl")
+
+/**
+ * The history one session holds, as `session/load` replays it: one `user_message_chunk`
+ * per user message the runtime journalled, under the id its echo carried. It lives in the
+ * state directory, so a respawned child replays what the killed one accepted.
+ */
+function journal(sessionId: string): ReadonlyArray<Step> {
+  let raw: string
+  try {
+    raw = readFileSync(journalPath, "utf8")
+  } catch {
+    return []
+  }
+  const entries: Step[] = []
+  for (const line of raw.split("\n")) {
+    if (line.trim().length === 0) continue
+    let entry: JournalEntry
+    try {
+      // SAFETY: every line is one `JournalEntry` this fixture's own acceptance appended.
+      entry = JSON.parse(line) as JournalEntry
+    } catch {
+      // A half-written line the process died inside: no message was recorded for it.
+      continue
+    }
+    if (entry.sessionId === sessionId) entries.push({ accept: entry.text, messageId: entry.messageId })
+  }
+  return entries
 }
 
 /** The next 0-based value of one counter in the state directory. */
@@ -412,7 +590,34 @@ function notify(method: string, params: unknown): void {
 }
 
 function update(payload: Record<string, unknown>, sessionId: string): void {
+  // The first update a prompt sends is what makes its turn cancellable, exactly as
+  // `_run_turn` marks the turn active before it forwards anything.
+  if (promptServing) turnActive = true
   notify("session/update", { sessionId, update: payload })
+}
+
+/**
+ * The abandoned turn's teardown, on the session it is being torn down in. The steps emit
+ * synchronously, so the whole teardown is on the wire before this call returns.
+ */
+function emitTeardown(sessionId: string): void {
+  const teardown = script.staleTurn?.teardown ?? []
+  void runSteps(teardown, sessionId, undefined)
+  log({ ev: "stale-teardown", updates: teardown.length })
+}
+
+/** One `usage_update`: `used` is the measured call, the rest is the cumulative `_meta`. */
+function emitUsage(usage: Record<string, unknown>, sessionId: string): void {
+  const { used, ...meta } = usage
+  update(
+    {
+      sessionUpdate: "usage_update",
+      used: typeof used === "number" ? used : 0,
+      size: 200_000,
+      _meta: meta,
+    },
+    sessionId,
+  )
 }
 
 function requestClient(method: string, params: unknown): Promise<unknown> {
@@ -487,6 +692,11 @@ function configOptions(): unknown[] {
       options: (visible.length > 0 ? visible : models).map((candidate) => ({
         value: candidate.id,
         name: candidate.name ?? candidate.id,
+        // Vibe attaches the model's levels to its entry, so a client can show them
+        // without switching to it: `[]` is a model that advertises none.
+        ...(script.levelMeta === true
+          ? { _meta: { thinking_levels: candidate.entryLevels ?? candidate.thinking ?? [] } }
+          : {}),
       })),
     },
   ]
@@ -602,6 +812,10 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
       )
       continue
     }
+    if (step.plan) {
+      update({ sessionUpdate: "plan", entries: step.plan }, sessionId)
+      continue
+    }
     if (step.profile) {
       const change = step.profile
       if (change.model !== undefined) {
@@ -637,16 +851,17 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
       // `used` is Vibe's measurement of that call (input + output); the counters are
       // the cumulative `_meta`. A scripted step that omits `used` reports no measured
       // call, which is what Vibe sends before any call has run.
-      const { used, ...meta } = step.usage as { used?: unknown } & Record<string, unknown>
-      update(
-        {
-          sessionUpdate: "usage_update",
-          used: typeof used === "number" ? used : 0,
-          size: 200_000,
-          _meta: meta,
-        },
-        sessionId,
-      )
+      emitUsage(step.usage, sessionId)
+      continue
+    }
+    if (step.retrying !== undefined) {
+      // An extension notification: the `_` prefix is what makes it one
+      // (`vibe/acp/agent.py:478-481,905-914`).
+      notify("_session/retrying", {
+        sessionId: step.retrying.sessionId ?? sessionId,
+        category: step.retrying.category,
+        detail: step.retrying.detail,
+      })
       continue
     }
     if (step.permission) {
@@ -810,6 +1025,7 @@ async function handle(line: string): Promise<void> {
     }
     case "session/new": {
       cancelled = false
+      turnActive = false
       const sessionId = nextSessionId()
       log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
       // Vibe spawns every declared MCP server when the session opens.
@@ -822,8 +1038,19 @@ async function handle(line: string): Promise<void> {
     }
     case "session/load": {
       cancelled = false
+      turnActive = false
       const sessionId = String(params.sessionId)
       log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
+      // The crash left this session's own turn active, and the load reports the session
+      // with it still running (`vibe/app_server/session.py:392`).
+      if (script.staleTurn !== undefined) {
+        stale = {
+          refusals: script.staleTurn.refusals,
+          left: script.staleTurn.refusals === "always" ? 0 : script.staleTurn.refusals,
+          armed: false,
+          refused: 0,
+        }
+      }
       mcpSpawnAll(params.mcpServers)
       if (script.load?.error) {
         send({ id, error: { code: -32000, message: script.load.error } })
@@ -838,7 +1065,10 @@ async function handle(line: string): Promise<void> {
       // load, which is what the client has to suppress. `usageAfterReply` moves the
       // counters past the reply, which is the other legal order.
       if (script.load?.usageAfterReply !== true) usage()
-      for (const step of script.load?.replay ?? []) {
+      // What this session holds: the steps the script names, or the journal this fixture
+      // wrote as it accepted prompts. A command prompt is not in that journal, exactly as
+      // the runtime's own history does not hold it.
+      for (const step of script.load?.replay ?? journal(sessionId)) {
         if (emitAccept(step, sessionId)) continue
         if (step.text !== undefined) {
           update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: step.text } }, sessionId)
@@ -905,25 +1135,76 @@ async function handle(line: string): Promise<void> {
       return
     }
     case "session/prompt": {
+      if (stale !== undefined) {
+        // `_run_turn` raises before the turn starts, so the prompt is not journalled, no
+        // scripted turn is consumed, and nothing of it can reach the history. Once the
+        // cancel has arrived, the teardown still has `left` prompts to lose.
+        log({ ev: "recv", method, sessionId: params.sessionId, prompt: params.prompt })
+        log({ ev: "stale-refused", sessionId: params.sessionId, prompt: params.prompt })
+        stale.refused += 1
+        // A teardown update that lands on an attempt already issued, rather than between
+        // two of them: the teardown is asynchronous, so this is the arrival a client that
+        // attributes by time cannot tell from a turn of its own.
+        if (script.staleTurn?.teardownAt === stale.refused) emitTeardown(String(params.sessionId))
+        send({ id, error: { code: -32603, message: "A turn is already running" } })
+        if (stale.armed && stale.refusals !== "always") {
+          stale.left -= 1
+          if (stale.left <= 0) stale = undefined
+        }
+        return
+      }
       cancelled = false
+      turnActive = false
+      promptServing = true
       const sessionId = String(params.sessionId)
       log({ ev: "recv", method, sessionId, prompt: params.prompt })
+      const prompt = counter("prompt-index")
+      const text = (params.prompt as ReadonlyArray<{ text?: string }> | undefined)
+        ?.map((block) => block.text ?? "")
+        .join("")
+      const command = commandLine(text ?? "")
+      // Claimed before the echo: a prompt that reaches the model owns its scripted turn
+      // even while this fixture is still holding the acceptance it would stream, which is
+      // what a child killed inside that window must not shift for the one behind it.
+      const turn = command === undefined ? counter("turn-index") : -1
       if (script.silent !== true) {
-        // What Vibe does on acceptance, before any work: the user message becomes a
-        // journal entry and is streamed back as its own chunk.
-        const text = (params.prompt as ReadonlyArray<{ text?: string }> | undefined)
-          ?.map((block) => block.text ?? "")
-          .join("")
+        // Vibe journals the user message when it accepts the prompt, before it runs any
+        // work, and that journal is the session's history. A command is answered by the
+        // runtime's own handler and never becomes a user message, so it stays out of it.
+        const messageId = `u${counter("user-message")}`
+        if (command === undefined) {
+          const entry: JournalEntry = { sessionId, messageId, text: text ?? "" }
+          appendFileSync(journalPath, JSON.stringify(entry) + "\n", "utf8")
+          log({ ev: "journal", sessionId, text: entry.text })
+        }
+        const gate = Array.isArray(script.echoGate) ? script.echoGate[prompt] : script.echoGate
+        if (gate !== undefined && gate !== null) {
+          // The turn is not running until Vibe starts it. Holding its first update leaves
+          // that window open for the test, instead of ending it somewhere inside this
+          // fixture's own start-up.
+          log({ ev: "turn-pending" })
+          const path = isAbsolute(gate) ? gate : join(stateDir, gate)
+          if (!(await waitForFile(path, 10_000))) log({ ev: "echo-timeout", gate })
+        }
         update(
           {
             sessionUpdate: "user_message_chunk",
             content: { type: "text", text: text ?? "" },
-            messageId: `u${counter("user-message")}`,
+            messageId,
           },
           sessionId,
         )
       }
-      const turn = counter("turn-index")
+      if (command !== undefined) {
+        // The runtime's command handler answers from its own state: no model call, no
+        // scripted turn, and nothing counted against the session's counters.
+        log({ ev: "command", sessionId, command })
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${command}: ok` } }, sessionId)
+        promptServing = false
+        turnActive = false
+        send({ id, result: { stopReason: "end_turn" } })
+        return
+      }
       const stopReason = await runSteps(script.turns?.[turn] ?? [], sessionId, id)
       if (script.onCancel === "hang" && cancelled) {
         // The fixture Vibe never answers and never exits: only the tree kill ends
@@ -934,10 +1215,35 @@ async function handle(line: string): Promise<void> {
       const scripted = script.usages === undefined ? script.usage : script.usages[turn]
       const usage =
         scripted === null ? undefined : (scripted ?? { inputTokens: 11, outputTokens: 3, totalTokens: 14 })
+      // The reply ends the turn: a cancel that arrives after it has nothing to interrupt.
+      promptServing = false
+      turnActive = false
       send({ id, result: { stopReason, ...(usage === undefined ? {} : { usage }) } })
+      // Vibe does not wait for its last `usage_update` to reach the client, so the
+      // one a turn ends on can follow the reply that turn already answered with.
+      const late = script.lateUsage?.[turn]
+      if (late) {
+        await delay(script.lateUsageDelayMs ?? 20)
+        emitUsage(late, sessionId)
+        log({ ev: "late-usage", meta: late })
+      }
       return
     }
     case "session/cancel": {
+      // The cancel is what ends a stale turn; the teardown it starts is asynchronous, so
+      // the prompts that arrive before it finishes are still refused. The turn nobody
+      // waits on keeps reporting as it is torn down, on this very session
+      // (`vibe/acp/agent.py:857-861,898-901`).
+      if (stale !== undefined) {
+        stale.armed = true
+        emitTeardown(String(params.sessionId))
+      }
+      // Vibe ignores a cancel while no turn is active (`vibe/acp/session.py:40-43`), so a
+      // client that cancels before its prompt reached the turn loses the cancel entirely.
+      if (script.deafCancel === true && !turnActive) {
+        log({ ev: "cancel-dropped" })
+        return
+      }
       cancelled = true
       log({ ev: "cancel" })
       return

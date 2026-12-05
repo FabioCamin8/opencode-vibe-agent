@@ -2,15 +2,18 @@
 //
 // Thin on purpose. It knows how to start a contained child, speak the ACP
 // methods this adapter uses plus Vibe's `_identity/read` and `_account/read`
-// extensions, and answer `session/request_permission` through a callback the
-// session owns. It decides nothing: no tool is enabled here, no permission is
-// granted here, and no capability is advertised that would let Vibe act through
-// the client (no fs, no terminal, no elicitation).
+// extensions, hear its `_session/retrying` one, and answer
+// `session/request_permission` through a callback the session owns. It decides
+// nothing: no tool is enabled here, no permission is granted here, and no
+// capability is advertised that would let Vibe act through the client (no fs, no
+// terminal, no elicitation).
 //
-// The two extensions are wire names, not Vibe method names: an ACP extension
-// request must begin with `_`, and the router strips it before Vibe's handler
-// matches the bare name (`vibe/acp/agent.py:1259,1337`). The SDK adds no prefix
-// of its own — `request` sends the string it is given — so it is written here.
+// The extensions are wire names, not Vibe method names: an ACP extension request
+// must begin with `_`, and the router strips it before Vibe's handler matches the
+// bare name (`vibe/acp/agent.py:1259,1337`). Vibe builds the retry notice the
+// same way from the bare `session/retrying` (`vibe/acp/agent.py:478-481`). The
+// SDK adds no prefix of its own — `request` sends the string it is given — so it
+// is written here.
 //
 // The client identity is honest: Vibe reports it upstream, so it is never spoofed.
 
@@ -41,6 +44,16 @@ export interface SessionUpdateNotification {
   readonly update: Record<string, unknown> & { sessionUpdate?: string }
 }
 
+/**
+ * Vibe's `_session/retrying` extension notification (`vibe/acp/agent.py:478-481,905-914`):
+ * the reason it is retrying this turn's model call.
+ */
+export interface RetryingNotification {
+  readonly sessionId: string
+  readonly category: string
+  readonly detail: string
+}
+
 /** What the client tells Vibe about one permission request. */
 export type PermissionAnswer = { readonly optionId: string } | "cancelled"
 
@@ -49,7 +62,14 @@ export interface AcpClientInput {
   readonly args?: readonly string[]
   readonly cwd: string
   readonly env: NodeJS.ProcessEnv
+  /** Windows containment mode (ARCHITECTURE §3.5); absent is the Job Object. */
+  readonly containment?: "job" | "taskkill"
   readonly onUpdate: (notification: SessionUpdateNotification) => void
+  /**
+   * Vibe's own retry notice, while it is retrying this turn's model call. It is an
+   * extension notification, so it is not a `session/update` and carries no update kind.
+   */
+  readonly onRetrying?: (notification: RetryingNotification) => void
   /** Every `session/request_permission`; the answer is an option id or a cancel. */
   readonly onPermission: (params: PermissionRequest) => Promise<PermissionAnswer>
   readonly seam?: SpawnSeam
@@ -111,10 +131,16 @@ export class AcpClient {
   /** What this runtime said it takes; text only until `initialize` says otherwise. */
   private runtime: RuntimeCapabilities = TEXT_ONLY
 
+  private readonly child: ChildProcess
+  private readonly job?: { active(): number | undefined; terminate(): void }
+
   private constructor(
-    private readonly child: ChildProcess,
-    private readonly job?: { active(): number | undefined; terminate(): void },
-  ) {}
+    child: ChildProcess,
+    job?: { active(): number | undefined; terminate(): void },
+  ) {
+    this.child = child
+    this.job = job
+  }
 
   /**
    * Starts the child and connects. The child is already contained when this
@@ -128,6 +154,7 @@ export class AcpClient {
         ...(input.args ? { args: input.args } : {}),
         cwd: input.cwd,
         env: input.env,
+        containment: input.containment,
         ...(input.owner === undefined ? {} : { owner: input.owner }),
       },
       input.seam ?? {},
@@ -180,6 +207,19 @@ export class AcpClient {
       .onNotification("session/update", ({ params }) => {
         input.onUpdate(params as unknown as SessionUpdateNotification)
       })
+      // Vibe's retry notice is an extension method, not one the protocol defines, so the
+      // SDK has no spec for it: it dispatches by exact wire name and needs the parser a
+      // custom method is registered with, or the notification is dropped unread.
+      .onNotification(
+        "_session/retrying",
+        (params) => {
+          // SAFETY: Vibe sends this notice as three strings (`vibe/acp/agent.py:905-914`),
+          // and the SDK hands an unregistered method's params through unread, so this is
+          // the boundary that names the shape they have.
+          return params as RetryingNotification
+        },
+        ({ params }) => input.onRetrying?.(params),
+      )
 
     client.connection = app.connect(ndJsonStream(writable, readable)) as unknown as Connection
     child.once("exit", () => {
@@ -363,7 +403,17 @@ export interface ConfigOption {
   /** ACP's `thought_level`, `model`, `mode`, … (`@agentclientprotocol/sdk` v1 schema). */
   readonly category?: string
   readonly currentValue?: unknown
-  readonly options?: ReadonlyArray<{ readonly value?: string; readonly name?: string }>
+  readonly options?: ReadonlyArray<{
+    readonly value?: string
+    readonly name?: string
+    /**
+     * ACP's per-value extension bag, unvalidated: Vibe puts a model's own thinking levels
+     * here (`thinking_levels`), so they are readable without switching to it
+     * (vibe/acp/utils.py:190-208). The names are another process's input, so a reader
+     * tells a name from whatever else arrives.
+     */
+    readonly _meta?: { readonly thinking_levels?: readonly unknown[] }
+  }>
 }
 
 /**

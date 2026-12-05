@@ -8,11 +8,13 @@
 // different: its `host-call` part leaves `providerExecuted` unset and the turn
 // finishes with `tool-calls`, so OpenCode executes the native tool itself.
 //
-// `PromptResponse.usage` and the `usage_update` `_meta` counters are **cumulative
-// for the session** (P2: `used: 28237` for a 3-token reply), so a turn's output is
-// the difference from the baseline taken at `session/new` or `session/load`.
-// Counters that are absent stay absent rather than becoming zero, and a counter
-// that went backwards is a reset, not a negative delta.
+// The `usage_update` `_meta` counters are **cumulative for the session** (P2:
+// `used: 28237` for a 3-token reply), so a turn's output is the difference from the
+// baseline taken at `session/new` or `session/load`. `PromptResponse.usage` is not a
+// second view of that state: it is the turn's own delta, because Vibe subtracts the
+// turn's `at_start` before answering (`vibe/acp/agent.py:1906-1914`). Counters that
+// are absent stay absent rather than becoming zero, and a counter that went backwards
+// is a reset, not a negative delta.
 //
 // Input is not a difference of the same kind. OpenCode shows context occupancy
 // from one message's token sum and compacts on that number, so its own Claude
@@ -24,11 +26,11 @@
 // snapshots that bracket it, and only when Vibe's own `used` measurement
 // confirms the bracket is exactly one call.
 //
-// Both ACP sources mean the same thing. `PromptResponse.usage` is Vibe's
-// `runtime.stats.token_usage` (`usage.inputTokens = input_tokens`,
-// `cachedReadTokens = cached_input_tokens`), and the `_meta` of a `usage_update`
-// carries the same four counters per step; the recorded frames of one turn end at
-// exactly the same numbers in both (recorded acceptance runs, e.g. response
+// Both ACP sources carry the same counters in different frames. `PromptResponse.usage`
+// is Vibe's `runtime.stats.token_usage` for that turn (`usage.inputTokens =
+// input_tokens`, `cachedReadTokens = cached_input_tokens`), and the `_meta` of a
+// `usage_update` carries them cumulatively per step; a fresh session's first turn ends
+// at exactly the same numbers in both (recorded acceptance runs, e.g. response
 // `inputTokens 172295 / outputTokens 300 / cachedReadTokens 107136` against
 // `_meta promptTokens 172295 / completionTokens 300 / cachedTokens 107136`).
 //
@@ -183,7 +185,9 @@ function counted(...values: Array<readonly [keyof Counts, unknown]>): Counts {
 
 /**
  * `PromptResponse.usage` (P2: `{inputTokens, outputTokens, totalTokens}`, with
- * `cachedReadTokens` absent when zero). `undefined` when nothing was reported.
+ * `cachedReadTokens` absent when zero). It is the turn's own delta, not a session
+ * snapshot: the same turn's `usage_update` carries the counters it was taken from.
+ * `undefined` when nothing was reported.
  */
 export function countsFromResponse(value: unknown): Counts | undefined {
   if (!value || typeof value !== "object") return undefined
@@ -350,10 +354,25 @@ export function lastCallUsage(
   return usageOf(counts)
 }
 
-/** Vibe's `stopReason` in the AI SDK's vocabulary. */
+/**
+ * The reply's own counters alone: what a turn consumed when it reported no snapshot,
+ * so nothing brackets a final call and only the output it measured can be reported.
+ */
+export function outputUsage(counts: Counts | undefined): LanguageModelV3Usage | undefined {
+  return counts?.output === undefined ? undefined : usageOf({ output: counts.output })
+}
+
+/**
+ * Vibe's `stopReason` in the AI SDK's vocabulary. Every deliberate ending is a
+ * `stop` for the host: `other` reads as an unknown reason there and is reported
+ * as a provider failure.
+ */
 export function finishReason(stopReason: string | undefined): FinishReason {
   switch (stopReason) {
     case "end_turn":
+    case "cancelled":
+    case "refusal":
+    case "max_turn_requests":
       return "stop"
     case "max_tokens":
       return "length"

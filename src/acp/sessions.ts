@@ -12,7 +12,7 @@
 // retirement before it respawns. A process this plugin did not start is never
 // signalled.
 
-import { createHash } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import { statSync } from "node:fs"
 import { isAbsolute } from "node:path"
 import type { LanguageModelV3Prompt, LanguageModelV3Usage } from "@ai-sdk/provider"
@@ -22,6 +22,7 @@ import {
   STORAGE_SESSION,
   TOOL_STEERS,
   UTILITY_SETTING,
+  VIBE_IDENTITY,
   bridgeNote,
   parseMode,
   type ApprovalMode,
@@ -36,6 +37,7 @@ import {
   type PermissionAnswer,
   type PermissionRequest,
   type PromptResponse,
+  type RetryingNotification,
   type SessionResponse,
   type WorkspaceTrust,
   workspaceTrust,
@@ -57,6 +59,7 @@ import {
   NOTICE,
   ACP_IMAGE_TYPES,
   canonicalBase64,
+  commandPrompt,
   content,
   decodedBytes,
   followUp,
@@ -72,6 +75,7 @@ import {
   countsFromUpdate,
   finishReason,
   lastCallUsage,
+  outputUsage,
   sameCounts,
   type Counts,
   type TurnEvent,
@@ -116,6 +120,8 @@ export interface Launcher {
   readonly binary: string | undefined
   readonly args?: readonly string[]
   readonly env: NodeJS.ProcessEnv
+  /** Windows containment mode (ARCHITECTURE §3.5); absent is the Job Object. */
+  readonly containment?: "job" | "taskkill"
   /** Test seam for the containment refusal path. */
   readonly seam?: SpawnSeam
 }
@@ -144,6 +150,12 @@ export interface SessionOptions {
   /** How the private bridge is run; required when `hostTools` is set. */
   readonly bridge?: BridgeOptions
   /**
+   * Windows containment (ARCHITECTURE §3.5): absent and `"job"` own the child with
+   * a Job Object, where a child that cannot be contained is refused; `"taskkill"`
+   * is the explicit job-less opt-in. POSIX ignores it either way.
+   */
+  readonly containment?: "job" | "taskkill"
+  /**
    * The host's permission surface (`ctx.permission.reply`), used to reject the
    * one request an ask on a parked bridged call published, as soon as it is
    * published (ARCHITECTURE §4.6). `permission.allows` is not forwarded to
@@ -162,6 +174,14 @@ export interface PermissionWatch {
 const CANCEL_SETTLE_MS = 5_000
 
 /**
+ * The waits before each resend of a prompt a stale turn refused (§3.1). Cancelling that
+ * turn is a notification, so its teardown answers the first resends with the same
+ * refusal; the waits outlast a teardown that only needs a moment, and the five of them
+ * are the whole budget this recovery gets: 7.75 s.
+ */
+const ORPHAN_BACKOFF_MS: readonly number[] = [250, 500, 1_000, 2_000, 4_000]
+
+/**
  * The updates Vibe emits only after it has taken a prompt (§3.1). Anything absent
  * here is bookkeeping it sends on its own schedule — `usage_update` also follows a
  * cancel, a stats flush and a session load, `available_commands_update` follows
@@ -176,6 +196,14 @@ const ACCEPTANCE = new Set([
   "tool_call_update",
   "plan",
 ])
+
+/**
+ * The updates that describe a turn rather than the session (§3.1): what a prompt accepted
+ * makes Vibe stream, and the counters it reports for it. `session/update` also carries
+ * session-level bookkeeping — a pushed selector, a title, the command list — which belongs
+ * to no turn and is read even while one is being recovered from.
+ */
+const TURN_UPDATES = new Set([...ACCEPTANCE, "usage_update"])
 
 /**
  * What storage keeps for one OpenCode session (§3.1): the Vibe session id and
@@ -243,6 +271,19 @@ interface Live {
   messages?: number
   /** The marker this turn wrote, kept so an unsettled turn blocks the next one here too. */
   marker?: { readonly inflight: Seen & { readonly wakes?: readonly string[] }; readonly prior?: Seen; readonly messages?: number }
+  /**
+   * Where the entry stood before this turn's prompt left: the counts and the notification
+   * ids the row had already committed. A request Vibe never admitted is put back here,
+   * because the abandoned turn's teardown can otherwise leave the entry counting a message
+   * that was never sent (§3.1).
+   */
+  prior?: { readonly seen?: Seen; readonly messages?: number; readonly wakes?: readonly string[] }
+  /**
+   * Set while this turn waits out a refusal a stale turn has to finish paying for. That
+   * turn's own teardown arrives as this session's updates, so until an attempt is admitted
+   * none of them is evidence for this turn (§3.1).
+   */
+  recovering?: boolean
   /** Set by the first notification after the prompt: Vibe took the request. */
   acknowledged?: boolean
   /** The durable write that acknowledgement issued, joined before the turn records. */
@@ -259,8 +300,12 @@ interface Live {
   before?: Counts
   /** Vibe's measurement of its newest model call (`usage_update.used`), if any. */
   context?: number
-  /** Set while the prompt request is in flight, so only its own updates count. */
-  prompting?: boolean
+  /**
+   * The baseline this turn's counters are measured from, set only when a retirement took
+   * the entry's copy away with the child: the turn still reports against it, while the
+   * entry starts the next turn from whatever it loads (§3.6).
+   */
+  baseline?: Counts
   /**
    * Resolves when a cancelled turn abandons its prompt: a retired child may never
    * answer it, so the turn must not wait for a reply that cannot come (§3.5).
@@ -271,6 +316,14 @@ interface Live {
   readonly done: Promise<void>
   /** The background-notification ids this turn's prompt delivers (§3.9). */
   wakes?: readonly string[]
+  /**
+   * The inbox ids of the steers this turn recorded because a steer arrived before Vibe
+   * had taken it: there was nothing to cancel yet, so the turn cancels on the first
+   * evidence that Vibe is running it (§3.5). An id the host cancels leaves the set, and a
+   * set that empties is the record gone: the turn fires nothing for a message nobody will
+   * send. Present only while it holds something.
+   */
+  steer?: Set<string>
 }
 
 interface Entry {
@@ -308,10 +361,11 @@ interface Entry {
    */
   stale?: string
   /**
-   * How many user messages this Vibe session has accepted (§3.1). One prompt carries
-   * one text block, so an accepted prompt adds exactly one — seed or follow-up — and a
-   * full replay shows exactly that many. It is what tells two identical messages apart,
-   * and it is `undefined` for a row written before the count was kept.
+   * How many user messages this Vibe session has accepted (§3.1): one per accepted
+   * prompt — seed or follow-up — except a command prompt, which the runtime answers from
+   * its own handler and journals no user message for (`start`). A full replay shows
+   * exactly that many. It is what tells two identical messages apart, and it is
+   * `undefined` for a row written before the count was kept.
    */
   messages?: number
   /**
@@ -349,6 +403,26 @@ interface Entry {
    */
   wakes?: string[]
   live?: Live
+}
+
+/**
+ * One child started before any session asked for it (ARCHITECTURE §3.1), so a session's
+ * first turn does not pay the runtime's cold start. It is contained the moment it
+ * starts, like every other child, and it never opens a Vibe session: it waits for the
+ * entry that adopts it, and `dispose` ends it with the rest of this owner's trees.
+ *
+ * The callbacks `warm` binds read `target` rather than the registry, because the spare is
+ * cleared the moment it is adopted: an update, a retry notice or a permission that
+ * arrived before adoption has no session to belong to and is dropped, and every one that
+ * arrives afterwards reaches exactly the entry that adopted it.
+ */
+interface Spare {
+  readonly client: AcpClient
+  /** The directory it was warmed for; a session elsewhere never adopts it. */
+  readonly cwd: string
+  /** The handshake, awaited by the adopter instead of a second process being started. */
+  readonly ready: Promise<void>
+  target?: Entry
 }
 
 /**
@@ -581,11 +655,30 @@ export class Sessions {
   private readonly parks = new Map<string, Park>()
   private parkSeq = 0
   /**
+   * Plans published so far, so no two `todowrite` ids repeat within one plugin
+   * instance (§3.6). It lives on `Sessions`, not on the turn, for the same reason
+   * `parkSeq` does: the panel outlives the turn that last wrote it.
+   */
+  private planSeq = 0
+  /**
+   * This instance's half of a plan id. `planSeq` starts at 1 again after a reload, and a
+   * reload goes on serving the same OpenCode session, so the counter alone would hand the
+   * host an id it has already seen. Six hex characters keep that out of reach; the id is
+   * only ever an identifier the panel settles.
+   */
+  private readonly planTag = randomBytes(3).toString("hex")
+  /**
    * Background-notification ids seen on the bus but not yet delivered, per
    * OpenCode session (§3.9). The `context` hook intersects this with a
    * request's message ids; the turn that delivers them commits and removes them.
    */
   private readonly pendingWakes = new Map<string, Set<string>>()
+  /**
+   * The message ids of the request the host is building, per OpenCode session (§3.5).
+   * The `context` hook writes it before the turn exists, and a steer whose inbox id is
+   * in it is that turn's own message, never a reason to cancel.
+   */
+  private readonly serving = new Map<string, readonly string[]>()
   /** The tools the host offered each session, as the last request carried them. */
   private readonly tools = new Map<string, readonly BridgeTool[]>()
   /** Sessions whose passed tools already carried no `subagent`, so it is said once. */
@@ -599,8 +692,12 @@ export class Sessions {
    */
   private skill?: string
   private disposed = false
+  /** The one pre-started child this instance holds, until a session adopts it (§3.1). */
+  private spare?: Spare
+  private readonly options: SessionOptions
 
-  constructor(private readonly options: SessionOptions) {
+  constructor(options: SessionOptions) {
+    this.options = options
     if (options.hostTools !== undefined) {
       if (!options.bridge) throw new Error("vibe-agent: `hostTools` is set but no bridge runtime was provided")
       this.bridge = new Bridge(options.bridge, {
@@ -647,12 +744,12 @@ export class Sessions {
   }
 
   /**
-   * What a new session's system block opens with: the bridge note, or nothing while the
-   * bridge is off — with no bridge there is nothing to reach, and a sentence naming tools
-   * the session does not have is worse than none (§4.6).
+   * What a new session's system block opens with: the identity paragraph every seed
+   * carries, then the bridge note while the bridge is on (§4.6). With no bridge there is
+   * nothing to reach, so naming those tools would name tools the session does not have.
    */
-  private seedNote(): string | undefined {
-    return this.bridge === undefined ? undefined : bridgeNote(this.skill)
+  private seedNote(): string {
+    return this.bridge === undefined ? VIBE_IDENTITY : `${VIBE_IDENTITY}\n${bridgeNote(this.skill)}`
   }
 
   /**
@@ -712,6 +809,7 @@ export class Sessions {
     this.closed.add(sessionID)
     this.abandonParks(sessionID, `session stopped: ${reason}`)
     this.pendingWakes.delete(sessionID)
+    this.serving.delete(sessionID)
     this.tools.delete(sessionID)
     const entry = this.entries.get(sessionID)
     if (!entry) return
@@ -728,6 +826,9 @@ export class Sessions {
     await Promise.all(entries.map((entry) => (entry.live ? this.fence(entry.live, "dispose") : undefined)))
     await Promise.all(entries.map((entry) => this.retire(entry, "graceful")))
     this.entries.clear()
+    // No session owns the spare, so it is not in `entries`: `stopAll` below ends it with
+    // every other tree of this owner (§3.5), and the reference goes with them.
+    this.spare = undefined
     await Promise.allSettled(this.pending)
     const results = await stopAll(this.owner).catch(() => undefined)
     for (const result of results?.values() ?? []) {
@@ -1032,17 +1133,24 @@ export class Sessions {
     const seeded = users[inflight.count - 1]
     // A row with a delivered count was a follow-up: its payload is the messages the
     // marker added. A row without one describes a seed, whose text is the transcript.
-    const expected = prior === undefined ? seeded : followUp(users.slice(prior.count, inflight.count))
+    const payload = prior === undefined ? undefined : users.slice(prior.count, inflight.count)
+    const expected = payload === undefined ? seeded : followUp(payload)
+    // What that payload added to the history, recomputed from the same prompt: a command
+    // turn adds nothing (`start`, `commandPrompt`), every other one adds exactly one user
+    // message.
+    const command = payload === undefined ? undefined : commandPrompt(payload)
+    const adds = command === undefined ? 1 : 0
     // The text alone cannot tell a repeat apart: "Continue" sent twice renders the
     // same, so a replay ending with the *earlier* occurrence would look like proof.
-    // One accepted prompt adds exactly one user message, so the replay has to show
-    // one more than the marker started from as well.
+    // So the replay has to show what the payload added as well — and for a command, that
+    // is nothing: no history entry exists to end it, only the count it started from.
     const proven =
-      last !== undefined &&
-      expected !== undefined &&
       unverified.messages !== undefined &&
-      (entry.replayed?.length ?? 0) === unverified.messages + 1 &&
-      (prior === undefined ? seedEndsWith(last, expected) : last === expected)
+      (entry.replayed?.length ?? 0) === unverified.messages + adds &&
+      (command !== undefined ||
+        (last !== undefined &&
+          expected !== undefined &&
+          (prior === undefined ? seedEndsWith(last, expected) : last === expected)))
     if (!proven) {
       throw new Refused(
         "vibe-agent: the saved Vibe session was reopened, but its replay does not contain the message the " +
@@ -1059,7 +1167,7 @@ export class Sessions {
       entry.wakes = unverified.wakes
       for (const id of unverified.wakes) this.pendingWakes.get(entry.sessionID)?.delete(id)
     }
-    const stored = await this.persist(entry, inflight, unverified.messages + 1)
+    const stored = await this.persist(entry, inflight, unverified.messages + adds)
     if (stored !== undefined) {
       // The recovery could not be recorded, so this session is still unproven: the turn
       // must not run on it, and this process keeps reading it as unsettled instead of
@@ -1104,6 +1212,31 @@ export class Sessions {
           "nothing was sent to Vibe. Send the message again once storage is available.",
       )
     }
+  }
+
+  /**
+   * Puts the entry back where this turn's prompt found it (§3.1). A request Vibe never
+   * admitted delivered nothing, so nothing of it may stay: the counts it advanced, and the
+   * notification ids an acknowledgement it provoked committed. Without this the row would
+   * claim a message the user never got, and — worse than a wrong count — the next turn
+   * would treat that message as sent and never send it.
+   *
+   * The row itself is put back by `unmark`, which writes the entry this restores.
+   */
+  private rewind(entry: Entry, live: Live): void {
+    const prior = live.prior
+    if (prior === undefined) return
+    entry.seen = prior.seen
+    entry.messages = prior.messages
+    if (live.wakes === undefined || live.wakes.length === 0) return
+    // An id this request carried that the row had already committed stays committed; one it
+    // did not goes back to the pending set the `context` hook publishes from, because the
+    // delivery it was recorded for never happened (§3.9).
+    const known = new Set(prior.wakes ?? [])
+    const pending = this.pendingWakes.get(entry.sessionID) ?? new Set<string>()
+    for (const id of live.wakes) if (!known.has(id)) pending.add(id)
+    if (pending.size > 0) this.pendingWakes.set(entry.sessionID, pending)
+    entry.wakes = prior.wakes === undefined ? undefined : [...prior.wakes]
   }
 
   /**
@@ -1176,6 +1309,8 @@ export class Sessions {
     input.signal.addEventListener("abort", onAbort, { once: true })
     let failure: unknown
     let response: PromptResponse | undefined
+    /** The child this turn's prompt went to, so a retirement is visible at settle time. */
+    let child: AcpClient | undefined
     try {
       // A lineage restart begins on a child of its own: the old Vibe session's
       // child is retired before the seeded session opens (§3.4).
@@ -1196,16 +1331,23 @@ export class Sessions {
       // What is still undelivered is derived here, not in `turn`: `confirm` can move
       // the delivered count after that plan was made.
       const delivered = entry.seen?.count ?? 0
-      const text = plan.seedSession ? plan.seed() : followUp(plan.all.slice(delivered))
+      const undelivered = plan.all.slice(delivered)
+      const text = plan.seedSession ? plan.seed() : followUp(undelivered)
       // The images of exactly the messages this prompt delivers, and only when the
       // runtime advertised that it takes them (ARCHITECTURE §3.2). It is the same
       // slice as the text above: a new session carries the images of the messages that
       // seeded it, a later turn carries only its own, and a lineage restart starts from
       // a cleared count, so its seed carries the images still visible in the history
       // it re-sends — never one the host has already dropped from that history.
-      const images = !client.capabilities.image
-        ? []
-        : plan.images.slice(delivered).flat().slice(0, MAX_IMAGES_PER_PROMPT)
+      //
+      // A command prompt carries none: the text is the bare command line, so the label
+      // that stood for the attachment is gone with the wrapper, and a command handler
+      // reads no attachments. A seed keeps them — its text is never a command prompt.
+      const command = plan.seedSession ? undefined : commandPrompt(undelivered)
+      const images =
+        !client.capabilities.image || command !== undefined
+          ? []
+          : plan.images.slice(delivered).flat().slice(0, MAX_IMAGES_PER_PROMPT)
       if (text.length === 0) {
         throw new Refused(
           "vibe-agent: this request adds no user message to the conversation, so nothing was sent to Vibe. If the " +
@@ -1219,7 +1361,13 @@ export class Sessions {
       // replay this guards against.
       const delivering = seenOf(plan.keys)
       live.seen = delivering
-      live.messages = entry.messages === undefined ? undefined : entry.messages + 1
+      // A command prompt adds no user message to Vibe's history: the runtime answers it from
+      // its own handler, and only a prompt that became a journal entry is what a
+      // `session/load` replay carries. The count is what `confirm` proves a stranded marker
+      // against, so it stays where the history is — `seen` still advances, because the
+      // message was delivered.
+      const adds = command === undefined ? 1 : 0
+      live.messages = entry.messages === undefined ? undefined : entry.messages + adds
       // The in-flight marker exactly as `mark` writes it into the row, so the in-memory
       // reading and the durable one agree. `pending` is not part of it: that set lives in
       // `pendingWakes`, and `mark` writes the row's copy from there.
@@ -1232,6 +1380,10 @@ export class Sessions {
         ...(entry.seen === undefined ? {} : { prior: entry.seen }),
         ...(entry.messages === undefined ? {} : { messages: entry.messages }),
       }
+      // Where the entry stands before this prompt. `marker` above is the row's shape and
+      // only this one carries the ids the row had already committed, which a request Vibe
+      // never admitted has to give back (§3.1).
+      live.prior = { seen: entry.seen, messages: entry.messages, wakes: entry.wakes }
       await this.mark(entry, delivering, live.wakes)
       try {
         // The mark is the last wait before the prompt, and a cancel can land inside
@@ -1244,10 +1396,15 @@ export class Sessions {
         await this.unmark(entry)
         throw error
       }
-      live.prompting = true
+      // The child this turn's prompt goes to, so the settle block can tell a kept child
+      // from a retired one: `retire` clears the entry's child (§3.6).
+      child = client
       const pending = this.dispatch(client, entry, opened.sessionId, content(text, images), live)
       // Dispatched from here on: the prompt is out, but only Vibe's evidence — or its
-      // answer — establishes that it was taken, which is what the record follows.
+      // answer — establishes that it was taken, which is what the record follows. A steer
+      // recorded before this point is not cancelled here: a cancel now would race the
+      // turn's own start and be dropped, so `update` sends it when Vibe shows it is
+      // running (§3.5).
       live.delivered = true
       live.pending = pending
       // A prompt the client abandons never answers, so the turn races its own
@@ -1269,20 +1426,30 @@ export class Sessions {
     } catch (error) {
       failure = error
     } finally {
-      live.prompting = false
       input.signal.removeEventListener("abort", onAbort)
       // Every terminal path joins the outstanding assertions before anything else.
       await this.joinFibers(live)
       // The acknowledgement's write is joined before this turn records its own: a
       // late one must never land on top of a newer row.
       if (live.ack) await live.ack
-      // A request Vibe answered with a protocol error never ran, so its record is
-      // taken back rather than counted: the messages stay undelivered and the next
-      // attempt sends them. Anything else — an abort, a fence, a child that died —
-      // leaves the marker for `confirm` to settle against a replay.
-      const unmarked =
-        live.delivered && live.accepted !== true && !live.fenced.value && refusedBeforeAdmission(failure)
-      if (unmarked) await this.unmark(entry)
+      // A request Vibe refused before a turn started never ran — a protocol error, or the
+      // stale-turn refusal the resends could not outlast — so its record is taken back
+      // rather than counted: the messages stay undelivered and the next attempt sends
+      // them. Anything else — an abort, a fence, a child that died — leaves the marker for
+      // `confirm` to settle against a replay.
+      //
+      // That stale-turn refusal is taken back on its own evidence, whatever this turn looks
+      // like by then: it is raised before Vibe starts a turn, so the abandoned turn's
+      // teardown may have set `accepted` and written a row that claims the message, and
+      // neither is true. The entry goes back to where the prompt found it and the row with
+      // it, so nothing is recorded as delivered that the next turn would then skip (§3.1).
+      const spent = live.delivered && turnStillRunning(failure)
+      if (spent) {
+        this.rewind(entry, live)
+        await this.unmark(entry)
+      } else if (live.delivered && live.accepted !== true && !live.fenced.value && refusedBeforeAdmission(failure)) {
+        await this.unmark(entry)
+      }
       // Anything else that was dispatched without being accepted keeps its marker, and
       // this process has to read it exactly as a restarted one would: `confirm` settles
       // it against a replay before another turn may run.
@@ -1290,21 +1457,39 @@ export class Sessions {
         entry.unverified = live.marker
       }
       // An accepted prompt delivered the notification ids it carried: they are
-      // committed to the in-memory ledger and persisted with the turn's row.
-      if (live.accepted === true) this.commitWakes(entry, live)
-      const stored =
-        live.accepted === true ? await this.persist(entry, seenOf(plan.keys), live.messages) : undefined
-      // A turn that settled for any reason still consumed what Vibe counted: the
-      // next turn's delta starts where this one ended (§3.6).
-      const cumulative = countsFromResponse(response?.usage) ?? live.usage
-      const usage = lastCallUsage(cumulative, live.before, live.context, entry.baseline) ?? EMPTY_USAGE
-      // A snapshot that omits a counter leaves that counter's baseline where it
-      // was, so the omission never becomes a spike in a later turn.
-      entry.baseline = carryCounters(cumulative, entry.baseline)
+      // committed to the in-memory ledger and persisted with the turn's row. A request
+      // taken back above accepted nothing, whatever the teardown made `accepted` say.
+      const taken = live.accepted === true && !spent
+      if (taken) this.commitWakes(entry, live)
+      const stored = taken ? await this.persist(entry, seenOf(plan.keys), live.messages) : undefined
       // A fenced turn is not over until its cancellation path has decided whether
       // the child is kept: otherwise the next turn on this session could start
       // while the retirement is in flight and reuse a child being terminated.
       if (live.stop) await live.stop
+      // Then, and only then, what the turn counted. Vibe sends `usage_update`
+      // fire-and-forget (`vibe/acp/agent.py:1947`), so a snapshot that lands across the
+      // fence above is absorbed by `update` while the turn is still the live one; reading
+      // it here keeps the finish and the next baseline on that snapshot, and leaves only
+      // the synchronous emit between the baseline write and `finished`.
+      //
+      // A turn that settled for any reason still consumed what Vibe counted: the
+      // next turn's delta starts where this one ended (§3.6).
+      const cumulative = live.usage
+      // The baseline this turn's counters are measured from. A retirement takes the
+      // entry's copy away with the child, so `retire` leaves it on the turn (§3.6).
+      const baseline = live.baseline ?? entry.baseline
+      // The reply holds that turn's own delta, never the session's counters
+      // (`vibe/acp/agent.py:1906-1914`), so it can only speak for the output of a turn
+      // that reported no snapshot at all.
+      const usage =
+        lastCallUsage(cumulative, live.before, live.context, baseline) ??
+        outputUsage(countsFromResponse(response?.usage)) ??
+        EMPTY_USAGE
+      // A snapshot that omits a counter leaves that counter's baseline where it
+      // was, so the omission never becomes a spike in a later turn. Only a child that is
+      // still there keeps this turn's counters: a retirement reset the baseline on
+      // purpose, and writing a dead child's counters back would override that reset.
+      if (child !== undefined && entry.child === child) entry.baseline = carryCounters(cumulative, baseline)
       // The finish is emitted from the state the turn ended in: a fence that raced
       // the closing path still reports a normal stop, never `other`, which OpenCode
       // reads as an unknown finish reason and reports as a provider failure.
@@ -1324,8 +1509,12 @@ export class Sessions {
    * running, and the session it is reopened in still reports that turn as active, so
    * every later prompt is refused with the same stale-turn message. Nothing of such a
    * prompt was admitted — Vibe raises before its turn starts — so cancelling the turn
-   * nobody is waiting for and sending the identical prompt once is safe, and cannot
-   * duplicate a user message. Exactly one retry: a second refusal is the user's to see.
+   * nobody is waiting for and sending the identical prompt is safe, and cannot
+   * duplicate a user message. The cancel happens once: it starts the turn's teardown,
+   * and repeating it cannot end that teardown any sooner. The resends wait it out,
+   * because `session/cancel` is asynchronous and Vibe refuses a prompt that arrives
+   * before it finishes with the very same message; a refusal that outlasts the bounded
+   * waits is the user's to read.
    */
   private async dispatch(
     client: AcpClient,
@@ -1341,11 +1530,58 @@ export class Sessions {
       // other refusal is what the user has to read.
       if (live.fenced.value || !turnStillRunning(error)) throw error
       this.note("turn.orphaned", { sessionID: entry.sessionID })
+      // From here until an attempt is admitted, this session's updates belong to the turn
+      // the cancel is ending, not to this one: the runtime forwards a turn no prompt waits
+      // on as ordinary updates of the same session (`vibe/acp/agent.py:857-861`), and none
+      // of them names the turn it came from, so `update` drops them while this holds (§3.1).
+      live.recovering = true
       await client.cancel(sessionId)
       // A stop that landed while the stale turn was being retired fences this turn,
       // so it is not answered with a prompt the user already asked to abandon.
       if (live.fenced.value) throw error
-      return await client.prompt(sessionId, prompt)
+      // The teardown the cancel started takes a moment, and the prompt that reaches Vibe
+      // before it ends is refused the same way, so the resend waits it out. Each attempt
+      // follows a bounded wait, and one that a fence ends is not attempted at all. Every
+      // refusal is raised before Vibe starts a turn, so no attempt can duplicate the
+      // user's message; the last one is thrown once the waits are spent.
+      let refusal: unknown = error
+      for (const [index, wait] of ORPHAN_BACKOFF_MS.entries()) {
+        await this.pause(live, wait)
+        if (live.fenced.value) throw refusal
+        this.note("turn.orphan_retry", { sessionID: entry.sessionID, attempt: index + 1 })
+        // Cleared before the resend is issued, never after it resolves: an attempt Vibe
+        // admits emits its own updates before it answers, so waiting for the answer would
+        // drop the turn that is actually running. A refusal sets it again for the next wait,
+        // which is where the teardown keeps arriving — so the only window left is the
+        // instant of one refused attempt, and a teardown update that lands inside it is
+        // undone with the turn, which is put back to where it stood (§3.1).
+        live.recovering = false
+        try {
+          return await client.prompt(sessionId, prompt)
+        } catch (retry) {
+          if (live.fenced.value || !turnStillRunning(retry)) throw retry
+          live.recovering = true
+          refusal = retry
+        }
+      }
+      throw refusal
+    }
+  }
+
+  /**
+   * Waits out one step of a stale turn's teardown, ending the moment this turn is fenced.
+   * The wait is polled in slices rather than slept whole, so a stop that lands inside it
+   * costs a slice instead of the rest of the backoff (§3.1, §3.5).
+   */
+  private async pause(live: Live, ms: number): Promise<void> {
+    const end = Date.now() + ms
+    while (!live.fenced.value) {
+      const left = end - Date.now()
+      if (left <= 0) return
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.min(25, left))
+        timer.unref?.()
+      })
     }
   }
 
@@ -1371,14 +1607,20 @@ export class Sessions {
       )
     }
     if (this.disposed || this.closed.has(entry.sessionID)) throw new Refused("vibe-agent: the session is closed")
+    // A spare warmed for this very directory is this entry's child, already contained
+    // and already initializing: adopting it is what the pre-start is for (§3.1).
+    const adopted = await this.adopt(entry, live)
+    if (adopted !== undefined) return adopted
     const client = AcpClient.start({
       binary: launcher.binary,
       args: launcher.args,
       cwd: entry.cwd,
       env: launcher.env,
+      containment: launcher.containment ?? this.options.containment,
       owner: this.owner,
       seam: launcher.seam,
       onUpdate: (notification) => this.update(entry, notification.sessionId, notification.update),
+      onRetrying: (notice) => this.retrying(entry, notice),
       onPermission: (request) => this.permission(entry, request),
     })
     entry.child = client
@@ -1392,6 +1634,119 @@ export class Sessions {
       throw error
     }
     return client
+  }
+
+  /**
+   * Starts one spare child for `cwd`, so the first turn of a session there does not wait
+   * for the runtime to boot (§3.1). Nothing happens while this instance already holds a
+   * spare, after dispose, or with no runtime to start.
+   *
+   * The child is contained by `AcpClient.start` before anything is sent, exactly as a
+   * spawned child is, and `stopAll(this.owner)` in `dispose` ends it. A child that cannot
+   * be contained is refused and killed there (§3.5); that refusal takes the spare with it
+   * and nothing else, because the pre-start is an optimisation — the turn that needs a
+   * child meets the same refusal itself, and it is the one that must fail closed.
+   */
+  warm(cwd: string): void {
+    const launcher = this.options.launcher
+    if (this.spare !== undefined || this.disposed || launcher.binary === undefined) return
+    // Declared before the client so its callbacks can name it: they read `spare.target`,
+    // which adoption sets, and do nothing until it is.
+    let spare: Spare | undefined
+    try {
+      const client = AcpClient.start({
+        binary: launcher.binary,
+        args: launcher.args,
+        cwd,
+        env: launcher.env,
+        containment: launcher.containment ?? this.options.containment,
+        owner: this.owner,
+        seam: launcher.seam,
+        onUpdate: (notification) => {
+          const target = spare?.target
+          if (target !== undefined) this.update(target, notification.sessionId, notification.update)
+        },
+        onRetrying: (notice) => {
+          const target = spare?.target
+          if (target !== undefined) this.retrying(target, notice)
+        },
+        onPermission: (request) => {
+          const target = spare?.target
+          // A spare opens no session, so an ask on one names no session of ours: it is
+          // cancelled rather than answered for some other entry. The fixture never asks
+          // before adoption, so no test reaches this branch — it is here because a
+          // `session/request_permission` needs an answer, and Vibe could send one at any
+          // time, including while the spare is still initializing.
+          return target === undefined ? Promise.resolve<PermissionAnswer>("cancelled") : this.permission(target, request)
+        },
+      })
+      const ready = client.initialize().then(() => undefined)
+      // An unadopted spare's failure is read by `adopt`, if a session ever asks for it.
+      // Rejecting here with no adopter would be an unhandled rejection, not a diagnosis.
+      void ready.catch(() => {})
+      spare = { client, cwd, ready }
+      this.spare = spare
+      this.note("child.warmed", { cwd })
+      client.onExit(() => this.spareExited(client))
+    } catch (error) {
+      this.note("child.spare-failed", { cwd, reason: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  /**
+   * Adopts the spare for this entry, or answers `undefined` when there is nothing this
+   * session may take (§3.1): a spare warmed for another directory, one that already
+   * exited, and one whose handshake failed all leave the turn to spawn as it always did.
+   * A spare that is still initializing is awaited rather than skipped, so a turn that
+   * arrives during its cold start never starts a second process beside it.
+   */
+  private async adopt(entry: Entry, live: Live): Promise<AcpClient | undefined> {
+    const spare = this.spare
+    if (spare === undefined || spare.cwd !== entry.cwd) return undefined
+    // It is this entry's child from here: a fence during the handshake retires it with
+    // `entry.child`, exactly as it retires a freshly spawned one.
+    this.spare = undefined
+    spare.target = entry
+    entry.child = spare.client
+    spare.client.onExit(() => this.exited(entry, spare.client))
+    try {
+      await spare.ready
+    } catch (error) {
+      // The handshake is the spare's problem, never the turn's: it is discarded and the
+      // session spawns as before. Its tree is ended first, because containment is not the
+      // soft part (§3.5).
+      this.note("child.spare-failed", {
+        sessionID: entry.sessionID,
+        reason: error instanceof Error ? error.message : String(error),
+      })
+      await this.retire(entry, "immediate")
+      // Containment is the one thing a spare never softens (§3.5): a tree that cannot be
+      // proven gone refuses the replacement instead of starting beside it.
+      await this.reap(entry)
+      if (live.fenced.value) throw cancelled()
+      return undefined
+    }
+    this.note("child.adopted", { sessionID: entry.sessionID })
+    // One behind it, so the next session's first turn is warm too.
+    this.warm(entry.cwd)
+    return spare.client
+  }
+
+  /** A spare that exits before adoption is dropped: the next turn spawns as usual. */
+  private spareExited(client: AcpClient): void {
+    const spare = this.spare
+    if (spare?.client !== client) return
+    this.spare = undefined
+    this.note("child.spare-exited", { cwd: spare.cwd })
+    // A dead child can still leave a tree behind, so it is ended like any other and its
+    // outcome reported the way a session's child reports it (§3.5).
+    client.terminate()
+    void client.close().then(
+      (teardown) => {
+        if (!teardown.confirmed) this.note("teardown.unconfirmed", { cwd: spare.cwd, note: teardown.note })
+      },
+      () => this.note("teardown.unconfirmed", { cwd: spare.cwd, note: "the close call threw" }),
+    )
   }
 
   /**
@@ -1665,45 +2020,99 @@ export class Sessions {
 
   // -------------------------------------------------------------------- stream
 
+  /**
+   * Vibe's own retry notice (`_session/retrying`): a text part in the turn it belongs to,
+   * the way §3.4's restart notice is one, so a retry has a reason on screen where the wait
+   * is spent. Only the turn that prompted into that session is its reader: a lineage
+   * restart retires the old child under a turn that is already live and has not prompted
+   * yet, so a notice still on that child's wire names the session the restart left behind.
+   */
+  private retrying(entry: Entry, notice: RetryingNotification): void {
+    const live = entry.live
+    // The rule the stream follows: a fenced, closing, finished, recovering or not-yet-delivered
+    // turn is not the one a notice from this session belongs to (§3.5). A steered turn is
+    // closing, and its retry is not something the user is waiting for any more; a recovering
+    // one has no turn of its own yet, so the notice can only be the abandoned turn's.
+    if (
+      live === undefined ||
+      live.fenced.value ||
+      live.closing.value ||
+      live.finished.value ||
+      live.recovering === true ||
+      !live.delivered
+    ) {
+      return
+    }
+    if (entry.vibeSessionId !== undefined && notice.sessionId !== entry.vibeSessionId) return
+    // Only a string category and detail are the notice; anything else would print as junk.
+    const category = valueOf(notice, "category")
+    const detail = valueOf(notice, "detail")
+    if (category === undefined || detail === undefined) return
+    live.emit({ type: "text", text: `\n[Vibe is retrying: ${category}: ${detail}]\n` })
+  }
+
   private update(entry: Entry, sessionId: string, update: Record<string, unknown> & { sessionUpdate?: string }): void {
     if (entry.vibeSessionId !== undefined && sessionId !== entry.vibeSessionId) return
     const live = entry.live
+    const kind = update.sessionUpdate
+    // A session reopened on a turn Vibe still calls running keeps forwarding that abandoned
+    // turn while it is torn down — its chunks, its tool calls, its plan and its counters
+    // (`vibe/acp/agent.py:857-861,898-901`) — and nothing in an ACP update names the turn it
+    // belongs to. So while this turn waits out a refusal, every update about a turn is
+    // dropped: it is not taken as acceptance, it fires no steer, it moves no counters, and
+    // it is not emitted into this turn's stream (§3.1, §3.5). Session-level bookkeeping
+    // still lands, because it describes the session and neither turn. The load replay is
+    // behind us by then, so nothing this turn needs is dropped with them.
+    if (live?.recovering === true && (kind === undefined || TURN_UPDATES.has(kind))) {
+      this.note("turn.orphan_update", { sessionID: entry.sessionID, update: kind })
+      return
+    }
     // The first notification that can only follow an accepted prompt is Vibe's own
     // evidence that it took the request, so the delivered count is recorded durably
     // right here — not only when the turn's bookkeeping finally runs.
-    const kind = update.sessionUpdate
     if (live?.delivered === true && kind !== undefined && ACCEPTANCE.has(kind)) live.accepted = true
     this.acknowledge(entry, live)
+    // A steer that arrived while this turn had nothing Vibe was running: this update is
+    // the first evidence that it is running the turn, so the cancel lands now (§3.5). It
+    // comes after `acknowledge`, which a closing turn would skip — and the acceptance this
+    // notification proves is exactly what makes the cancel safe to send. A steer the host
+    // cancelled in the meantime left the record, and an empty one fires nothing.
+    if (live?.steer !== undefined) this.steer(live)
     if (update.sessionUpdate === "usage_update") {
       const counts = countsFromUpdate(update)
       if (counts === undefined) return
       // A `usage_update` carries the session's cumulative counters. Before this
       // turn's prompt — and the load reply may land either side of it — that is the
-      // baseline; while the prompt is in flight it is this turn's last snapshot,
-      // with the one it displaced kept so the final call's prompt is their delta
-      // (§3.6). A repeat of the counters it already holds says nothing new and must
-      // not move that bracket.
+      // baseline; once the prompt is out it is this turn's last snapshot, with the one
+      // it displaced kept so the final call's prompt is their delta (§3.6). A repeat of
+      // the counters it already holds says nothing new and must not move that bracket.
       if (live?.delivered === true) {
-        if (live.prompting) {
-          // An omission says that counter did not move, so it keeps the value the
-          // turn already had: reading it as a zero would break the bracket.
-          const next = carryCounters(counts, live.usage ?? entry.baseline) ?? counts
-          const seen = live.usage
-          // A measurement describes the snapshot it arrived with. Once another
-          // snapshot is newest, the call the old `used` measured is no longer the
-          // newest one, so it cannot anchor this bracket. A repeat of the same
-          // counters is still the same call and keeps its measurement.
-          if (seen === undefined) {
-            live.before = entry.baseline
-            live.context = undefined
-          } else if (!sameCounts(seen, next)) {
-            live.before = seen
-            live.context = undefined
-          }
-          live.usage = next
-          const measured = contextFromUpdate(update)
-          if (measured !== undefined) live.context = measured
+        // Vibe sends `usage_update` fire-and-forget (`vibe/acp/agent.py:1947`), so a
+        // turn's last snapshot can land after its reply, when nothing is prompting.
+        // Until the turn has reported it is still that turn's newest snapshot, and
+        // afterwards only the baseline the next turn starts from can move.
+        if (live.finished.value) {
+          entry.baseline = carryCounters(counts, entry.baseline)
+          return
         }
+        // An omission says that counter did not move, so it keeps the value the
+        // turn already had: reading it as a zero would break the bracket.
+        const next = carryCounters(counts, live.usage ?? entry.baseline) ?? counts
+        const seen = live.usage
+        // A measurement describes the snapshot it arrived with. Once another
+        // snapshot is newest, the call the old `used` measured is no longer the
+        // newest one, so it cannot anchor this bracket. A repeat of the same
+        // counters is still the same call and keeps its measurement.
+        if (seen === undefined) {
+          live.before = entry.baseline
+          live.context = undefined
+        } else if (!sameCounts(seen, next)) {
+          live.before = seen
+          live.context = undefined
+        }
+        live.usage = next
+        const measured = contextFromUpdate(update)
+        if (measured !== undefined) live.context = measured
         return
       }
       entry.baseline = carryCounters(counts, entry.baseline)
@@ -1754,6 +2163,24 @@ export class Sessions {
       case "tool_call":
       case "tool_call_update": {
         this.track(live, update)
+        return
+      }
+      case "plan": {
+        // A plan has no stream part of its own: OpenCode's panel reads a host
+        // `todowrite` and nothing else (`packages/tui/src/util/todo.ts`), so it
+        // arrives as that call and is settled in the same breath — a todo write the
+        // host must not run itself (§3.6). Only the two fields that panel reads
+        // travel; a plan entry's `priority` has no reader on that side.
+        //
+        // A closing turn publishes none: a steer ends the turn whose panel this was, and
+        // a todo write the turn did not finish would outlive it, like the text it sends.
+        if (live.closing.value) return
+        const entries = update.entries
+        if (!Array.isArray(entries)) return
+        const todos = entries.map(({ content, status }) => ({ content, status }))
+        const id = `vibe-plan-${this.planTag}-${++this.planSeq}`
+        live.emit({ type: "tool-call", id, tool: "todowrite", input: { todos } })
+        live.emit({ type: "tool-result", id, tool: "todowrite", text: "", isError: false })
         return
       }
       default:
@@ -1890,7 +2317,8 @@ export class Sessions {
    * `other` becomes `unknown` and is reported as invalid output
    * (`core/src/aisdk.ts:895-897`, `core/src/session/runner/step.ts:212-222`) — and a
    * failed one stays `other` because its error is thrown separately and must not be
-   * hidden behind a normal stop.
+   * hidden behind a normal stop. Both come from `finishReason`, so this path and a
+   * turn that answered share one mapping.
    */
   private stopped(live: Live, reason: "cancelled" | "failed", usage: LanguageModelV3Usage): void {
     if (live.finished.value) return
@@ -1898,7 +2326,7 @@ export class Sessions {
     // What Vibe already counted is not lost because the turn ended early: the
     // counters the turn did report travel with its finish.
     if (usage !== EMPTY_USAGE) live.emit({ type: "usage", usage })
-    live.emit({ type: "finish", reason: reason === "cancelled" ? "stop" : "other", raw: reason })
+    live.emit({ type: "finish", reason: finishReason(reason), raw: reason })
   }
 
   // --------------------------------------------------------------- permissions
@@ -1954,7 +2382,10 @@ export class Sessions {
       metadata: { provider: "vibe-agent", tool: mapping.tool },
     }))
     const outcome = await decide(this.options.assert, asserts, live.fibers)
-    if (outcome === "interrupted" || live.fenced.value) return "cancelled"
+    // A steer or a fence that landed while this decision ran closes the turn, and a grant
+    // must not reach a runtime nobody is waiting for: the ask is answered `cancelled` even
+    // though the assertion itself allowed (§3.5, §4.6).
+    if (outcome === "interrupted" || live.fenced.value || live.closing.value) return "cancelled"
     if (outcome === "rejected") {
       // A plain rejection ends the step: fence the turn before answering, so the
       // rejection reaches a Vibe that is already being cancelled.
@@ -1990,7 +2421,10 @@ export class Sessions {
       this.note("park.refused", { sessionID, tool: call.tool, reason: "not advertised" })
       return
     }
-    if (!live || live.fenced.value || live.finished.value) {
+    // A turn that is closing takes no new park: a steer closes it while the call that
+    // passed its ask is still on its way here, and injecting into it would end a stream
+    // the host is already abandoning (§3.5, §4.6).
+    if (!live || live.fenced.value || live.finished.value || live.closing.value) {
       transport.reply(call.rpcId, {
         ok: false,
         isError: true,
@@ -2044,6 +2478,12 @@ export class Sessions {
     }
     this.parks.set(park.key, park)
     live.emit({ type: "host-call", id: park.toolCallId, tool: call.tool, input: call.input })
+    // This request's stream ends here, so what the turn has already used travels with
+    // it: the continuation re-derives the turn from where the park left off, and its
+    // own report is then only the remainder (§3.6).
+    const usage = lastCallUsage(live.usage, live.before, live.context, entry.baseline)
+    if (usage !== undefined) live.emit({ type: "usage", usage })
+    entry.baseline = carryCounters(live.usage, entry.baseline)
     live.emit({ type: "finish", reason: "tool-calls", raw: "tool-calls" })
     this.note("park.injected", { sessionID, toolCallId: park.toolCallId, tool: call.tool, rpcId: call.rpcId })
   }
@@ -2268,31 +2708,90 @@ export class Sessions {
   }
 
   /**
-   * `session.inbox.enqueued` (ARCHITECTURE §3.9): a synthetic subagent
-   * notification is remembered per session until a request delivers it. Only
-   * the notification id is kept — never the child session, state or text.
+   * The host's inbox events (ARCHITECTURE §3.5, §3.9). An enqueued synthetic subagent
+   * notification is remembered per session until a request delivers it — only the
+   * notification id is kept, never the child session, state or text. A user message the
+   * host enqueued (or promoted) as a `steer` cancels the running turn so the request
+   * that follows carries it, and a cancellation takes back what the two events above
+   * recorded (`withdraw`). Everything else changes nothing: a queued delivery, an item
+   * of another kind, the turn's own message, a session with no live turn.
    */
-  inboxEnqueued(data: unknown): void {
-    if (this.bridge === undefined) return
+  inboxEvent(
+    type: "session.inbox.enqueued" | "session.inbox.cancelled" | "session.inbox.delivery.changed",
+    data: unknown,
+  ): void {
     const record = data as
       | {
           sessionID?: unknown
           inboxID?: unknown
-          item?: { type?: unknown; payload?: { metadata?: { source?: unknown } } }
+          delivery?: unknown
+          item?: { type?: unknown; delivery?: unknown; payload?: { metadata?: { source?: unknown } } }
         }
       | undefined
     if (typeof record?.sessionID !== "string" || typeof record.inboxID !== "string") return
-    if (record.item?.type !== "synthetic" || record.item.payload?.metadata?.source !== "subagent") return
-    // An id the ledger already commits was delivered: publishing it again would refuse
-    // every later request that still carries it (§3.9). Before `restore` has read the
-    // row this reading is empty; `restore` subtracts the row's committed ids from the
-    // set for that case.
-    const committed = this.entries.get(record.sessionID)?.wakes
-    if (committed !== undefined && committed.includes(record.inboxID)) return
-    const set = this.pendingWakes.get(record.sessionID) ?? new Set<string>()
-    set.add(record.inboxID)
-    this.pendingWakes.set(record.sessionID, set)
-    this.note("wake.enqueued", { sessionID: record.sessionID, notification: record.inboxID })
+    const { sessionID, inboxID } = record
+    if (type === "session.inbox.cancelled") {
+      this.withdraw(sessionID, inboxID)
+      return
+    }
+    if (type === "session.inbox.enqueued" && record.item?.type === "synthetic") {
+      // The wake ledger is the bridge's (§3.9): with it off nothing reads it, and a
+      // synthetic item is a background result, never a steer.
+      if (this.bridge === undefined || record.item.payload?.metadata?.source !== "subagent") return
+      // An id the ledger already commits was delivered: publishing it again would refuse
+      // every later request that still carries it (§3.9). Before `restore` has read the
+      // row this reading is empty; `restore` subtracts the row's committed ids from the
+      // set for that case.
+      const committed = this.entries.get(sessionID)?.wakes
+      if (committed !== undefined && committed.includes(inboxID)) return
+      const set = this.pendingWakes.get(sessionID) ?? new Set<string>()
+      set.add(inboxID)
+      this.pendingWakes.set(sessionID, set)
+      this.note("wake.enqueued", { sessionID, notification: inboxID })
+      return
+    }
+    const steer =
+      type === "session.inbox.enqueued"
+        ? record.item?.type === "user" && record.item.delivery === "steer"
+        : record.delivery === "steer"
+    if (!steer) return
+    // The host publishes an enqueued event for every prompt — the one that starts the
+    // running turn included — and the inbox id is the message id, so a steer the request
+    // being served already carries is that turn's own message (§3.5).
+    if (this.serving.get(sessionID)?.includes(inboxID) === true) return
+    const live = this.entries.get(sessionID)?.live
+    if (live === undefined) return
+    this.steer(live, inboxID)
+  }
+
+  /**
+   * The host cancelled an inbox message (ARCHITECTURE §3.5, §3.9). A notification id no
+   * request has carried yet leaves the pending set, so the `context` hook publishes
+   * nothing for a result the user withdrew; a committed id is not pending and the row that
+   * holds it is never touched here. A steer this turn recorded before Vibe took it leaves
+   * that record too, and a record that empties fires nothing: the turn it would have
+   * cancelled has no message left to replace it, so cancelling would end it for nothing. A
+   * steer that already sent its cancel is not undone — the turn is closing on it, and the
+   * message travels to Vibe in the request the host sends next.
+   */
+  private withdraw(sessionID: string, inboxID: string): void {
+    this.pendingWakes.get(sessionID)?.delete(inboxID)
+    const live = this.entries.get(sessionID)?.live
+    const recorded = live?.steer
+    if (live === undefined || recorded === undefined || !recorded.delete(inboxID)) return
+    if (recorded.size > 0) return
+    live.steer = undefined
+    this.note("turn.steer_withdrawn", { sessionID })
+  }
+
+  /**
+   * The message ids of the request the host is building, read from the `context` hook
+   * before the request reaches `run()`. Held per session rather than on the entry,
+   * because the hook runs before the entry a turn creates exists, and a turn's own
+   * message must not cancel it (ARCHITECTURE §3.5).
+   */
+  requestIds(sessionID: string, ids: readonly string[]): void {
+    this.serving.set(sessionID, ids)
   }
 
   /**
@@ -2363,6 +2862,60 @@ export class Sessions {
     live.abandon()
   }
 
+  /**
+   * Steers a running turn: the host enqueued a message as a `steer`, so this turn is
+   * cancelled for the prompt the host sends next (ARCHITECTURE §3.5). It is synchronous,
+   * so no await can ever sit before the cancel: one would let this turn end and the
+   * follow-up start, and the late cancel would then hit the turn carrying the steer.
+   * Nothing else is done to the turn either — the prompt's own `cancelled` answer ends it
+   * through the settle path, which joins the fibers and keeps the child: no settle bound,
+   * no retirement, no abandon.
+   *
+   * A turn Vibe has not taken yet is not cancelled: the runtime ignores `session/cancel`
+   * while no turn is active (`vibe/acp/session.py:40-43`), so the cancel would be dropped
+   * and this turn would close with nothing left to end it — every later ask answered
+   * `cancelled`, every later steer swallowed. Such a turn records the steer's inbox id
+   * instead, and `update` cancels on the first evidence that Vibe is running it. The id is
+   * what a later cancellation removes: an update that proves nothing yet leaves the record
+   * as it was, and an id the host withdraws before the turn runs leaves no reason to
+   * cancel at all.
+   */
+  private steer(live: Live, inboxID?: string): void {
+    if (live.fenced.value || live.closing.value) return
+    // A parked bridged call is answered by the continuation of the same request, which
+    // carries the steer too (§4.6): cancelling here would discard the native result.
+    const parked = [...this.parks.values()].some(
+      (park) => park.sessionID === live.sessionID && park.state === "injected",
+    )
+    if (parked) return
+    if (live.accepted !== true) {
+      // Called from `update` with no id, that is a record already made: nothing new to add.
+      if (inboxID === undefined) return
+      const recorded = live.steer ?? new Set<string>()
+      recorded.add(inboxID)
+      live.steer = recorded
+      return
+    }
+    const entry = this.entryOf(live)
+    const client = entry?.child
+    const vibeSessionId = entry?.vibeSessionId
+    if (client === undefined || vibeSessionId === undefined) return
+    // The cancel answers every steer recorded so far, so no record is left behind for a
+    // cancellation to withdraw: one that arrives now describes a fired steer.
+    live.steer = undefined
+    live.closing.value = true
+    this.note("turn.steered", { sessionID: live.sessionID })
+    // `cancel` never rejects and swallows its own transport failure, so the notice needs
+    // nothing awaited and nothing caught here.
+    void client.cancel(vibeSessionId)
+    // ACP requires every pending `session/request_permission` to be answered `cancelled`
+    // once the turn is cancelled, and joining the fibers is what answers an ask that is
+    // still up: its finalizers withdraw the host's approval instead of leaving a decision
+    // whose grant would reach a turn the user steered away from (§4.6). It is memoised, so
+    // the settle path joins this same one rather than interrupting twice.
+    void this.joinFibers(live)
+  }
+
   /** The entry a live turn belongs to, if the registry still holds it. */
   private entryOf(live: Live): Entry | undefined {
     const entry = this.entries.get(live.sessionID)
@@ -2393,6 +2946,12 @@ export class Sessions {
     entry.options = undefined
     entry.pinned = undefined
     entry.checkedModel = undefined
+    // The counters this child wrote are gone with it, so the entry starts the next turn
+    // from what it loads. The turn that already prompted this child still reports against
+    // them, so they move to it instead of being dropped (§3.6) — and only to it: a turn
+    // that has not prompted yet, as a lineage restart's does not, is measured from its own
+    // new session, never from the one this retirement is ending.
+    if (entry.live?.delivered === true && entry.live.baseline === undefined) entry.live.baseline = entry.baseline
     entry.baseline = undefined
     const closing = this.closing(entry, client, mode)
     entry.closing = closing
@@ -2509,17 +3068,22 @@ function loadFailure(sessionId: string, error: unknown): Refused {
  */
 const PRE_ADMISSION = new Set([-32600, -32601, -32602])
 
-/** Whether Vibe refused the request before anything could run (§3.1). */
+/**
+ * Whether Vibe refused the request before anything could run (§3.1). The stale-turn
+ * refusal is pre-admission on its own evidence: the runtime raises it instead of starting
+ * a turn, which is why the recovery may resend the prompt at all, so its request is taken
+ * back exactly like the codes that never reached a handler.
+ */
 function refusedBeforeAdmission(error: unknown): boolean {
   const code = (error as { readonly code?: unknown } | undefined)?.code
-  return typeof code === "number" && PRE_ADMISSION.has(code)
+  return (typeof code === "number" && PRE_ADMISSION.has(code)) || turnStillRunning(error)
 }
 
 /**
  * Whether Vibe refused the prompt because it still believes a turn is running — the
  * turn a crashed child cut off (§3.1). This refusal has no code of its own: it is the
  * runtime's own `RuntimeError` reaching the client as an internal error
- * (`vibe/app_server/session.py:358`, `vibe/acp/agent.py:884-894`), so it is recognised
+ * (`vibe/app_server/session.py:392`, `vibe/acp/agent.py:1025-1029`), so it is recognised
  * by its message and by nothing else.
  */
 function turnStillRunning(error: unknown): boolean {

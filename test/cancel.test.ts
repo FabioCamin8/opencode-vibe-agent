@@ -18,13 +18,27 @@ import {
   fakeJob,
   finish,
   harness,
+  MemoryStorage,
   settleTurn,
   text,
   userPrompt,
   waitFor,
+  type Harness,
+  type HarnessOptions,
+  type Settled,
 } from "./lib/harness.ts"
 
 const WINDOWS = process.platform === "win32"
+
+/**
+ * One turn that announces a `bash` call and asks permission for it, then answers. Both
+ * cases that hold an ask open script it, one to abort it and one to steer over it.
+ */
+const ASKING_TURN = [
+  { call: { id: "c1", tool: "bash", input: { command: "rm -rf build" } } },
+  { permission: { id: "c1" } },
+  { text: "done" },
+]
 
 describe("A10 cancellation", () => {
   test("a cancel during a native command settles and answers with a cancelled finish", async () => {
@@ -142,18 +156,7 @@ describe("A10 cancellation", () => {
 
   test("an abort while awaiting approval settles without a prompt outcome", async () => {
     const seen: Parameters<typeof asking>[0] = []
-    const h = harness(
-      {
-        turns: [
-          [
-            { call: { id: "c1", tool: "bash", input: { command: "rm -rf build" } } },
-            { permission: { id: "c1" } },
-            { text: "done" },
-          ],
-        ],
-      },
-      { assert: asking(seen), cancelSettleMs: 300 },
-    )
+    const h = harness({ turns: [ASKING_TURN] }, { assert: asking(seen), cancelSettleMs: 300 })
     const abort = new AbortController()
     const turn = settleTurn(h.sessions, { prompt: userPrompt("clean up"), signal: abort.signal })
     await waitFor(() => (seen.length > 0 ? true : undefined))
@@ -248,6 +251,291 @@ describe("A10 cancellation", () => {
     expect(text(third.parts)).toBe("recovered")
     expect(h.entries("start")).toHaveLength(2)
     expect(h.events.some((entry) => entry.event === "teardown.confirmed")).toBe(true)
+    await h.dispose()
+  })
+})
+
+// Steering (ARCHITECTURE §3.5): a message the host delivers as a `steer` while a turn
+// runs cancels that turn and nothing else — no retirement, no settle bound, no replay.
+// The turn ends through its own settle path, so the host's next request carries the
+// steer to the same child. Everything else the inbox publishes leaves the turn alone:
+// a queued delivery, a synthetic item, the turn's own message, and a session whose
+// turn has already ended.
+describe("A10 steering", () => {
+  /** A turn held at its gate, and the turn that answers the steer's own message. */
+  const STEERED = {
+    turns: [
+      [{ text: "starting" }, { gate: "turn-may-end" }, { text: "done" }],
+      [{ text: "steered" }],
+    ],
+  }
+
+  /** One turn running and held at its gate, so an inbox event lands while it is live. */
+  async function runningTurn(options: HarnessOptions = {}): Promise<{ h: Harness; turn: Promise<Settled> }> {
+    const h = harness(STEERED, { cancelSettleMs: 500, ...options })
+    const turn = settleTurn(h.sessions, { prompt: userPrompt("run it") })
+    await waitFor(() => (h.entries("recv").some((entry) => entry.method === "session/prompt") ? true : undefined))
+    return { h, turn }
+  }
+
+  /**
+   * One turn whose prompt is out and whose first update is still held: the window in
+   * which a steer has nothing Vibe is running to cancel. The fixture holds the acceptance
+   * echo behind the `turn-running` gate and drops a cancel that arrives in that window,
+   * as the runtime does (`vibe/acp/session.py:40-43`), logging it as `cancel-dropped`.
+   */
+  async function beforeAcceptance(): Promise<{ h: Harness; turn: Promise<Settled> }> {
+    const h = harness({ ...STEERED, deafCancel: true, echoGate: "turn-running" }, { cancelSettleMs: 500 })
+    const turn = settleTurn(h.sessions, { prompt: userPrompt("run it") })
+    await waitFor(() => h.entries("turn-pending")[0])
+    return { h, turn }
+  }
+
+  /** One cancelled inbox message, as the host publishes it. */
+  function cancelled(inboxID: string) {
+    return { sessionID: "session-1", inboxID }
+  }
+
+  /** The `item` of an `enqueued` event, as the host publishes it. */
+  interface Item {
+    readonly type: string
+    readonly delivery: string
+    readonly payload?: { readonly metadata?: { readonly source?: string } }
+  }
+
+  /** The item of a user message the host delivers as a steer. */
+  const USER: Item = { type: "user", delivery: "steer", payload: {} }
+
+  /** One enqueued item the host might publish for a message. */
+  const ITEMS: ReadonlyArray<[string, Item]> = [
+    ["a queued delivery", { type: "user", delivery: "queue", payload: {} }],
+    ["a synthetic item", { type: "synthetic", delivery: "steer" }],
+  ]
+
+  /** One promotion of a queued message, and the number of cancels it earns. */
+  const CHANGES: ReadonlyArray<[string, number]> = [
+    ["steer", 1],
+    ["queue", 0],
+  ]
+
+  /** One enqueued item, as the host publishes it for a message. */
+  function enqueued(inboxID: string, item: Item) {
+    return { sessionID: "session-1", inboxID, item }
+  }
+
+  /** How many steers the plugin decided on, as its own notes recorded them. */
+  function steered(h: Harness): number {
+    return h.events.filter((entry) => entry.event === "turn.steered").length
+  }
+
+  /**
+   * One turn running, the inbox events applied while it is live, then the gate released.
+   * A case that expects the plugin to steer waits for the cancel before the release, so
+   * the fake answers `cancelled` instead of running to its end. The expectation is a
+   * parameter rather than a reading of the notes: a steer can arrive before Vibe's first
+   * update, and then the plugin sends the cancel only once that update lands.
+   */
+  async function drivenBy(
+    offer: (h: Harness) => void,
+    options: HarnessOptions = {},
+    cancels = 1,
+  ): Promise<{ h: Harness; result: Settled }> {
+    const { h, turn } = await runningTurn(options)
+    offer(h)
+    if (cancels > 0) await waitFor(() => h.entries("cancel")[0])
+    h.open("turn-may-end")
+    return { h, result: await turn }
+  }
+
+  test("a user steer cancels the running turn without retiring the child", async () => {
+    const { h, result } = await drivenBy((h) =>
+      h.sessions.inboxEvent("session.inbox.enqueued", enqueued("in_1", { type: "user", delivery: "steer", payload: {} })),
+    )
+    expect(steered(h)).toBe(1)
+    expect(h.entries("cancel")).toHaveLength(1)
+    expect(finish(result.parts)?.finishReason).toEqual({ unified: "stop", raw: "cancelled" })
+    // The child is kept, so the next request carries the steer to the same Vibe session.
+    const second = await h.settle({ prompt: conversation("run it", "and this") })
+    expect(second.error).toBeUndefined()
+    expect(text(second.parts)).toBe("steered")
+    expect(h.entries("start")).toHaveLength(1)
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(0)
+    await h.dispose()
+  })
+
+  test.each(ITEMS)("an enqueued item carrying %s does not cancel", async (_name, item) => {
+    const { h, result } = await drivenBy(
+      (h) => h.sessions.inboxEvent("session.inbox.enqueued", enqueued("in_2", item)),
+      {},
+      0,
+    )
+    expect(steered(h)).toBe(0)
+    // The turn ends as its own script ended, never as a cancellation.
+    expect(finish(result.parts)?.finishReason).toEqual({ unified: "stop", raw: "end_turn" })
+    expect(h.entries("cancel")).toHaveLength(0)
+    await h.dispose()
+  })
+
+  test("a steer for an idle session does nothing", async () => {
+    const h = harness(STEERED)
+    h.sessions.inboxEvent("session.inbox.enqueued", enqueued("in_3", USER))
+    expect(steered(h)).toBe(0)
+    expect(h.entries("cancel")).toHaveLength(0)
+    await h.dispose()
+  })
+
+  test.each(CHANGES)("a delivery changed to %s cancels %i turn(s)", async (delivery, cancels) => {
+    const { h, result } = await drivenBy(
+      (h) => h.sessions.inboxEvent("session.inbox.delivery.changed", { sessionID: "session-1", inboxID: "in_4", delivery }),
+      {},
+      cancels,
+    )
+    expect(steered(h)).toBe(cancels)
+    expect(finish(result.parts)?.finishReason.raw).toBe(cancels > 0 ? "cancelled" : "end_turn")
+    expect(h.entries("cancel")).toHaveLength(cancels)
+    await h.dispose()
+  })
+
+  test("the enqueued event of the turn's own message does not cancel it", async () => {
+    const { h, result } = await drivenBy((h) => {
+      // The host publishes an enqueued event for every prompt, including the one this turn
+      // is serving; the ids come from the `context` hook of the request being built.
+      h.sessions.requestIds("session-1", ["msg_1"])
+      h.sessions.inboxEvent("session.inbox.enqueued", enqueued("msg_1", USER))
+      expect(steered(h)).toBe(0)
+      // The guard is the id, not the event: another message is a steer like any other.
+      h.sessions.inboxEvent("session.inbox.enqueued", enqueued("msg_2", USER))
+    })
+    expect(steered(h)).toBe(1)
+    expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
+    await h.dispose()
+  })
+
+  test("a steer answers the permission ask it interrupts with cancelled", async () => {
+    // ACP requires every pending `session/request_permission` to be answered `cancelled`
+    // once the turn is cancelled. An ask left up is a decision the host may still make:
+    // the runtime would take `allow_once` for a turn the user steered away from.
+    const seen: Parameters<typeof asking>[0] = []
+    const h = harness(
+      { turns: [ASKING_TURN, [{ text: "steered" }]] },
+      { assert: asking(seen), cancelSettleMs: 500 },
+    )
+    const turn = settleTurn(h.sessions, { prompt: userPrompt("clean up") })
+    await waitFor(() => (seen.length > 0 ? true : undefined))
+    h.sessions.inboxEvent("session.inbox.enqueued", enqueued("in_6", USER))
+    // The steer joins the ask's fiber, so the host's own approval is withdrawn and the
+    // runtime is told the request was cancelled rather than granted.
+    await waitFor(() => h.entries("permission-answer")[0], 2_000)
+    expect(h.entries("permission-answer").at(-1)?.answer).toEqual({ outcome: { outcome: "cancelled" } })
+    const result = await turn
+    expect(finish(result.parts)?.finishReason).toEqual({ unified: "stop", raw: "cancelled" })
+    // The step the ask belonged to never ran.
+    expect(text(result.parts)).not.toContain("done")
+    await h.dispose()
+  })
+
+  test("a steer during setup waits for Vibe to start the turn, then cancels once", async () => {
+    const storage = new MemoryStorage()
+    let reached = false
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    // The in-flight marker is the last write before the prompt, so holding it keeps the
+    // turn in setup: spawned, loaded, attested, but with no prompt out yet.
+    storage.holdSet = async () => {
+      reached = true
+      await held
+    }
+    const h = harness(
+      // This fixture drops a cancel that arrives before the turn is running, as Vibe does
+      // while no turn is active (`vibe/acp/session.py:40-43`), and holds the turn's first
+      // update until this test opens the gate — so the window is the test's, never a race
+      // against the fixture's own start-up.
+      { ...STEERED, deafCancel: true, echoGate: "turn-running" },
+      { storage, cancelSettleMs: 500 },
+    )
+    const turn = settleTurn(h.sessions, { prompt: userPrompt("run it") })
+    await waitFor(() => (reached ? true : undefined))
+    h.sessions.inboxEvent("session.inbox.enqueued", enqueued("in_5", USER))
+    // There is no prompt to cancel yet…
+    expect(h.entries("cancel")).toHaveLength(0)
+    expect(steered(h)).toBe(0)
+    storage.holdSet = undefined
+    release()
+    // …and once it is out, Vibe has not started its turn: a cancel now is one Vibe
+    // ignores, and the turn would close with nothing left to end it.
+    await waitFor(() => h.entries("turn-pending")[0])
+    expect(h.entries("cancel")).toHaveLength(0)
+    h.open("turn-running")
+    // The turn's own first update is the evidence that it is running. Only then is the
+    // cancel sent, and only then can it end anything.
+    await waitFor(() => h.entries("send").find((entry) => entry.update === "user_message_chunk"))
+    expect(h.entries("cancel-dropped")).toHaveLength(0)
+    await waitFor(() => h.entries("cancel")[0], 2_000)
+    expect(h.entries("cancel")).toHaveLength(1)
+    expect(steered(h)).toBe(1)
+    // The fixture is held at its gate, so it ends on the cancel it has already taken.
+    h.open("turn-may-end")
+    const result = await turn
+    expect(finish(result.parts)?.finishReason).toEqual({ unified: "stop", raw: "cancelled" })
+    await h.dispose()
+  })
+
+  test("a steer whose message is cancelled before Vibe starts the turn cancels nothing", async () => {
+    const { h, turn } = await beforeAcceptance()
+    h.sessions.inboxEvent("session.inbox.enqueued", enqueued("in_7", USER))
+    // The user took the message back while it had not reached Vibe yet, so the turn it
+    // was recorded for has nothing to make room for.
+    h.sessions.inboxEvent("session.inbox.cancelled", cancelled("in_7"))
+    h.open("turn-running")
+    // This update is the evidence a recorded steer fires on. The record is empty, so
+    // nothing is sent at all — not even a cancel the runtime would drop…
+    await waitFor(() => h.entries("send").find((entry) => entry.update === "user_message_chunk"))
+    expect(steered(h)).toBe(0)
+    expect(h.entries("cancel")).toHaveLength(0)
+    expect(h.entries("cancel-dropped")).toHaveLength(0)
+    expect(h.events.find((event) => event.event === "turn.steer_withdrawn")?.data).toEqual({ sessionID: "session-1" })
+    // …and the turn runs to its own end with the whole answer it wrote.
+    h.open("turn-may-end")
+    const result = await turn
+    expect(result.error).toBeUndefined()
+    expect(text(result.parts)).toBe("startingdone")
+    expect(finish(result.parts)?.finishReason).toEqual({ unified: "stop", raw: "end_turn" })
+    await h.dispose()
+  })
+
+  test("cancelling one of two recorded steers still cancels for the other", async () => {
+    const { h, turn } = await beforeAcceptance()
+    h.sessions.inboxEvent("session.inbox.enqueued", enqueued("in_8", USER))
+    h.sessions.inboxEvent("session.inbox.enqueued", enqueued("in_9", USER))
+    // One message is withdrawn; the other still asks for this turn to end, so the record
+    // keeps its reason and the cancel is owed.
+    h.sessions.inboxEvent("session.inbox.cancelled", cancelled("in_8"))
+    h.open("turn-running")
+    await waitFor(() => h.entries("cancel")[0], 2_000)
+    expect(steered(h)).toBe(1)
+    expect(h.entries("cancel")).toHaveLength(1)
+    // Nothing was withdrawn: the record still held a steer when the update landed.
+    expect(h.events.filter((event) => event.event === "turn.steer_withdrawn")).toHaveLength(0)
+    h.open("turn-may-end")
+    const result = await turn
+    expect(finish(result.parts)?.finishReason).toEqual({ unified: "stop", raw: "cancelled" })
+    await h.dispose()
+  })
+
+  test("a steer that already fired is not taken back", async () => {
+    const { h, turn } = await runningTurn()
+    h.sessions.inboxEvent("session.inbox.enqueued", enqueued("in_10", USER))
+    await waitFor(() => h.entries("cancel")[0])
+    // The host cancels the same message after the cancel went out. The turn is already on
+    // its way out through its own settle path, and a second cancel would name a turn Vibe
+    // no longer runs, so the fired steer stands and nothing else changes.
+    h.sessions.inboxEvent("session.inbox.cancelled", cancelled("in_10"))
+    expect(steered(h)).toBe(1)
+    expect(h.events.filter((event) => event.event === "turn.steer_withdrawn")).toHaveLength(0)
+    h.open("turn-may-end")
+    const result = await turn
+    expect(h.entries("cancel")).toHaveLength(1)
+    expect(finish(result.parts)?.finishReason).toEqual({ unified: "stop", raw: "cancelled" })
     await h.dispose()
   })
 })

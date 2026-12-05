@@ -12,8 +12,9 @@ import { DiscoveryRefused, discover } from "../src/catalog.ts"
 import { ContainmentError, stopAll } from "../src/runtime/process.ts"
 import { AGENT } from "./lib/harness.ts"
 
+/** Two models with different level sets, so a per-model answer is distinguishable. */
 const MODELS = [
-  { id: "deepseek-v4-1-flash-1017", name: "DeepSeek V4.1 Flash", thinking: ["off", "low", "high", "max"] },
+  { id: "deepseek-v4-1-flash-1017", name: "DeepSeek V4.1 Flash", thinking: ["none", "low", "high", "max"] },
   { id: "zai-glm-5-3-flash", name: "GLM 5.3 Flash", thinking: ["low", "high", "max"] },
 ]
 
@@ -31,6 +32,11 @@ function log(stateDir: string): Array<Record<string, unknown>> {
     .split("\n")
     .filter((line) => line.trim().length > 0)
     .map((line) => JSON.parse(line) as Record<string, unknown>)
+}
+
+/** How many `model` writes the fake received: the catalogue load, and any model switched to. */
+function modelWrites(stateDir: string): number {
+  return log(stateDir).filter((entry) => entry.ev === "config" && entry.configId === "model").length
 }
 
 /**
@@ -53,16 +59,54 @@ describe("A2 discovery", () => {
       env: process.env,
     })
     expect(catalog.map((model) => model.id)).toEqual(MODELS.map((model) => model.id))
-    expect(catalog[0]!.thinking).toEqual(["off", "low", "high", "max"])
+    expect(catalog[0]!.thinking).toEqual(["none", "low", "high", "max"])
     expect(catalog[1]!.name).toBe("GLM 5.3 Flash")
     // The ids are never hardcoded: they came from the fake's advertisement.
     expect(catalog.map((model) => model.id)).not.toContain("test-model")
   })
 
+  // Vibe publishes each model's levels on its own catalogue entry, so the answer for a
+  // model is readable without making that model the session's. A runtime that names none
+  // there is the fallback: make the model current and read the selector back.
+  const levelSources = [
+    ["the model's own catalogue entry", { levelMeta: true }, 1],
+    ["switching to that model", {}, 2],
+  ] as const
+  for (const [description, script, writes] of levelSources) {
+    test(`levels come from ${description}`, async () => {
+      const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id], ...script })
+      const { models: catalog } = await discover({ binary: process.execPath, args: f.args, env: process.env })
+      expect(catalog.map((model) => model.thinking)).toEqual([
+        ["none", "low", "high", "max"],
+        ["low", "high", "max"],
+      ])
+      // The one write every discovery makes loads the remote catalogue; a model write
+      // beyond it is a switch, and only an entry without levels needs one.
+      expect(modelWrites(f.stateDir)).toBe(writes)
+    })
+  }
+
+  // `_meta` is another process's input, so an entry that carries something other than
+  // levels costs those levels only: the names it does hold are kept, and nothing is thrown.
+  const badEntries = [
+    ["values that are not names", ["low", null, 7, "", "high"], ["low", "high"]],
+    ["no levels at all", [], []],
+  ] as const
+  for (const [description, entryLevels, expected] of badEntries) {
+    test(`an entry with ${description} answers without a switch`, async () => {
+      const model = { id: MODELS[1]!.id, name: MODELS[1]!.name, thinking: [...expected], entryLevels }
+      const f = fixture({ models: [model], initialModels: [model.id], levelMeta: true })
+      const { models: catalog } = await discover({ binary: process.execPath, args: f.args, env: process.env })
+      expect(catalog.map((entry) => entry.thinking)).toEqual([[...expected]])
+      // The load write only: the entry answered, so nothing was switched to.
+      expect(modelWrites(f.stateDir)).toBe(1)
+    })
+  }
+
   test("the levels are discovered through the selector's thought_level category", async () => {
     const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id], levelId: "reasoning_effort" })
     const { models: catalog } = await discover({ binary: process.execPath, args: f.args, env: process.env })
-    expect(catalog[0]!.thinking).toEqual(["off", "low", "high", "max"])
+    expect(catalog[0]!.thinking).toEqual(["none", "low", "high", "max"])
   })
 
   test("a model's window comes from the catalogue passed in, and nothing is invented", async () => {

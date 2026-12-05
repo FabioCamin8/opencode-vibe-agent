@@ -29,7 +29,10 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
 2. The plugin writes no Vibe configuration and never answers a permission request with a Vibe grant.
 3. OpenCode evaluates every approval request Vibe sends (§4). Nothing is presented as enforced that is not enforced;
    what bypasses OpenCode is documented at setup.
-4. Fail closed only where the design requires it: credentials and billing (§5), containment (§3.5).
+4. Fail closed only where the design requires it: credentials and billing (§5), containment (§3.5). Containment still
+   fails closed by default — a Windows child that cannot be assigned to a Job Object is never started — and the
+   `containment: "taskkill"` option is the one documented opt-out, available only on Windows where it also gives up the
+   guarantee that a crashed host takes the tree with it.
 5. No second permission engine, no agent harness, no flags or dormant modes.
 
 ## 3. Architecture
@@ -53,26 +56,41 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   the fix reads the same in the TUI and the GUI. A TUI entrypoint (§3.10) is meant to toast the same sentence at startup; in OpenCode 2.4.3 it does not. Neither
   message downloads anything. An unparsed version is logged and accepted: §2.4 fails closed for credentials and
   containment, not for a fact the runtime reports about itself.
+- One spare `vibe-acp` is started ahead of the sessions it serves, unless the `prestart` option is `false`: at
+  activation, once the runtime resolves and any catalogue refresh has finished, one child is started for the location's
+  directory and driven through `initialize`. A session adopts it instead of spawning when the cwd matches, and a new
+  spare is warmed immediately behind the adoption — before the adopted child's own session is opened — so it can
+  overlap that turn's startup; a spare still initializing is awaited rather than duplicated, and one warmed for another
+  directory, one that exited, and one whose handshake failed are all dropped, so the session spawns as it always did.
+  Containment is unchanged and owes the spare nothing new: it is inside its job or process group before the first ACP
+  byte, its `session/update`, `_session/retrying` and permission callbacks are routed through the entry that adopted it
+  and dropped before that, and dispose ends it with every other tree of that instance. It costs one idle process per
+  activation (README).
 - One persistent ACP session per OpenCode session (`session/new`, `cwd` = the session directory).
   `clientCapabilities` advertises no fs or terminal, so Vibe keeps its native tools.
 - The child uses the user's ordinary Vibe home (`~/.vibe`, or the user's `VIBE_HOME`). No generated home, no tool
   policy, no trust-store handling. The environment is inherited minus `MISTRAL_API_KEY`; Vibe still selects the
   credential itself (it may load its own home `.env`), and §5 checks what it selected.
 - Plugin storage keeps `opencodeSessionId → {vibeSessionId, seen, messages, inflight}` (`seen` = the count and hash of
-  user messages already delivered; `messages` = how many user messages the Vibe session has accepted, one per prompt).
+  user messages already delivered; `messages` = how many user messages the Vibe session has accepted, one per prompt
+  that became one — a command prompt leaves it where it was, §3.2).
   `inflight` is written **before** a prompt is sent, carrying the `messages` count it starts from, and is replaced by
   the new `seen` and `messages` as soon as Vibe's first notification that can only follow an accepted prompt arrives:
-  Vibe journals the user message and echoes it as a `user_message_chunk` before it runs anything, so a turn cut off
-  mid-flight leaves a row that already says what was delivered. Only acceptance is recorded, never dispatch: the one
-  error taken as "nothing ran" is a request JSON-RPC rejects before dispatch (`-32600`, `-32601`, `-32602`), whose
-  marker is removed so those messages are sent again. Every other outcome leaves the marker, because the outcome is
-  unknown: an abort, a fence, a runtime that died, and any code Vibe can raise *inside* a turn — rate limit,
-  configuration, conversation limit, context too long, refusal, compaction failure (`vibe/acp/exceptions.py:1-30`).
+  Vibe journals the user message before it runs anything (it echoes it as a `user_message_chunk` only to its VS Code
+  client), and its first update of the turn follows that journal entry, so a turn cut off
+  mid-flight leaves a row that already says what was delivered. Only acceptance is recorded, never dispatch: an error
+  Vibe raises before a turn starts is the evidence "nothing ran" — a request JSON-RPC rejects before dispatch
+  (`-32600`, `-32601`, `-32602`), and the stale-turn refusal below — so its marker is removed and those messages are
+  sent again. Every other outcome leaves the marker, because the outcome is unknown: an abort, a fence, a runtime that
+  died, and any code Vibe can raise *inside* a turn — rate limit, configuration, conversation limit, context too long,
+  refusal, compaction failure (`vibe/acp/exceptions.py:1-30`).
   A row that still carries `inflight` is never resumed on trust. The saved session is reopened with `session/load` and
   the marker is settled against that replay, which proves delivery only when the replay ends with exactly the payload
   the marker describes **and** holds one user message more than the marker started from — the count is what tells a
-  repeated message apart from the request that never arrived. Then the counts catch up and the turn continues on that
-  session with only the messages it adds. A replay that does not prove it keeps the safe refusal with an explanation,
+  repeated message apart from the request that never arrived. A command prompt's marker is proven by that count alone:
+  the runtime answers a command from its own handler and journals no user message for it, so the replay holds exactly
+  what the marker started from (§3.2). Then the counts catch up and the turn continues on that session with only the
+  messages it adds. A replay that does not prove it keeps the safe refusal with an explanation,
   because a compacted or trimmed replay lacks what would show the arrival, absence is not proof of non-delivery, and a
   row written before the count was kept cannot be settled at all. Nothing is resent and no marker is cleared without
   that evidence, and a recovery that cannot be recorded refuses the request instead of running on a count storage never
@@ -81,6 +99,21 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   The turn is refused before anything is sent when the marker itself cannot be written.
 - Prompts for one session are serialised. Different sessions share the Vibe home through Vibe's per-session leases;
   two sessions in the same checkout are the user's responsibility (use worktrees).
+- A session reopened on a turn Vibe still calls running is recovered. A child killed mid-turn leaves that turn active,
+  and `session/load` reopens the session with it still reported as running, so every prompt is refused with
+  "A turn is already running". Nothing of such a prompt was admitted: the runtime raises before the turn starts. The
+  plugin cancels the abandoned turn — `session/cancel` is a notification, so exactly once — and resends the identical
+  prompt while the refusal stays that one, because the teardown that cancel started finishes asynchronously and a
+  prompt arriving before it does is refused the same way. That teardown keeps reporting the abandoned turn as this
+  session's own updates — its chunks, its tool calls, its plan and its counters (`vibe/acp/agent.py:857-861,898-901`) —
+  and an ACP update carries no turn id, so from the first refusal until a resend is issued each update about the turn
+  is dropped instead of read: it is not acceptance, it fires no recorded steer, it moves no counters and it enters no
+  stream. An update about the session — a pushed selector, a title — is still read, because it belongs to no turn.
+  The dropping ends where a resend begins, because an attempt Vibe admits streams its own updates before it answers;
+  the resends follow waits of 250 ms, 500 ms, 1 s, 2 s and 4 s, and a wait ends as soon as the turn is fenced: a turn
+  nobody is waiting for is not resent. A refusal that outlasts them is reported unchanged and its request is taken back
+  in full — the marker removed, the delivered counts and the notification ids put back to what they were before it —
+  because that refusal is the proof no turn ran, whatever the abandoned turn's teardown made the row look like.
 
 ### 3.2 Turns
 - While idle, the plugin applies `model`, then `thinking`, then `mode` with `set_config_option` and checks the returned
@@ -93,7 +126,8 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   and falls back to `thinking` when the snapshot carries no such option: Vibe keeps the historical id today, so the
   lookup is by category rather than by name. Vibe persists model and thinking as the user's defaults (documented, §6).
 - The first prompt of a Vibe session carries the OpenCode system/role instructions for the task, followed by the user
-  input. Later prompts carry every user input admitted since the last delivered one, in order (normally one message).
+  input, in a system block that opens with the plugin's own note (§4.6). Later prompts carry every user input admitted
+  since the last delivered one, in order (normally one message).
   Vibe keeps the history, so the provider-side prefix cache is reused. The forwarded instructions omit the
   `Instructions from: <path>` blocks for the two `AGENTS.md` files Vibe loads itself — the session directory's own, and
   `VIBE_HOME`'s — because OpenCode renders each instruction file into that prompt and Vibe reads the same files itself.
@@ -128,7 +162,23 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   as it does for a runtime without image support. Images travel with exactly the messages
   the prompt delivers, because the slice is the one `followUp` uses: a follow-up carries only its own, and a lineage
   restart starts from a cleared count, so its seed carries the images still visible in the history it re-sends — never
-  one the host has already dropped from that history.
+  one the host has already dropped from that history. A command prompt carries none (below).
+- A lone user message that is one of Vibe's commands is sent as the command line alone. Vibe runs a command only when
+  the prompt opens with one: it strips the text, takes the first whitespace-separated token, requires the `/` and
+  resolves the name against its own registry, lowercasing it first (vibe/acp/commands/controller.py:123-135). A rendered
+  `<user>` block never passes that test, so `followUp` unwraps it when the block's first content line is `/name` or
+  `/name <args>` and the name is one of the four the plugin registers. What the block rendered besides that line — an
+  `[attachment: <media type>]` label, a second line of text — goes with the wrapper: no command handler reads it, and a
+  label read as an argument is wrong rather than merely redundant, while a line typed below the command would be dropped
+  rather than answered. Only labels the render added, and blank lines, may follow it. Two messages delivered together
+  stay wrapped, since that prompt opens with the first of them, and so does a session's first prompt, which carries the
+  system seed in front of the user's text: Vibe answers both as chat.
+- A command turn adds no user message to Vibe's history. The runtime answers it from its own command handler and
+  journals no user message for it, and only a journal entry is what `session/load` replays; the delivered count still
+  advances, because the message was delivered. What is recorded after that prompt is therefore the accepted count it
+  started from, and a stranded marker for it is settled by that count alone (§3.1). Nothing already recorded moves: the
+  lineage key stays the wrapped block and the replay check recomputes the same `followUp` from the same prompt, so the
+  unwrapping changes what a prompt appends to that history and never how the messages before it are numbered.
 
 ### 3.3 Utility requests
 OpenCode `title`, `compaction` and `generate` requests are not served by Vibe. The `model.request` hook marks
@@ -154,17 +204,52 @@ the model reads the text render alone.
   member other than `vibe-acp`, or membership cannot be read, terminate the job; the next turn respawns the child and
   `session/load`s the session. A prompt with an unknown outcome is never resubmitted; the cancelled turn, its external
   effects and a cache hit are not guaranteed.
+- Steer: a message the host enqueues with `delivery: "steer"` for a session whose turn is live cancels that turn with
+  `session/cancel` alone — no wait before it, no retirement after it — so the host's next request carries the message to
+  the same child and the same Vibe session. The turn ends through its own settle path, which joins the turn's fibers and
+  keeps a child that answered `cancelled`, so a steer costs neither a respawn nor a `session/load`. A
+  `session.inbox.delivery.changed` is a steer on its `delivery` alone: the event carries no item type, so a change to
+  `steer` cancels the running turn whatever the item is — a compaction, or a synthetic item a client promotes through
+  `PATCH /api/session/:sessionID/inbox/:inboxID` (`session.inbox.update`), included. Nothing else cancels: a queued
+  delivery, an enqueued item that is not a user message, a session with no live turn, the inbox event of the message the
+  running turn is already serving (the `context` hook records that request's message ids), or a turn whose bridged
+  host-tool call is parked (§4.6: the continuation of the same request delivers the steer). A steer that arrives
+  before Vibe has taken the turn cannot cancel anything yet — the runtime ignores `session/cancel` while no turn is
+  active (`vibe/acp/session.py:40-43`), so one sent early is dropped and leaves a turn that closes with nothing left to
+  end it. The turn records that steer instead and sends the cancel on Vibe's first evidence that it is running it: the
+  first `session/update` of the turn, which a turn the runtime has not started never sends. Vibe echoes the prompt only
+  to its own VS Code client (`vibe/acp/agent.py:965,1000`), so for this plugin that update is the model's first output.
+  A turn recovering from a stale-turn refusal has no update of its own to point at: the session's updates belong to the
+  turn being torn down, so they are dropped between resends and do not fire the cancel there; one that lands while a resend
+  is in flight is read as that resend's evidence (§3.1). A recorded steer is not a promise that its message arrives: the
+  user can cancel a message still in the inbox, and the host publishes `session.inbox.cancelled` for it. The plugin then
+  forgets that id — noted as `turn.steer_withdrawn` — and a turn whose recorded steers have all been forgotten fires
+  nothing, because cancelling for a message nobody will send would end the turn with nothing to replace it. A turn that
+  recorded several steers still fires while one of them is outstanding, and a steer whose cancel already went out is not
+  taken back: that turn is closing on it, and the host sends the message next.
 - `session.deleted`, dispose and child crash terminate the job; kill-on-close covers a plugin crash. No Vibe process the
   plugin did not start is ever signalled.
+- `containment: "taskkill"` is the explicit Windows opt-in for a host whose runtime cannot create a Job Object (no
+  `bun:ffi`). The child is started without one, and teardown runs `taskkill /PID <pid> /T /F` and reports it gone only
+  when its own exit was observed; a missing Windows Job Object is otherwise the §2.4 refusal, unchanged. `taskkill`
+  finds the tree by pid, so a root that exits before the command runs can leave a pid Windows has already reused, and
+  the kill reaches a process this plugin never started. The opt-in gives up kill-on-close: a host that crashes
+  leaves the job-less child and its descendants running, and the plugin says so at activation
+  (`containment.taskkill`). POSIX spawning is unchanged, because its process group is the owner there.
 
 ### 3.6 Streaming and usage
 ACP updates map to OpenCode stream parts once each: text, reasoning, provider-executed tool calls (announced on first
-sight, settled on completion), usage. `PromptResponse.usage` and the `usage_update` `_meta` counters are cumulative for
-the session. A turn reports two different kinds of number, because OpenCode reads two different things from one message.
+sight, settled on completion), a `plan` as a `todowrite`, usage. OpenCode's todo panel reads that call and nothing else,
+so its `todos` carry each entry's `content` and `status` (`packages/tui/src/util/todo.ts`). The `usage_update` `_meta`
+counters are cumulative for the session; `PromptResponse.usage` is that turn's own delta, because Vibe subtracts the
+turn's `at_start` before answering (`vibe/acp/agent.py:1043,1906-1914`). A turn's numbers therefore come from its
+snapshots, and the reply speaks only for the output of a turn that reported none. A turn reports two different kinds of
+number, because OpenCode reads two different things from one message.
 
 `outputTokens` is the turn's accumulated output: the difference from a baseline initialised at `session/new` or
-`session/load`, tolerant of absent counters, errors and resets. Output does not repeat from call to call, so this is
-also its consumption.
+`session/load`, tolerant of absent counters, errors and resets. A fresh Vibe session's baseline is a known zero, while a
+prompt with no usage measurement stays unknown, never guessed. Output does not repeat from call to call, so this is also
+its consumption.
 
 `inputTokens` is context occupancy, not consumption. OpenCode shows occupancy from one assistant message's token sum and
 compacts on that same anchor (`packages/tui/src/util/session.ts:46-60`,
@@ -175,6 +260,11 @@ snapshots that bracket that call, accepted only when it reproduces `usage_update
 of its newest call (`vibe/app_server/_unified_harness_backend_adapter.py:19252-19261`, whose docstring says the
 cumulative counters "climb past the window on their own"). When that check fails, when no measurement was reported, or
 when a counter reset, the prompt stays unknown rather than being guessed.
+
+`usage_update` is sent fire-and-forget (`vibe/acp/agent.py:1947`), so the last snapshot of a turn can arrive after the
+reply it belongs to. It is still the session's newest counters: it moves the baseline the next turn starts from. A turn
+whose stream ends at a bridged host call reports what it has used so far, and the continuation reports only the
+remainder (§4.6).
 
 Consequences, stated rather than worked around: `cacheWrite` is never reported (Vibe publishes no cache-write counter);
 `usage_update.size` is Vibe's compaction budget and is not reported as the context window; and accumulated input and
@@ -190,7 +280,11 @@ wins; a unique alias is accepted; an id claimed by several entries with differen
 failure — no file, unreadable, malformed, unusable size — leaves OpenCode's own default rather than a guess, and nothing
 is inferred. Output metadata is OpenCode's default 32 000 because Vibe publishes no cap; no officially verified Vibe output limit
 exists, so the figure is metadata for the host, never a capability claim. Advertised thinking levels are exactly the
-ones Vibe reports, with `Default` meaning no variant. `CATALOG_VERSION` is bumped whenever the shape changes, so a cache
+ones Vibe reports, with `Default` meaning no variant. A model's levels are read from its own catalogue entry: in Vibe
+3.2.0 the `model` option's values each carry `_meta.thinking_levels`, so a client can show a model's levels before
+switching to it (`vibe/acp/utils.py:190-208`). A discovery therefore writes the model option once, to load the remote
+catalogue. A runtime that names no levels on the entry is still made current and its selector read back: no write for
+the model the session is already on, and one round trip for each other model that advertises none. `CATALOG_VERSION` is bumped whenever the shape changes, so a cache
 written without limits is discarded instead of served. A refresh that fails publishes no provider and therefore no route,
 and the refresh itself is silent, so it reports `discovery.failed` with the failure and its cleanup cause — the only trace
 such an activation leaves. A scratch directory that cannot be removed is reported as `discovery.cleanup` and costs no
@@ -218,20 +312,23 @@ the runtime, and a stale finalizer cannot remove a newer registration of the sam
 was running: the models are routed, the interrupted stream is not resumed.
 
 ### 3.9 Wake delivery (host-tool bridge only)
-With `hostTools` off this section does nothing: no hook is registered, no ids are tracked and `input.wakes` is ignored.
-With it on, a background child's result reaches the parent as a durable `session.inbox.enqueued` notification; the
-plugin keeps a per-session pending set of `notificationID`s (filtered to synthetic subagent items), and the `context`
-hook intersects it with the ids of the messages the reopened session replays, publishing the intersection as
-`event.options["wakes"]`. `doStream` reads that back as `providerOptions["vibe-agent"]["wakes"]`, so one drained
-batch becomes exactly one `session/prompt` carrying every pending block in order — one message per turn, advancing
-the §3.1 arithmetic by exactly one. Identity is the `notificationID` alone: never the child session id, state or text,
-so repeat rounds of the same child and several notifications arriving together each deliver as their own message.
+With `hostTools` off this section does nothing: no ids are tracked and `input.wakes` is ignored. The `context` hook it
+reads through is registered either way, because §3.5 needs the request's message ids to tell the turn's own message from
+a steer; with the bridge off the hook publishes no wake and writes no provider option. With it on, a background child's
+result reaches the parent as a durable `session.inbox.enqueued` notification; the plugin keeps a per-session pending set
+of `notificationID`s (filtered to synthetic subagent items), and the `context` hook intersects it with the ids of the
+messages the reopened session replays, publishing the intersection as `event.options["wakes"]`. `doStream` reads that
+back as `providerOptions["vibe-agent"]["wakes"]`, so one drained batch becomes exactly one `session/prompt`
+carrying every pending block in order — one message per turn, advancing the §3.1 arithmetic by exactly one. Identity is
+the `notificationID` alone: never the child session id, state or text, so repeat rounds of the same child and several
+notifications arriving together each deliver as their own message.
 Committed ids are persisted in the session row (and inside the in-flight marker, so a proven §3.1 recovery commits
 them); a request carrying an already-committed id is refused rather than replayed, and delivery is idempotent across
 reloads. Nothing is deduplicated by content. The pending set travels in the session row beside the committed ids —
 every row writer stores it — so a notification enqueued between two requests survives a reload and is delivered
-afterwards; it leaves the set only where an accepted prompt commits it (`commitWakes`) or where a proven §3.1 recovery
-does (`confirm`), never at admission, because an id deleted before Vibe accepted the prompt could never be delivered
+afterwards; it leaves the set only where an accepted prompt commits it (`commitWakes`), where a proven §3.1 recovery
+does (`confirm`), or where the host cancels that message (`session.inbox.cancelled`, so a withdrawn background result is
+never published), never at admission, because an id deleted before Vibe accepted the prompt could never be delivered
 again. A row written by an older plugin has no such field and is read as an empty set, so an upgrade neither invents a
 wake nor drops a committed one. The restore is not immediate, and cannot be: the row is read in `restore()`, which only
 `turn()` calls, while the `context` hook that publishes the ids runs before the request reaches `turn()`. A restored id
@@ -251,8 +348,8 @@ is a second entrypoint rather than a log line. The GUI has none: a GUI entrypoin
 `gui-experimental` bundle, so in the desktop app the placeholder model's reply is the notice.
 
 Status in 0.2.0: in a manual check against OpenCode 2.4.3 with an unresolvable `binary`, the placeholder model and its
-reply appeared and no toast did, in the TUI or the GUI. Until the cause is found (0.3.0), the placeholder model's
-reply is the only notice this design can rely on.
+reply appeared and no toast did, in the TUI or the GUI. Until the cause is found (a later release), the placeholder
+model's reply is the only notice this design can rely on.
 
 ## 4. Permissions
 
@@ -317,10 +414,21 @@ the user names is passed as written and called at once, with `tools.opencode.mod
 that refusal earns. That last route is the only way in: OpenCode publishes `models` as a CodeMode tool (`options: {
 namespace: "opencode", codemode: true }`, `tool/plugin/opencode.ts:234-238`), so it never travels as a tool of its own,
 and a guessed id earns the host's own `Model "<provider>/<id>" is not available.` (`tool/plugin/subagent.ts:88`).
-A session's first prompt opens its `<opencode-system>` block with one sentence saying that the tools and skills OpenCode
-names there load through these `mcp_opencode_host` tools, and naming the bundled skill when this activation registered
-it: the block is where the model first reads a skill id, so a note that arrives only in a tool description arrives
-after the model has already decided the skill does not exist.
+Every session's first prompt opens its `<opencode-system>` block with the plugin's own note, bridge on or off, and the
+note opens with where the model runs: Mistral Vibe inside OpenCode, where the user reads the replies and answers the
+approval asks, and where titles, compaction and slash commands are OpenCode's. Vibe's terminal shortcuts do not apply
+and its four commands reach it only as the user's `/vibe-<name>` commands (`VIBE_COMMANDS`), so the note never tells
+the model to run one. Live, a session that had never been told answered "/usage isn't a command this session
+supports". The note is the plugin's paragraph ahead of whatever OpenCode forwarded, never a user block, so the lineage
+keys are the same with or without it and a later turn is not re-seeded; a system message that was empty, or that
+stripped to nothing because Vibe already holds every file it named, still renders its block with the note as the body,
+where 0.1.1 rendered the empty one with an empty body. It costs under a hundred words once per Vibe session, about
+half that with no bridge, against the system prompt the seed already carries.
+With the bridge on, the note then says that the tools and skills the block names are OpenCode's, reached through these
+`mcp_opencode_host` tools, and names the bundled skill when this activation registered it: the block is where the
+model first reads a skill id, so a note that arrives only in a tool description arrives after the model has already
+decided the skill does not exist. The detail stays in the advertised descriptions, which for a steered tool say when
+to prefer it to Vibe's own and what its call takes, so a new steer does not edit the note.
 
 With the bridge on, each session's `session/new`/`session/load` declares one private stdio MCP server
 (`opencode-host`): a small bridge script spawned *by Vibe* that parks each call over a per-generation pipe to the
@@ -364,9 +472,9 @@ The provider stream that carried the injection ends at the park: the request's s
 that stream open. Holding it open deadlocks, because the host ends the step only when the stream closes, the stream
 waits on the ACP turn, the turn waits on the MCP call, and that call waits on a continuation the closed step has not
 been asked for yet. Events the detached turn emits between the hand-off and the continuation are dropped; the
-continuation request's stream becomes the sink, and the turn's real finish and its usage are re-derived onto it, so
-each request's stream is well formed on its own. With no continuation the park is bounded by the abandonment paths
-below, never by another timer.
+continuation request's stream becomes the sink. What the turn had already used travels with the parked `finish`, and the
+turn's real finish on the continuation carries only what ran after the park (§3.6), so each request's stream is well
+formed on its own. With no continuation the park is bounded by the abandonment paths below, never by another timer.
 
 A policy `ask` cannot approve a bridged tool. The ask is raised while the host executes the call a park injected, on
 the step whose stream the plugin closed at the park, and the parked `tools/call` carries Vibe's fixed 60 s bound as
@@ -410,17 +518,20 @@ Vibe session (§3.4); a forced cancel restarts the child (§3.5); title/compacti
 non-managed deployments only. The context window is catalogue-derived, not protocol-derived (§3.7), so a model Vibe does
 not list keeps OpenCode's 200 000 default.
 
-A project-level `session.compaction.buffer` did not take effect in either of two live workspaces while manual
-compaction on the same session succeeded, so automatic compaction relies on the per-model `auto_compact_threshold` Vibe
-reports. A cancelled turn ends with `finish: "error"` rather than an interrupted finish, although the session survives
-and the child is retired (§3.5). Skills are advertised by both sides: OpenCode's catalogue is forwarded with the system
-prompt while Vibe lists what it discovers itself, so a role whose catalogue is broad can load skills the host already
-described; the per-role catalogue belongs to the host's agent configuration. A plugin reload interrupts a running turn
-and does not resume its stream (§3.8): the delivered messages survive, so the next message continues the session, but
-the interrupted answer is not continued. Reconciliation is positive-only — a replay that does not end with the marker's
-payload keeps the session refused rather than risk a second execution (§3.1). A request served while no plugin
-generation is registered, as when the plugin fails to load, is refused with a message stating that nothing was sent;
-reloading the location or restarting OpenCode recovers it (§3.8).
+A project-level `session.compaction.buffer` did not take effect in either of two live workspaces while manual compaction
+on the same session succeeded, so automatic compaction relies on the per-model `auto_compact_threshold` Vibe reports. A
+turn Vibe ends deliberately — `end_turn`, `cancelled`, `refusal` or `max_turn_requests` — finishes with `stop`
+(`max_tokens` with `length`), never the `other` the host reports as a provider failure, although a forced cancel still
+retires the child and the session survives (§3.5). A message typed while a turn runs cancels that turn (§3.5): what it
+had already streamed stays, its tool call is interrupted, and the answer it was writing is not continued — the message
+itself arrives as the next prompt, and only a cancel that cannot settle costs a respawn. Skills are advertised by both
+sides: OpenCode's catalogue is forwarded with the system prompt while Vibe lists what it discovers itself, so a role
+whose catalogue is broad can load skills the host already described; the per-role catalogue belongs to the host's agent
+configuration. A plugin reload interrupts a running turn and does not resume its stream (§3.8): the delivered messages
+survive, so the next message continues the session, but the interrupted answer is not continued. Reconciliation is
+positive-only — a replay that does not end with the marker's payload keeps the session refused rather than risk a second
+execution (§3.1). A request served while no plugin generation is registered, as when the plugin fails to load, is
+refused with a message stating that nothing was sent; reloading the location or restarting OpenCode recovers it (§3.8).
 
 Unverified against the host: four bridge integration points are exercised in the suite only against the fake ACP
 agent, never against a live OpenCode — the `context` hook publishing `event.options["wakes"]` that core wraps into

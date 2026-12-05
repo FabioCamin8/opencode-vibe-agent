@@ -376,47 +376,66 @@ function seed(system: string): string {
   ].join("\n")
 }
 
-describe("the seed's bridge note", () => {
-  test("with the bridge on, the block opens with one sentence naming the tool and the skill", async () => {
-    // Live: the first view of the skill was this block's `<available_skills>`, nothing said
-    // the ids there load through the bridge, so the parent decided the skill did not exist
-    // and never called `mcp_opencode_host.skill`. The note lives in the block because that
-    // is what the model reads first (§4.6).
-    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
+/**
+ * The note every seed's `<opencode-system>` block opens with, as the model reads it: where
+ * it runs, then how to reach OpenCode's tools while the bridge is on (§4.6). Written out
+ * here because the text is the contract: it is the only place the model is told OpenCode
+ * hosts it.
+ */
+const IDENTITY =
+  "You are Mistral Vibe, running inside OpenCode: the user reads your replies and answers your approval requests " +
+  "there, not in Vibe's terminal. OpenCode handles session titles, compaction and its own slash commands; Vibe's " +
+  "terminal shortcuts do not apply, and Vibe's commands are the user's `/vibe-*` commands."
+const BRIDGE_TOOLS =
+  "This block's tools and skills are OpenCode's: reach them through your mcp_opencode_host tools, and read a bridged " +
+  "tool's description before its first call."
+const BRIDGE_SKILL =
+  "Load a listed skill with mcp_opencode_host.skill; read vibe-agent-host-tools before delegating, asking, or " +
+  "tracking todos."
+
+/** One seed case: what it is, the host tools it passes, the skill it registered, its note. */
+type SeedCase = [string, readonly string[] | undefined, string | undefined, string]
+
+const SEED_CASES: SeedCase[] = [
+  ["the bridge on, with the skill registered", [], "vibe-agent-host-tools", `${IDENTITY}\n${BRIDGE_TOOLS} ${BRIDGE_SKILL}`],
+  // A host whose skill domain has no `transform` still bridges the tools, so the note
+  // stays; naming a skill that would not load is the one thing it must not do.
+  ["the bridge on, with no skill registered", [], undefined, `${IDENTITY}\n${BRIDGE_TOOLS}`],
+  ["no bridge", undefined, undefined, IDENTITY],
+]
+
+/** The same split for a seed whose OpenCode system message is empty. */
+const EMPTY_SYSTEM_CASES: Array<[string, readonly string[] | undefined, string]> = [
+  ["the bridge on", [], `${IDENTITY}\n${BRIDGE_TOOLS} ${BRIDGE_SKILL}`],
+  ["no bridge", undefined, IDENTITY],
+]
+
+describe("the seed's host note", () => {
+  // Live: the first view of the skill was this block's `<available_skills>`, nothing said
+  // the ids there load through the bridge, so the parent decided the skill did not exist
+  // and never called `mcp_opencode_host.skill`. The note lives in the block because that
+  // is what the model reads first (§4.6). Live too, a session that never said OpenCode was
+  // the host answered "/usage isn't a command this session supports", so the identity
+  // paragraph is there with or without a bridge.
+  test.each(SEED_CASES)("%s: the block opens with the note its plan carries", async (_what, hostTools, skill, note) => {
+    const h = harness({ turns: [[{ text: "a" }]] }, hostTools === undefined ? {} : { hostTools })
+    await h.ready()
+    if (skill !== undefined) h.sessions.skillRegistered(skill)
+    await h.drive({ prompt: systemPrompt(SYSTEM, "hello") })
+    expect(h.prompts()).toEqual([seed(`${note}\n${SYSTEM}`)])
+    await h.dispose()
+  })
+
+  test.each(EMPTY_SYSTEM_CASES)("%s: an empty OpenCode system message still seeds the note", async (_what, hostTools, note) => {
+    // OpenCode forwards an empty system message as one, and 0.1.1 rendered its block with
+    // an empty body. The note is the plugin's own paragraph, so the body is never empty
+    // now — and a seed whose block says nothing would be the one that says where it runs
+    // least.
+    const h = harness({ turns: [[{ text: "a" }]] }, hostTools === undefined ? {} : { hostTools })
     await h.ready()
     h.sessions.skillRegistered("vibe-agent-host-tools")
-    await h.drive({ prompt: systemPrompt(SYSTEM, "hello") })
-    expect(h.prompts()).toEqual([
-      seed(
-        "Tools and skills named in this block are OpenCode's. Call them through your mcp_opencode_host tools: load " +
-          "a skill listed here with mcp_opencode_host.skill, and read the vibe-agent-host-tools skill first when " +
-          "you need to delegate, ask the user, or track todos.\n" +
-          SYSTEM,
-      ),
-    ])
-    await h.dispose()
-  })
-
-  test("the skill is named only when it registered, and the sentence ends cleanly without it", async () => {
-    // A host whose skill domain has no `transform` still bridges the tools, so the note
-    // stays; naming a skill that would not load is the one thing it must not do.
-    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
-    await h.ready()
-    await h.drive({ prompt: systemPrompt(SYSTEM, "hello") })
-    expect(h.prompts()).toEqual([
-      seed(
-        "Tools and skills named in this block are OpenCode's. Call them through your mcp_opencode_host tools: load " +
-          "a skill listed here with mcp_opencode_host.skill.\n" +
-          SYSTEM,
-      ),
-    ])
-    await h.dispose()
-  })
-
-  test("with the bridge off the block is exactly what it was before the note existed", async () => {
-    const h = harness({ turns: [[{ text: "a" }]] })
-    await h.drive({ prompt: systemPrompt(SYSTEM, "hello") })
-    expect(h.prompts()).toEqual([seed(SYSTEM)])
+    await h.drive({ prompt: systemPrompt("", "hello") })
+    expect(h.prompts()).toEqual([seed(note)])
     await h.dispose()
   })
 
@@ -736,6 +755,109 @@ describe("a parked bridged call", () => {
     expect(finish(turn2.parts)?.finishReason.unified).toBe("stop")
     // One session/prompt in all: the continuation never re-entered the queue.
     expect(h.prompts()).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("a steer while a bridged call is parked does not cancel", async () => {
+    // The continuation delivers a steer the same request also carries (§4.6), so the
+    // parked turn must be left to answer it: cancelling here would drop the result.
+    const { h, turn1, toolCallId } = await parkedTurn()
+    h.sessions.inboxEvent("session.inbox.enqueued", {
+      sessionID: "session-1",
+      inboxID: "in_park",
+      item: { type: "user", delivery: "steer", payload: {} },
+    })
+    expect(h.entries("cancel")).toHaveLength(0)
+    expect(h.events.some((entry) => entry.event === "turn.steered")).toBe(false)
+    const turn2 = await h.settle({
+      prompt: continuation("delegate this", toolCallId, { type: "text", value: "child ses_9 is working" }),
+    })
+    await turn1.done
+    expect(text(turn2.parts)).toContain("delegated")
+    expect(h.entries("cancel")).toHaveLength(0)
+    await h.dispose()
+  })
+
+  test("a call that passed its ask is refused once a steer has closed the turn", async () => {
+    // The steer lands between the admitted ask and the `tools/call` that would park it, so
+    // the turn is already closing when the call arrives: injecting it would end a stream
+    // the host is abandoning (§3.5, §4.6).
+    const h = harness(
+      {
+        // A hung cancel is what keeps the fake's step list running past its own
+        // cancelled check, so the call can arrive after the steer.
+        onCancel: "hang",
+        turns: [
+          [
+            { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
+            { permission: { id: "c1" } },
+            { gate: "park" },
+            { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
+            { text: "a tail behind the steer" },
+          ],
+        ],
+      },
+      { hostTools: ["subagent"], cancelSettleMs: 100 },
+    )
+    await h.ready()
+    const turn = h.driveLive({ prompt: userPrompt("delegate this") })
+    await waitFor(() => h.entries("permission-answer")[0])
+    h.sessions.inboxEvent("session.inbox.enqueued", {
+      sessionID: "session-1",
+      inboxID: "in_before_park",
+      item: { type: "user", delivery: "steer", payload: {} },
+    })
+    expect(h.events.some((entry) => entry.event === "turn.steered")).toBe(true)
+    // Released only after the turn started closing, so the ordering is the test's.
+    h.open("park")
+    // Whichever way the plugin decided, it decided once the call arrived.
+    await waitFor(() =>
+      h.events.some((entry) => entry.event === "park.refused" || entry.event === "park.injected") ? true : undefined,
+    )
+    expect(h.events.some((entry) => entry.event === "park.refused")).toBe(true)
+    expect(hostCallCount(turn)).toBe(0)
+    await h.dispose()
+    await turn.done
+  })
+
+  test("the tool-calls finish carries the usage so far, and the continuation only the remainder", async () => {
+    // One model call before the park and one after it. The stream that ends at the park
+    // reports what the turn has already used, and the continuation reports its own
+    // growth, so the turn is counted once (ARCHITECTURE §3.6, §4.6).
+    const h = harness(
+      {
+        usages: [{ inputTokens: 3_000, outputTokens: 80 }],
+        turns: [
+          [
+            { usage: { promptTokens: 1_000, completionTokens: 50, used: 1_050 } },
+            { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
+            { permission: { id: "c1" } },
+            { mcpCall: { tool: "subagent", input: SUBAGENT_INPUT } },
+            { usage: { promptTokens: 3_000, completionTokens: 80, used: 2_030 } },
+            { text: "delegated" },
+          ],
+        ],
+      },
+      { hostTools: ["subagent"] },
+    )
+    await h.ready()
+    const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
+    const toolCallId = await parked(turn1)
+    const turn2 = await h.settle({
+      prompt: continuation("delegate this", toolCallId, {
+        type: "text",
+        value: "child ses_123 is working in the background",
+      }),
+    })
+    await turn1.done
+    const ended = finish(turn1.parts)!
+    expect(ended.finishReason.unified).toBe("tool-calls")
+    // What the turn had already used when its stream ended at the park.
+    expect(ended.usage.inputTokens.total).toBe(1_000)
+    expect(ended.usage.outputTokens.total).toBe(50)
+    // The continuation reports only what Vibe did after the park returned.
+    expect(finish(turn2.parts)!.usage.inputTokens.total).toBe(2_000)
+    expect(finish(turn2.parts)!.usage.outputTokens.total).toBe(30)
     await h.dispose()
   })
 
@@ -1490,13 +1612,13 @@ describe("the wake ledger", () => {
   test("the pending set is fed by inbox events and drained by delivery", async () => {
     const h = harness({ turns: [[{ text: "woken" }]] }, { hostTools: ["subagent"] })
     await h.ready()
-    h.sessions.inboxEnqueued({
+    h.sessions.inboxEvent("session.inbox.enqueued", {
       sessionID: "session-1",
       inboxID: "msg_in",
       item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
     })
     // Not a subagent synthetic: never enters the pending set.
-    h.sessions.inboxEnqueued({
+    h.sessions.inboxEvent("session.inbox.enqueued", {
       sessionID: "session-1",
       inboxID: "msg_other",
       item: { type: "synthetic", payload: { metadata: { source: "shell" } } },
@@ -1510,6 +1632,39 @@ describe("the wake ledger", () => {
     await h.dispose()
   })
 
+  test("a cancelled notification id leaves the pending set and never the row's committed ones", async () => {
+    const storage = new MemoryStorage()
+    const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] }, { hostTools: [], storage })
+    await h.ready()
+    const enqueued = (inboxID: string) => ({
+      sessionID: "session-1",
+      inboxID,
+      item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
+    })
+    h.sessions.inboxEvent("session.inbox.enqueued", enqueued("msg_pending"))
+    h.sessions.inboxEvent("session.inbox.enqueued", enqueued("msg_delivered"))
+    expect(h.sessions.wakeIdsFor("session-1", ["msg_pending", "msg_delivered"])).toEqual([
+      "msg_pending",
+      "msg_delivered",
+    ])
+    // One request carries the second id, so the row commits it.
+    await h.drive({ prompt: userPrompt(wakeBlock("delivered")), wakes: ["msg_delivered"] })
+    // The host cancels both messages. The one no request carried must not be published:
+    // its result was withdrawn, and the `context` hook reads the pending set alone.
+    h.sessions.inboxEvent("session.inbox.cancelled", { sessionID: "session-1", inboxID: "msg_pending" })
+    h.sessions.inboxEvent("session.inbox.cancelled", { sessionID: "session-1", inboxID: "msg_delivered" })
+    expect(h.sessions.wakeIdsFor("session-1", ["msg_pending", "msg_delivered"])).toEqual([])
+    // The committed id is the row's, not the pending set's, so the cancellation cannot
+    // take it back: the row the next turn writes still lists it, and the withdrawn id is
+    // in no row at all.
+    await h.drive({ prompt: conversation(wakeBlock("delivered"), "next") })
+    // SAFETY: the row is this plugin's own session record, written by the turn above.
+    const row = storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[]; pending?: string[] }
+    expect(row.wakes).toEqual(["msg_delivered"])
+    expect(row.pending ?? []).toEqual([])
+    await h.dispose()
+  })
+
   test("an enqueued notification that no request carried survives a reload", async () => {
     const storage = new MemoryStorage()
     const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { hostTools: [], storage })
@@ -1517,7 +1672,7 @@ describe("the wake ledger", () => {
     // A first turn, so a session row exists at all.
     await h.drive({ prompt: userPrompt("hello") })
     // The child's result lands between two requests, which is the case a reload loses.
-    h.sessions.inboxEnqueued({
+    h.sessions.inboxEvent("session.inbox.enqueued", {
       sessionID: "session-1",
       inboxID: "msg_after",
       item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
@@ -1554,7 +1709,7 @@ describe("the wake ledger", () => {
   test("a delivered id leaves the pending set on acceptance, and stays out of it afterwards", async () => {
     const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { hostTools: [] })
     await h.ready()
-    h.sessions.inboxEnqueued({
+    h.sessions.inboxEvent("session.inbox.enqueued", {
       sessionID: "session-1",
       inboxID: "msg_one",
       item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },
@@ -1598,7 +1753,7 @@ describe("the wake ledger", () => {
     await h.ready()
     await h.drive({ prompt: userPrompt(wakeBlock("dup")), wakes: ["msg_dup"] })
     // The same notification id arrives again after it was delivered.
-    h.sessions.inboxEnqueued({
+    h.sessions.inboxEvent("session.inbox.enqueued", {
       sessionID: "session-1",
       inboxID: "msg_dup",
       item: { type: "synthetic", payload: { metadata: { source: "subagent" } } },

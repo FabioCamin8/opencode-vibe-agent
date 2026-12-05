@@ -92,6 +92,35 @@ export function parseMode(value: unknown): ApprovalMode {
   return APPROVAL_MODES.find((mode) => mode === value) ?? DEFAULT_APPROVAL_MODE
 }
 
+/**
+ * The Vibe commands OpenCode lacks, registered as OpenCode commands named
+ * `vibe-<name>` (`.upstream/mistral-vibe/vibe/acp/commands/registry.py:52-115`). The
+ * rest are left out on purpose: `/compact` already compacts a session on this provider
+ * and a second compact command confuses people, `/help` mostly lists Vibe's terminal
+ * shortcuts, which do not apply here, and `/retry` would make OpenCode record a second
+ * answer. The prefix keeps these apart from OpenCode's commands, which take the plain
+ * names. The descriptions are Vibe's, shortened to the one line a command picker shows.
+ */
+export const VIBE_COMMANDS: ReadonlyArray<{ name: string; description: string }> = [
+  { name: "usage", description: "Show Vibe plan usage and when it resets" },
+  { name: "mcp", description: "Show MCP OAuth status, log in to a server, or log one out" },
+  { name: "reload", description: "Reload Vibe's configuration, agent instructions and skills from disk" },
+  { name: "log", description: "Show the path to the current session's log directory" },
+]
+
+/**
+ * What a registered command submits: `/<name>`, then the arguments typed after it when
+ * there are any. Vibe reads a command out of a prompt only when the prompt opens with
+ * `/name`, arguments following
+ * (`.upstream/mistral-vibe/vibe/acp/commands/controller.py:123-126`), and this text is
+ * what a lone command's prompt is: `followUp` sends it unwrapped, so the prompt opens
+ * with it (`prompt.ts`).
+ */
+export function commandText(name: string, args: string): string {
+  const trimmed = args.trim()
+  return trimmed.length === 0 ? `/${name}` : `/${name} ${trimmed}`
+}
+
 /** Storage keys. `PluginHost.storage` namespaces them per plugin. */
 export const STORAGE_CATALOG = "models"
 /** `opencodeSessionId → { vibeSessionId, seen }` (ARCHITECTURE §3.1). */
@@ -204,6 +233,37 @@ export function decideHostTools(value: unknown): HostToolsDecision {
 }
 
 /**
+ * What a `prestart` value may be (ARCHITECTURE §3.1): absent, which means on, or a boolean,
+ * which means itself. A type guard rather than a parser, so the value keeps its type where it
+ * is read and the call site decides what a wrong one costs.
+ */
+export function isPrestart(value: unknown): value is boolean | undefined {
+  return value === undefined || value === true || value === false
+}
+
+/**
+ * The one sentence a `prestart` value that is neither costs at activation. It lives here, so
+ * the guard and the refusal a user reads cannot drift apart.
+ */
+export const PRESTART_REFUSAL = "vibe-agent: the `prestart` plugin option must be true or false"
+
+/**
+ * What a `containment` value may be (ARCHITECTURE §3.5): absent, which means `"job"`, or
+ * one of the two modes. `"taskkill"` is the Windows opt-in to a job-less spawn; POSIX is
+ * unchanged, because its process group is the owner either way. A type guard like
+ * `isPrestart`, so the call site decides what a wrong value costs.
+ */
+export function isContainment(value: unknown): value is "job" | "taskkill" | undefined {
+  return value === undefined || value === "job" || value === "taskkill"
+}
+
+/**
+ * The one sentence a `containment` value that is neither costs at activation. A
+ * job-less spawn is never guessed from a stray string.
+ */
+export const CONTAINMENT_REFUSAL = 'vibe-agent: the `containment` plugin option must be "job" or "taskkill"'
+
+/**
  * The name of the private stdio MCP server that exposes the allowlisted host
  * tools to Vibe. Vibe announces its tools as `mcp_<name>.<tool>` with the name
  * sanitised, so this name fixes the wire prefix the permission relay matches.
@@ -211,22 +271,42 @@ export function decideHostTools(value: unknown): HostToolsDecision {
 export const BRIDGE_SERVER = "opencode-host"
 
 /**
- * The sentence a new Vibe session's `<opencode-system>` block opens with, while the bridge
- * is on (ARCHITECTURE §4.6): the one place the model reads an id it has not been given as a
- * tool. Live, a parent found `vibe-agent-host-tools` in that block's `<available_skills>`,
- * decided its own list did not carry it, never called the bridged `skill` tool, and then
- * went looking for a `models` tool — because nothing said the ids there load here. The
- * skill is named only when it registered: a pointer to a skill that would not load is
- * worse than none.
+ * Where the model is told it runs (ARCHITECTURE §4.6): the paragraph every seed's
+ * `<opencode-system>` block opens with, bridge on or off. Live, a session that had never
+ * been told OpenCode was its host answered "/usage isn't a command this session supports",
+ * so the two facts every session needs are where the user is — replies and approval asks
+ * are read and answered in OpenCode's interface, not in a terminal — and what belongs to
+ * the host: titles, compaction and its own slash commands. Vibe's four commands reach it
+ * only as the user's `/vibe-<name>` commands (`VIBE_COMMANDS`), which is why nothing here
+ * tells the model it can run one.
+ */
+export const VIBE_IDENTITY =
+  "You are Mistral Vibe, running inside OpenCode: the user reads your replies and answers your approval requests " +
+  "there, not in Vibe's terminal. OpenCode handles session titles, compaction and its own slash commands; Vibe's " +
+  "terminal shortcuts do not apply, and Vibe's commands are the user's `/vibe-*` commands."
+
+/**
+ * What a seed adds after the identity paragraph while the bridge is on (ARCHITECTURE §4.6):
+ * the one place the model reads an id it has not been given as a tool. Live, a parent found
+ * `vibe-agent-host-tools` in that block's `<available_skills>`, decided its own list did not
+ * carry it, never called the bridged `skill` tool, and then went looking for a `models` tool
+ * — because nothing said the ids there load here. The skill is named only when it
+ * registered: a pointer to a skill that would not load is worse than none.
+ *
+ * The bridge's own descriptions are the other half: a bridged tool carries a steer
+ * (`TOOL_STEERS`) saying when it beats Vibe's own tool and what its call takes, so the note
+ * points at that instead of repeating it.
  *
  * The prefix is derived from the server name, so a renamed bridge cannot leave the note
  * naming tools that do not exist.
  */
 export function bridgeNote(skill?: string): string {
   const prefix = `mcp_${BRIDGE_SERVER.replaceAll(/[^A-Za-z0-9_]/g, "_")}`
-  const head = `Tools and skills named in this block are OpenCode's. Call them through your ${prefix} tools: load a skill listed here with ${prefix}.skill`
-  if (skill === undefined) return `${head}.`
-  return `${head}, and read the ${skill} skill first when you need to delegate, ask the user, or track todos.`
+  const head =
+    `This block's tools and skills are OpenCode's: reach them through your ${prefix} tools, and read a bridged ` +
+    "tool's description before its first call."
+  if (skill === undefined) return head
+  return `${head} Load a listed skill with ${prefix}.skill; read ${skill} before delegating, asking, or tracking todos.`
 }
 
 /**
@@ -236,6 +316,19 @@ export function bridgeNote(skill?: string): string {
  * back as `providerOptions["vibe-agent"][WAKE_CHANNEL]`.
  */
 export const WAKE_CHANNEL = "wakes"
+
+/**
+ * The host's inbox events this plugin listens to (ARCHITECTURE §3.5, §3.9). An enqueue
+ * carries the item, so it is where a `steer` delivery and a synthetic subagent
+ * notification arrive; a delivery change promotes a queued message into a steer; and a
+ * cancellation is the only word that a message a turn recorded, or a notification id no
+ * request carried yet, was taken back.
+ */
+export const INBOX_EVENTS = [
+  "session.inbox.enqueued",
+  "session.inbox.delivery.changed",
+  "session.inbox.cancelled",
+] as const
 
 /**
  * The two placeholder models a resolution failure registers (D8, ARCHITECTURE §3.1).
