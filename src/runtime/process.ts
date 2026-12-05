@@ -212,6 +212,7 @@ export interface Teardown {
 class Budget {
   private readonly until: number
   readonly total: number
+
   constructor(total = TEARDOWN_BUDGET_MS) {
     this.total = total
     this.until = Date.now() + total
