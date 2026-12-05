@@ -3,29 +3,14 @@ name: CI
 # Verification only. Publishing lives in publish-npm.yml and runs by manual dispatch.
 
 on:
-  # A change that cannot reach the gate does not run the gate. Prose and packaging
-  # metadata only — anything that can affect typecheck or tests (source, tests,
-  # fixtures, tsconfig, package.json, the lockfile, workflows) still runs it.
-  #
-  # If "Verify" is ever made a required status check, a docs-only pull request stays
-  # "Expected" and cannot merge: drop the filters for pull_request when that happens.
+  # "Verify (ubuntu-latest)" and "Verify (windows-latest)" are required status checks
+  # on main, so every pull request has to produce both or it stays "Expected" and
+  # cannot merge. The triggers are therefore unfiltered, and the job itself decides
+  # whether the change can reach the gate: a docs-only pull request skips the build
+  # and reports both checks green in seconds instead of stalling on them.
   push:
     branches: [main]
-    paths-ignore:
-      - "**/*.md"
-      - "**/*.txt"
-      - "LICENSE"
-      - "NOTICE"
-      - ".gitignore"
-      - ".editorconfig"
   pull_request:
-    paths-ignore:
-      - "**/*.md"
-      - "**/*.txt"
-      - "LICENSE"
-      - "NOTICE"
-      - ".gitignore"
-      - ".editorconfig"
   workflow_dispatch:
 
 permissions:
@@ -47,14 +32,43 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          # Telling a docs-only change from a code change needs the base commit in the
+          # clone. The repository is small, so every event clones the whole history
+          # rather than a depth that depends on the event.
+          fetch-depth: 0
+
+      - name: Detect a docs-only change
+        id: scope
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # The paths a change can take without reaching typecheck or the suite. Anything
+          # else — source, tests, fixtures, tsconfig, package.json, the lockfile, these
+          # workflows — runs the gate.
+          changed="$(git diff --name-only "$BASE_SHA...HEAD")"
+          reaching="$(printf '%s\n' "$changed" | grep -Ev '\.md$|^docs/|^LICENSE$' || true)"
+          if [ -n "$reaching" ]; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "The change reaches the gate:"
+            printf '%s\n' "$reaching"
+          else
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
+            echo "Documentation only: the build is skipped."
+          fi
 
       - name: Setup Bun
+        if: steps.scope.outputs.docs_only != 'true'
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
       - name: Install dependencies
+        if: steps.scope.outputs.docs_only != 'true'
         run: bun install --frozen-lockfile
 
       - name: Type check and test
+        if: steps.scope.outputs.docs_only != 'true'
         run: bun run verify
