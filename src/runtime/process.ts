@@ -250,7 +250,10 @@ export function spawn(input: SpawnInput, seam: SpawnSeam = {}): Spawned {
     throw new ContainmentError(
       "vibe-agent: this build cannot contain a Vibe child in a Windows Job Object " +
         "(Bun FFI, CreateJobObjectW or AssignProcessToJobObject failed, or a parent job refuses nesting), " +
-        "so the provider refuses to run",
+        "so the provider refuses to run. " +
+        '`containment: "taskkill"` is the opt-in that starts the child without a job, and it gives up ' +
+        "kill-on-close: teardown then kills the tree by pid with taskkill /T /F, and a host that crashes " +
+        "leaves the child and its descendants running.",
     )
   }
   registry.set(child, input.owner === undefined ? { job } : { job, owner: input.owner })

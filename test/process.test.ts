@@ -60,6 +60,15 @@ function alive(pid: number): boolean {
   }
 }
 
+// The refusal a host without a Job Object reads, verbatim: this sentence is where
+// the operator learns that `containment: "taskkill"` exists, and what it costs.
+const REFUSAL =
+  "vibe-agent: this build cannot contain a Vibe child in a Windows Job Object (Bun FFI, CreateJobObjectW or " +
+  "AssignProcessToJobObject failed, or a parent job refuses nesting), so the provider refuses to run. " +
+  '`containment: "taskkill"` is the opt-in that starts the child without a job, and it gives up kill-on-close: ' +
+  "teardown then kills the tree by pid with taskkill /T /F, and a host that crashes leaves the child and its " +
+  "descendants running."
+
 // The refusal only exists on Windows: on POSIX the process group is the owner and
 // a child is always containable, so these three cases cannot be reached there.
 describe.skipIf(!WINDOWS)("fail closed", () => {
@@ -74,7 +83,7 @@ describe.skipIf(!WINDOWS)("fail closed", () => {
       }
     })()
     expect(error).toBeInstanceOf(ContainmentError)
-    expect(String((error as Error).message)).toContain("Job Object")
+    expect((error as Error).message).toBe(REFUSAL)
     expect(running()).toBe(0)
     // The child was started and then killed before it could run: a fixture that
     // writes its pid immediately never gets to write it.
